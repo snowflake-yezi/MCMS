@@ -1,0 +1,175 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/domain"
+	"mcms/internal/domaincore"
+	"mcms/internal/httpserver"
+	"mcms/internal/inbox"
+	"mcms/internal/integration"
+	"mcms/internal/ops"
+	"mcms/internal/receive"
+	"mcms/internal/receiveconfig"
+	"mcms/internal/stalwart"
+	"mcms/web"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("MCMS stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	if len(os.Args) > 1 {
+		if len(os.Args) != 4 || os.Args[1] != "init-receive" {
+			return errors.New("usage: mcms init-receive PRIVATE_DIRECTORY MAILBOX_ADDRESS")
+		}
+		return receiveconfig.Init(os.Args[2], os.Args[3])
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	checks := map[string]httpserver.Check{"postgres": nil, "stalwart": nil}
+	stalwartHost := ""
+	if raw := os.Getenv("MCMS_STALWART_HEALTH_URL"); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			stalwartHost = u.Hostname()
+		}
+	}
+	if stalwartHost == "" {
+		if raw := os.Getenv("MCMS_DIRECTORY_JMAP_URL"); raw != "" {
+			if u, err := url.Parse(raw); err == nil {
+				stalwartHost = u.Hostname()
+			}
+		}
+	}
+	receiver := &receive.API{
+		Clients:      make(map[string]*stalwart.Client),
+		Secure:       os.Getenv("MCMS_SECURE_COOKIES") == "true",
+		JMAPURL:      os.Getenv("MCMS_JMAP_SESSION_URL"),
+		MXAddresses:  os.Getenv("MCMS_MX_ADDRESSES"),
+		StalwartHost: stalwartHost,
+		PGHost:       os.Getenv("PGHOST"),
+	}
+	var pool *pgxpool.Pool
+	if os.Getenv("PGHOST") != "" {
+		var err error
+		pool, err = pgxpool.New(ctx, "")
+		if err != nil {
+			return errors.New("invalid PostgreSQL configuration")
+		}
+		defer pool.Close()
+		checks["postgres"] = pool.Ping
+		receiver.Store = inbox.New(pool)
+		integrations := integration.New(pool)
+		if err := integrations.Migrate(ctx); err != nil {
+			return err
+		}
+		receiver.Integrations = integrations
+		opsStore := ops.New(pool)
+		if err := opsStore.Migrate(ctx); err != nil {
+			return err
+		}
+		receiver.Ops = opsStore
+		receiver.Store.OnNewMessage = func(eventCtx context.Context, ev inbox.NewMessageEvent) {
+			receiver.ApplyInboundRules(eventCtx, ev)
+			integrations.HandleNewMessage(eventCtx, ev)
+		}
+		go integrations.Run(ctx)
+	}
+	if configFile := os.Getenv("MCMS_RECEIVE_CONFIG"); configFile != "" {
+		if receiver.Store == nil {
+			return errors.New("receiving mail requires PostgreSQL")
+		}
+		config, err := receiveconfig.Load(configFile)
+		if err != nil {
+			return err
+		}
+		receiver.Config = config
+		if err := receiver.Store.Migrate(ctx); err != nil {
+			return err
+		}
+		for _, box := range config.Mailboxes {
+			login := box.Login
+			if login == "" {
+				login = box.Address
+			}
+			client, err := stalwart.New(os.Getenv("MCMS_JMAP_SESSION_URL"), login, box.Password)
+			if err != nil {
+				return err
+			}
+			receiver.Clients[box.Address] = client
+			go receiver.Store.Run(ctx, box.Address, client, 4*time.Second)
+		}
+	}
+	if directoryConfig := os.Getenv("MCMS_DIRECTORY_CONFIG"); directoryConfig != "" {
+		if pool == nil || receiver.JMAPURL == "" || len(receiver.Config.Users) == 0 {
+			return errors.New("directory requires database and receiving configuration")
+		}
+		var service struct {
+			Username, Password string
+			ExcludedMailboxes  []string
+		}
+		contents, err := os.ReadFile(directoryConfig)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(contents, &service); err != nil {
+			return errors.New("invalid directory configuration")
+		}
+		core, err := domaincore.New(os.Getenv("MCMS_DIRECTORY_JMAP_URL"), service.Username, service.Password)
+		if err != nil {
+			return err
+		}
+		mx, err := domain.Normalize(os.Getenv("MCMS_MX_HOST"))
+		if err != nil {
+			return errors.New("invalid MCMS_MX_HOST")
+		}
+		receiver.Directory, err = domain.NewDirectory(ctx, pool, core, mx, os.Getenv("MCMS_MX_ADDRESSES"), service.Username, service.ExcludedMailboxes, receiver.ManagedClients(ctx, service.Username, service.Password))
+		if err != nil {
+			return err
+		}
+		receiver.Registry = domain.NewRegistry()
+		go func() {
+			if err := receiver.Directory.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("could not refresh mail directory; retry through the management console", "error", err)
+			}
+		}()
+	}
+	if endpoint := os.Getenv("MCMS_STALWART_HEALTH_URL"); endpoint != "" {
+		checks["stalwart"] = httpserver.HTTPCheck(endpoint)
+	}
+	assets, err := fs.Sub(web.Bundle, "dist")
+	if err != nil {
+		return err
+	}
+	address := os.Getenv("MCMS_LISTEN")
+	if address == "" {
+		address = "127.0.0.1:8080"
+	}
+	server := &http.Server{Addr: address, Handler: httpserver.New(assets, checks, receiver.Register), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, WriteTimeout: 2 * time.Minute}
+	finished := make(chan error, 1)
+	go func() { finished <- server.ListenAndServe() }()
+	slog.Info("MCMS starting", "address", address)
+	select {
+	case err := <-finished:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdown)
+	}
+}

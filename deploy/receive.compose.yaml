@@ -1,0 +1,78 @@
+name: mcms-receive
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mcms
+      POSTGRES_USER: mcms
+      POSTGRES_PASSWORD: ${MCMS_DB_PASSWORD:?required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, mcms, -d, mcms]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  stalwart:
+    image: stalwartlabs/stalwart:v1.0.3
+    restart: unless-stopped
+    environment:
+      STALWART_RECOVERY_ADMIN: ${STALWART_RECOVERY_ADMIN:-}
+    ports:
+      - '25:25'
+      - '127.0.0.1:18081:8080'
+      - '127.0.0.1:18443:443'
+    networks:
+      default:
+        aliases: ["${MCMS_MX_HOST:?set MCMS_MX_HOST in runtime.env}"]
+    volumes:
+      - mail_config:/etc/stalwart
+      - mail_data:/var/lib/stalwart
+      - /opt/mcms/shared/tls:/run/mcms-tls:ro
+  mcms:
+    image: ${MCMS_IMAGE:?required}
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:18082:8080'
+    environment:
+      MCMS_LISTEN: ':8080'
+      PGHOST: postgres
+      PGDATABASE: mcms
+      PGUSER: mcms
+      PGPASSWORD: ${MCMS_DB_PASSWORD:?required}
+      PGSSLMODE: disable
+      MCMS_SECURE_COOKIES: 'true'
+      MCMS_RECEIVE_CONFIG: /run/config/receive.json
+      MCMS_DIRECTORY_CONFIG: /run/config/directory.json
+      MCMS_DIRECTORY_JMAP_URL: https://${MCMS_MX_HOST:?required}/jmap/
+      MCMS_MX_HOST: ${MCMS_MX_HOST:?required}
+      MCMS_MX_ADDRESSES: ${MCMS_MX_ADDRESSES:-}
+      MCMS_JMAP_SESSION_URL: https://${MCMS_MX_HOST:?required}/.well-known/jmap
+      MCMS_STALWART_HEALTH_URL: https://${MCMS_MX_HOST:?required}/healthz/live
+    volumes:
+      - /opt/mcms/shared/receive.json:/run/config/receive.json:ro
+      - /opt/mcms/shared/directory.json:/run/config/directory.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      MCMS_WEB_HOST: ${MCMS_WEB_HOST:?set MCMS_WEB_HOST in runtime.env}
+      MCMS_MX_HOST: ${MCMS_MX_HOST:?required}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./receive.Caddyfile:/etc/caddy/Caddyfile:ro
+      - /opt/mcms/shared/tls:/run/mcms-tls:ro
+      - /opt/mcms/shared/acme:/srv/acme:ro
+      - caddy_data:/data
+    depends_on: [mcms]
+volumes:
+  pgdata:
+  mail_config:
+  mail_data:
+  caddy_data:

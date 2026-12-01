@@ -1,0 +1,637 @@
+package receive
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"mcms/internal/domain"
+	"mcms/internal/domaincore"
+	"mcms/internal/inbox"
+	"mcms/internal/integration"
+	"mcms/internal/stalwart"
+)
+
+func (api *API) client(address string) *stalwart.Client {
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	return api.Clients[address]
+}
+
+func (api *API) addresses() []string {
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	seen := make(map[string]bool, len(api.Clients))
+	for address := range api.Clients {
+		seen[address] = true
+	}
+	for _, box := range api.Config.Mailboxes {
+		seen[box.Address] = true
+	}
+	list := make([]string, 0, len(seen))
+	for address := range seen {
+		list = append(list, address)
+	}
+	slices.Sort(list)
+	return list
+}
+
+func (api *API) mailboxLogin(ctx context.Context, address, password string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	client, err := stalwart.New(api.JMAPURL, address, password)
+	if err != nil {
+		return false
+	}
+	_, err = client.State(ctx)
+	return err == nil
+}
+
+func (api *API) ManagedClients(ctx context.Context, username, password string) func([]string) {
+	workers := make(map[string]context.CancelFunc)
+	return func(addresses []string) {
+		api.boxesMutex.Lock()
+		defer api.boxesMutex.Unlock()
+		wanted := make(map[string]bool, len(addresses))
+		for _, address := range addresses {
+			wanted[address] = true
+			if api.Clients[address] != nil {
+				continue
+			}
+			client, err := stalwart.New(api.JMAPURL, address+"%"+username, password)
+			if err != nil {
+				slog.Error("could not configure mailbox sync", "mailbox", address)
+				continue
+			}
+			work, cancel := context.WithCancel(ctx)
+			api.Clients[address] = client
+			workers[address] = cancel
+			go api.Store.Run(work, address, client, 4*time.Second)
+		}
+		for address, cancel := range workers {
+			if !wanted[address] {
+				cancel()
+				delete(workers, address)
+				delete(api.Clients, address)
+				api.mutex.Lock()
+				for key, active := range api.sessions {
+					if active.user.Name == address && !active.user.Admin {
+						delete(api.sessions, key)
+					}
+				}
+				api.mutex.Unlock()
+			}
+		}
+	}
+}
+
+func (api *API) registerAdmin(router chi.Router) {
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, ok := api.current(r)
+			if !ok {
+				fail(w, 401, "请先登录")
+				return
+			}
+			if !user.Admin {
+				fail(w, 403, "需要平台管理员权限")
+				return
+			}
+			if api.Directory == nil {
+				fail(w, 503, "此实例尚未配置邮件目录服务")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	router.Get("/overview", api.overview)
+	router.Get("/domains", api.domains)
+	router.Post("/domains", api.domains)
+	router.Post("/domains/reconcile", api.reconcile)
+	router.Patch("/domains/{id}", api.updateDomain)
+	router.Get("/domains/{id}/dns", api.domainDNS)
+	router.Post("/domains/{id}/dns/check", api.domainDNS)
+	router.Post("/domains/{id}/dkim/rotate", api.rotate)
+	router.Get("/domains/{id}/mailboxes", api.domainMailboxes)
+	router.Post("/domains/{id}/mailboxes", api.domainMailboxes)
+	router.Patch("/mailboxes/{address}/password", api.adminResetMailboxPassword)
+	router.Put("/mailboxes/{address}/aliases", api.adminUpdateMailboxAliases)
+	router.Delete("/mailboxes/{address}", api.adminDeleteMailbox)
+	router.Get("/registration", api.registration)
+
+	router.Get("/api-keys", api.adminListAPIKeys)
+	router.Post("/api-keys", api.adminCreateAPIKey)
+	router.Patch("/api-keys/{id}", api.adminUpdateAPIKey)
+	router.Delete("/api-keys/{id}", api.adminDeleteAPIKey)
+
+	router.Get("/webhooks", api.adminListWebhooks)
+	router.Post("/webhooks", api.adminCreateWebhook)
+	router.Patch("/webhooks/{id}", api.adminUpdateWebhook)
+	router.Delete("/webhooks/{id}", api.adminDeleteWebhook)
+	router.Post("/webhooks/{id}/test", api.adminTestWebhook)
+	router.Get("/webhook-deliveries", api.adminListWebhookDeliveries)
+	router.Post("/webhook-deliveries/{id}/replay", api.adminReplayWebhookDelivery)
+
+	api.registerOpsAdmin(router)
+}
+
+func (api *API) overview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	domainList, err := api.Directory.List(ctx)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	var enabledDomains, pausedDomains, dnsOK, dnsAttention, dnsUnchecked int
+	for _, item := range domainList {
+		if item.Enabled {
+			enabledDomains++
+		} else {
+			pausedDomains++
+		}
+		switch item.Health {
+		case "ok":
+			dnsOK++
+		case "attention":
+			dnsAttention++
+		default:
+			dnsUnchecked++
+		}
+	}
+	addresses := api.addresses()
+	var totalMsgs, unreadMsgs, starredMsgs, recent24h, junkMsgs int64
+	recentItems := []inbox.Item{}
+	dailyVolume := []inbox.DayVolume{}
+	var dbBytes int64
+	if api.Store != nil {
+		dbBytes = api.Store.DatabaseSize(ctx)
+		if len(addresses) > 0 {
+			if stats, statsErr := api.Store.Stats(ctx, addresses); statsErr == nil {
+				for _, st := range stats {
+					totalMsgs += st.TotalCount
+					unreadMsgs += st.UnreadCount
+					starredMsgs += st.StarredCount
+					junkMsgs += st.JunkCount
+				}
+			}
+			if count, countErr := api.Store.CountSince(ctx, addresses, time.Now().Add(-24*time.Hour)); countErr == nil {
+				recent24h = count
+			}
+			if items, recentErr := api.Store.Recent(ctx, addresses, 8); recentErr == nil {
+				recentItems = items
+			}
+		}
+		if vol, volErr := api.Store.DailyVolume(ctx, addresses, 7); volErr == nil {
+			dailyVolume = vol
+		}
+	}
+	var totalUsedBytes, totalQuotaBytes int64
+	var totalAliases int
+	if recs, recErr := api.Directory.ListMailboxRecords(ctx); recErr == nil {
+		for _, rec := range recs {
+			totalUsedBytes += rec.UsedBytes
+			totalQuotaBytes += rec.QuotaBytes
+			totalAliases += len(rec.Aliases)
+		}
+	}
+	var rulesEnabled, relaysEnabled, apiKeysActive, webhooksActive int
+	if api.Ops != nil {
+		rulesEnabled = api.Ops.CountEnabledRules(ctx)
+		relaysEnabled = api.Ops.CountRelays(ctx)
+	}
+	if api.Integrations != nil {
+		if keys, kErr := api.Integrations.ListKeys(ctx); kErr == nil {
+			for _, k := range keys {
+				if k.Enabled {
+					apiKeysActive++
+				}
+			}
+		}
+		if whs, wErr := api.Integrations.ListWebhooks(ctx); wErr == nil {
+			for _, wh := range whs {
+				if wh.Enabled {
+					webhooksActive++
+				}
+			}
+		}
+	}
+	answer(w, 200, map[string]any{
+		"mxHost":     api.Directory.MXHost(),
+		"serverTime": time.Now().UTC(),
+		"domains": map[string]int{
+			"total":        len(domainList),
+			"enabled":      enabledDomains,
+			"paused":       pausedDomains,
+			"dnsOk":        dnsOK,
+			"dnsAttention": dnsAttention,
+			"dnsUnchecked": dnsUnchecked,
+		},
+		"mailboxes": map[string]int{
+			"total":   len(addresses),
+			"aliases": totalAliases,
+		},
+		"messages": map[string]int64{
+			"total":   totalMsgs,
+			"unread":  unreadMsgs,
+			"starred": starredMsgs,
+			"last24h": recent24h,
+			"junk":    junkMsgs,
+		},
+		"storage": map[string]int64{
+			"usedBytes":  totalUsedBytes,
+			"quotaBytes": totalQuotaBytes,
+			"dbBytes":    dbBytes,
+		},
+		"ops": map[string]int{
+			"rulesEnabled":   rulesEnabled,
+			"relaysEnabled":  relaysEnabled,
+			"apiKeysActive":  apiKeysActive,
+			"webhooksActive": webhooksActive,
+		},
+		"dailyVolume":    dailyVolume,
+		"domainList":     domainList,
+		"recentMessages": recentItems,
+	})
+}
+
+func directoryError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domaincore.ErrNotFound):
+		fail(w, 404, "找不到所选域名或邮箱，请刷新域名池")
+	case errors.Is(err, domaincore.ErrDKIMPending):
+		fail(w, 409, "请先在 DNS 服务商发布新选择器的 TXT 记录，等待解析生效后再次执行轮换")
+	case errors.Is(err, domaincore.ErrConflict):
+		fail(w, 409, "域名或邮箱已存在，请刷新列表或从内核同步")
+	case errors.Is(err, domain.ErrChanged):
+		fail(w, 409, err.Error())
+	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled):
+		fail(w, 400, err.Error())
+	default:
+		slog.Warn("directory operation failed", "error", err)
+		fail(w, 502, "邮件目录暂时无法完成操作，请检查服务状态后从内核同步")
+	}
+}
+
+func (api *API) domains(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		items, err := api.Directory.List(r.Context())
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
+		if len(items) == 0 {
+			if err := api.Directory.Reconcile(r.Context()); err != nil {
+				directoryError(w, err)
+				return
+			}
+			items, err = api.Directory.List(r.Context())
+			if err != nil {
+				directoryError(w, err)
+				return
+			}
+		}
+		answer(w, 200, map[string]any{"domains": items})
+		return
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	item, err := api.Directory.Create(r.Context(), input.Name)
+	if errors.Is(err, domaincore.ErrConflict) {
+		fail(w, 409, "这个域名已经接入，可在域名池中打开")
+		return
+	}
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 201, map[string]any{"domain": item})
+	api.audit(r, "", "admin", "domain.create", "domain", item.Name, "接入托管域名: "+item.Name, "ok", map[string]any{"id": item.ID})
+}
+
+func (api *API) reconcile(w http.ResponseWriter, r *http.Request) {
+	if err := api.Directory.Reconcile(r.Context()); err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, map[string]bool{"ok": true})
+}
+
+func (api *API) domainDNS(w http.ResponseWriter, r *http.Request) {
+	data, err := api.Directory.DNS(r.Context(), routeParam(r, "id"), r.Method == http.MethodPost)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, data)
+}
+
+func (api *API) rotate(w http.ResponseWriter, r *http.Request) {
+	item, err := api.Directory.Rotate(r.Context(), routeParam(r, "id"))
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, map[string]any{"domain": item})
+}
+
+func (api *API) updateDomain(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Enabled  *bool   `json:"enabled"`
+		CatchAll *string `json:"catchAll"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	if (input.Enabled == nil) == (input.CatchAll == nil) {
+		fail(w, 400, "每次请选择一个域名设置")
+		return
+	}
+	item, err := api.Directory.Update(r.Context(), routeParam(r, "id"), input.Enabled, input.CatchAll)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, map[string]any{"domain": item})
+}
+
+func (api *API) domainMailboxes(w http.ResponseWriter, r *http.Request) {
+	id := routeParam(r, "id")
+	if r.Method == http.MethodGet {
+		items, err := api.Directory.Mailboxes(r.Context(), id)
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
+		boxes := make([]map[string]string, 0, len(items))
+		for _, address := range items {
+			boxes = append(boxes, map[string]string{"address": address, "id": address})
+		}
+		answer(w, 200, map[string]any{"mailboxes": boxes})
+		return
+	}
+	var input struct {
+		LocalPart string `json:"localPart"`
+		Password  string `json:"password"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	address, err := api.Directory.CreateMailbox(r.Context(), id, input.LocalPart, input.Password)
+	if errors.Is(err, domaincore.ErrConflict) {
+		fail(w, 409, "这个邮箱地址已存在，可在「邮箱账号」中查看")
+		return
+	}
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	api.audit(r, "", "admin", "mailbox.create", "mailbox", address, "创建邮箱账号: "+address, "ok", nil)
+	answer(w, 201, map[string]any{"mailbox": map[string]string{"address": address, "id": address}})
+}
+
+func (api *API) registration(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 11*time.Second)
+	defer cancel()
+	result, err := api.Registry.Lookup(ctx, r.URL.Query().Get("name"))
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, result)
+}
+
+func (api *API) adminResetMailboxPassword(w http.ResponseWriter, r *http.Request) {
+	address := routeParam(r, "address")
+	var input struct {
+		Password string `json:"password"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	if err := api.Directory.ResetMailboxPassword(r.Context(), address, input.Password); err != nil {
+		directoryError(w, err)
+		return
+	}
+	api.audit(r, "", "admin", "mailbox.password.reset", "mailbox", address, "重置邮箱密码: "+address, "ok", nil)
+	answer(w, 200, map[string]any{"ok": true, "address": address})
+}
+
+func (api *API) adminUpdateMailboxAliases(w http.ResponseWriter, r *http.Request) {
+	address := routeParam(r, "address")
+	var input struct {
+		Aliases []domain.AliasInput `json:"aliases"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	saved, err := api.Directory.UpdateMailboxAliases(r.Context(), address, input.Aliases)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	api.audit(r, "", "admin", "mailbox.aliases.update", "mailbox", address, "更新邮箱别名列表", "ok", map[string]any{"count": len(saved)})
+	answer(w, 200, map[string]any{"address": address, "aliases": saved})
+}
+
+func (api *API) adminDeleteMailbox(w http.ResponseWriter, r *http.Request) {
+	address := routeParam(r, "address")
+	if err := api.Directory.DeleteMailbox(r.Context(), address); err != nil {
+		directoryError(w, err)
+		return
+	}
+	api.audit(r, "", "admin", "mailbox.delete", "mailbox", address, "删除邮箱账号: "+address, "ok", nil)
+	answer(w, 200, map[string]any{"deleted": true, "address": address})
+}
+
+func (api *API) requireIntegrations(w http.ResponseWriter) bool {
+	if api.Integrations == nil {
+		fail(w, 503, "开放集成服务尚未初始化")
+		return false
+	}
+	return true
+}
+
+func (api *API) adminListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	list, err := api.Integrations.ListKeys(r.Context())
+	if err != nil {
+		fail(w, 500, "无法读取 API 密钥列表")
+		return
+	}
+	answer(w, 200, map[string]any{"keys": list, "availableScopes": integration.AllScopes})
+}
+
+func (api *API) adminCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	var input integration.CreateKeyInput
+	if !readJSON(w, r, &input) {
+		return
+	}
+	created, err := api.Integrations.CreateKey(r.Context(), input)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	api.audit(r, "", "admin", "apikey.create", "api_key", created.ID, "签发第三方 API 密钥: "+created.Name, "ok", map[string]any{"scopes": created.Scopes})
+	answer(w, 201, map[string]any{"key": created})
+}
+
+func (api *API) adminUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	updated, err := api.Integrations.SetKeyEnabled(r.Context(), routeParam(r, "id"), input.Enabled)
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "更新 API 密钥失败")
+		return
+	}
+	answer(w, 200, map[string]any{"key": updated})
+}
+
+func (api *API) adminDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	err := api.Integrations.DeleteKey(r.Context(), routeParam(r, "id"))
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "删除 API 密钥失败")
+		return
+	}
+	answer(w, 200, map[string]bool{"deleted": true})
+}
+
+func (api *API) adminListWebhooks(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	list, err := api.Integrations.ListWebhooks(r.Context())
+	if err != nil {
+		fail(w, 500, "无法读取 Webhook 列表")
+		return
+	}
+	answer(w, 200, map[string]any{"webhooks": list})
+}
+
+func (api *API) adminCreateWebhook(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	var input integration.WebhookInput
+	if !readJSON(w, r, &input) {
+		return
+	}
+	created, err := api.Integrations.CreateWebhook(r.Context(), input)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	api.audit(r, "", "admin", "webhook.create", "webhook", created.ID, "新建 Webhook 订阅: "+created.Name, "ok", map[string]any{"targetUrl": created.TargetURL})
+	answer(w, 201, map[string]any{"webhook": created})
+}
+
+func (api *API) adminUpdateWebhook(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	var input integration.WebhookInput
+	if !readJSON(w, r, &input) {
+		return
+	}
+	updated, err := api.Integrations.UpdateWebhook(r.Context(), routeParam(r, "id"), input)
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	answer(w, 200, map[string]any{"webhook": updated})
+}
+
+func (api *API) adminDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	err := api.Integrations.DeleteWebhook(r.Context(), routeParam(r, "id"))
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "删除 Webhook 失败")
+		return
+	}
+	answer(w, 200, map[string]bool{"deleted": true})
+}
+
+func (api *API) adminTestWebhook(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	delivery, err := api.Integrations.SendTest(r.Context(), routeParam(r, "id"))
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "发送测试事件失败")
+		return
+	}
+	answer(w, 200, map[string]any{"delivery": delivery})
+}
+
+func (api *API) adminListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	subID := r.URL.Query().Get("subscriptionId")
+	list, err := api.Integrations.ListDeliveries(r.Context(), subID, 50)
+	if err != nil {
+		fail(w, 500, "无法读取推送记录")
+		return
+	}
+	answer(w, 200, map[string]any{"deliveries": list})
+}
+
+func (api *API) adminReplayWebhookDelivery(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	delivery, err := api.Integrations.ReplayDelivery(r.Context(), routeParam(r, "id"))
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "重放推送失败")
+		return
+	}
+	answer(w, 200, map[string]any{"delivery": delivery})
+}

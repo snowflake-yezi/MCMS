@@ -1,0 +1,58 @@
+name: mcms-local
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: mcms
+      POSTGRES_USER: mcms
+      POSTGRES_PASSWORD: ${MCMS_DB_PASSWORD:?Set MCMS_DB_PASSWORD in deploy/.env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "mcms", "-d", "mcms"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  stalwart:
+    image: stalwartlabs/stalwart:v1.0.3
+    volumes:
+      - mail_config:/etc/stalwart
+      - mail_data:/var/lib/stalwart
+
+  mcms:
+    build:
+      context: ..
+    environment:
+      PGHOST: postgres
+      PGDATABASE: mcms
+      PGUSER: mcms
+      PGPASSWORD: ${MCMS_DB_PASSWORD:?Set MCMS_DB_PASSWORD in deploy/.env}
+      PGSSLMODE: disable
+      MCMS_STALWART_HEALTH_URL: http://stalwart:8080/healthz/live
+    depends_on:
+      postgres:
+        condition: service_healthy
+      stalwart:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/api/v1/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:${MCMS_WEB_PORT:-18080}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      mcms:
+        condition: service_healthy
+
+volumes:
+  pg_data:
+  mail_config:
+  mail_data:

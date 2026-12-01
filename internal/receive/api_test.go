@@ -1,0 +1,67 @@
+package receive
+
+import (
+	"crypto/sha256"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"mcms/internal/receiveconfig"
+)
+
+func TestMemberCanOnlyAccessGrantedMailbox(t *testing.T) {
+	router := chi.NewRouter()
+	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "team@example.org"}, {Address: "private@example.org"}}}}
+	api.Register(router)
+	token := "member-session"
+	api.sessions[sha256.Sum256([]byte(token))] = session{receiveconfig.User{Name: "member", Mailboxes: []string{"team@example.org"}}, time.Now().Add(time.Hour)}
+	for _, test := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/v1/mailboxes", 200}, {"/api/v1/messages?mailbox=private%40example.org", 404},
+		{"/api/v1/mailboxes/private%40example.org/messages/msg/attachments/blob", 404},
+		{"/api/v1/mailboxes/private%40example.org/messages/msg/raw", 404},
+		{"/api/v1/mailboxes/team%40example.org/messages/msg", 503},
+	} {
+		request := httptest.NewRequest(http.MethodGet, test.path, nil)
+		request.AddCookie(&http.Cookie{Name: "mcms_session", Value: token})
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != test.status || strings.Contains(response.Body.String(), "private@example.org") {
+			t.Fatalf("%s: %d %s", test.path, response.Code, response.Body.String())
+		}
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/logout", nil)
+	request.Header.Set("Sec-Fetch-Site", "cross-site")
+	request.AddCookie(&http.Cookie{Name: "mcms_session", Value: token})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != 403 {
+		t.Fatalf("cross-origin logout returned %d", response.Code)
+	}
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/mailboxes", nil)
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("anonymous list returned %d", response.Code)
+	}
+	for _, path := range []string{"/api/v1/admin/overview", "/api/v1/admin/domains", "/api/v1/admin/domains/id/mailboxes", "/api/v1/admin/registration?name=example.com", "/api/v1/admin/api-keys", "/api/v1/admin/webhooks", "/api/v1/admin/webhook-deliveries"} {
+		for _, member := range []bool{false, true} {
+			adminReq := httptest.NewRequest(http.MethodGet, path, nil)
+			want := http.StatusUnauthorized
+			if member {
+				adminReq.AddCookie(&http.Cookie{Name: "mcms_session", Value: token})
+				want = http.StatusForbidden
+			}
+			out := httptest.NewRecorder()
+			router.ServeHTTP(out, adminReq)
+			if out.Code != want {
+				t.Fatalf("%s member=%v: %d", path, member, out.Code)
+			}
+		}
+	}
+}

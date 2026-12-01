@@ -1,0 +1,19 @@
+{
+	auto_https disable_redirects
+}
+http://{$MCMS_WEB_HOST}, http://{$MCMS_MX_HOST} {
+	handle /.well-known/acme-challenge/* {
+		root * /srv/acme
+		file_server
+	}
+	handle {
+		redir https://{$MCMS_WEB_HOST}{uri} permanent
+	}
+}
+https://{$MCMS_WEB_HOST} {
+	tls /run/mcms-tls/fullchain.pem /run/mcms-tls/privkey.pem
+	header Strict-Transport-Security "max-age=604800"
+	header Referrer-Policy no-referrer
+	header X-Content-Type-Options nosniff
+	reverse_proxy mcms:8080
+}

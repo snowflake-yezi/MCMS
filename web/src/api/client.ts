@@ -1,0 +1,40 @@
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export async function api<Result>(
+  path: string,
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET',
+  value?: object,
+  signal?: AbortSignal,
+): Promise<Result> {
+  const response = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: value ? { 'Content-Type': 'application/json' } : undefined,
+    body: value ? JSON.stringify(value) : undefined,
+    signal,
+  })
+  if (response.status === 401 && path !== '/api/v1/login') {
+    window.dispatchEvent(new Event('mcms-session-expired'))
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    const msg =
+      body?.error ||
+      (response.status === 403
+        ? '当前账号没有管理权限。'
+        : response.status === 401
+          ? '请先登录。'
+          : '请求失败，请重试。')
+    throw new ApiError(msg, response.status)
+  }
+  if (response.status === 204) return undefined as Result
+  return response.json() as Promise<Result>
+}

@@ -1,0 +1,360 @@
+export interface User {
+  name: string
+  admin: boolean
+}
+
+export interface SessionData {
+  user: User | null
+  configured: boolean
+}
+
+export type ComponentState = 'ready' | 'unconfigured' | 'unavailable'
+
+export interface ServiceStatusData {
+  ready: boolean
+  components: {
+    postgres: ComponentState
+    stalwart: ComponentState
+  }
+}
+
+export interface Domain {
+  id: string
+  name: string
+  enabled: boolean
+  catchAll: string
+  dkimCount: number
+  mailboxCount?: number
+  checkedAt?: string
+  health: 'ok' | 'attention' | 'unchecked' | string
+}
+
+export interface DNSRecord {
+  type: string
+  name: string
+  value: string
+}
+
+export interface DNSCheck extends DNSRecord {
+  status: 'ok' | 'missing' | 'mismatch' | 'error'
+  actual?: string[] | string
+  detail?: string
+}
+
+export interface DNSView {
+  records: DNSRecord[]
+  checks: DNSCheck[]
+  checkedAt?: string
+}
+
+export interface RegistrationLookup {
+  name: string
+  status: 'registered' | 'available' | 'unknown'
+  registrarUrl?: string
+  registryUrl?: string
+}
+
+export interface MailboxAlias {
+  address: string
+  localPart: string
+  domainId: string
+  domainName: string
+  enabled: boolean
+  description?: string
+}
+
+export interface MailboxItem {
+  id: string
+  address: string
+  domain?: string
+  description?: string
+  usedBytes?: number
+  quotaBytes?: number
+  aliases?: MailboxAlias[]
+  messageCount?: number
+  unreadCount?: number
+  starredCount?: number
+  inboxCount?: number
+  inboxUnread?: number
+  archiveCount?: number
+  junkCount?: number
+  trashCount?: number
+  lastReceivedAt?: string
+}
+
+export interface VacationConfig {
+  isEnabled: boolean
+  fromDate: string | null
+  toDate: string | null
+  subject: string | null
+  textBody: string | null
+}
+
+export interface MailboxesSummary {
+  total: number
+  unread: number
+  starred: number
+  inbox: number
+  inboxUnread: number
+  archive: number
+  junk: number
+  trash: number
+}
+
+export interface MailboxesResponse {
+  mailboxes: MailboxItem[]
+  mxHost?: string
+  summary?: MailboxesSummary
+}
+
+export type FolderId = 'inbox' | 'starred' | 'archive' | 'junk' | 'trash' | 'all'
+
+export interface MessageItem {
+  id: string
+  syncSeq?: number
+  mailboxId: string
+  address: string
+  subject: string
+  from: string
+  to?: string
+  receivedAt: string
+  snippet: string
+  unread: boolean
+  starred: boolean
+  hasAttachments: boolean
+  folderRoles?: string[]
+}
+
+export interface AttachmentItem {
+  id: string
+  name: string
+  type?: string
+  size: number
+}
+
+export interface MessageDetail extends MessageItem {
+  to: string
+  text: string
+  html?: string
+  truncated: boolean
+  attachments: AttachmentItem[]
+}
+
+export interface MessagesResponse {
+  items: MessageItem[]
+  hasMore: boolean
+}
+
+export interface DayVolume {
+  date: string
+  count: number
+}
+
+export interface OverviewData {
+  mxHost: string
+  serverTime: string
+  domains: {
+    total: number
+    enabled: number
+    paused: number
+    dnsOk: number
+    dnsAttention: number
+    dnsUnchecked: number
+  }
+  mailboxes: {
+    total: number
+    aliases?: number
+  }
+  messages: {
+    total: number
+    unread: number
+    starred: number
+    last24h: number
+    junk?: number
+  }
+  storage?: {
+    usedBytes: number
+    quotaBytes: number
+    dbBytes: number
+  }
+  ops?: {
+    rulesEnabled: number
+    relaysEnabled: number
+    apiKeysActive: number
+    webhooksActive: number
+  }
+  dailyVolume?: DayVolume[]
+  domainList: Domain[]
+  recentMessages: MessageItem[]
+}
+
+export interface APIKeyItem {
+  id: string
+  name: string
+  keyPrefix: string
+  scopes: string[]
+  allowedDomains: string[]
+  enabled: boolean
+  createdAt: string
+  lastUsedAt?: string
+}
+
+export interface CreatedAPIKey extends APIKeyItem {
+  token: string
+}
+
+export interface WebhookSubscription {
+  id: string
+  name: string
+  targetUrl: string
+  secret: string
+  events: string[]
+  filterDomains: string[]
+  filterMailboxes: string[]
+  filterSender: string
+  filterSubject: string
+  includeBody: boolean
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface WebhookDelivery {
+  id: string
+  subscriptionId: string
+  subscriptionName?: string
+  targetUrl?: string
+  eventType: string
+  mailboxId: string
+  emailId: string
+  status: 'pending' | 'succeeded' | 'retrying' | 'failed' | string
+  attempts: number
+  maxAttempts: number
+  nextRetryAt: string
+  lastHttpStatus: number
+  lastDurationMs: number
+  lastResponse: string
+  createdAt: string
+  completedAt?: string
+}
+
+export interface MailRule {
+  id: string
+  name: string
+  priority: number
+  enabled: boolean
+  domainFilter: string
+  mailboxFilter: string
+  fromPattern: string
+  subjectPattern: string
+  hasAttachments: boolean | null
+  action: 'move_junk' | 'move_archive' | 'move_trash' | 'mark_read' | 'star' | string
+  actionValue: string
+  matchCount: number
+  lastMatchedAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface OutboundRelay {
+  id: string
+  name: string
+  provider: 'direct' | 'aliyun' | 'resend' | 'ses' | 'mailgun' | 'smtp_custom' | string
+  host: string
+  port: number
+  security: 'starttls' | 'tls' | 'plain' | string
+  username: string
+  hasPassword: boolean
+  fromRewrite: string
+  dailyLimit: number
+  enabled: boolean
+  isDefault: boolean
+  lastTestOk?: boolean
+  lastTestMessage: string
+  lastTestAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface DomainRelayRoute {
+  domainName: string
+  relayId: string
+  relayName: string
+  mode: 'relay' | 'direct' | string
+  updatedAt: string
+}
+
+export interface RelayTestResult {
+  ok: boolean
+  latencyMs: number
+  tls: string
+  auth: string
+  message: string
+}
+
+export interface DNSBLResult {
+  zone: string
+  label: string
+  ip: string
+  status: 'clean' | 'listed' | 'error' | string
+  detail: string
+  latencyMs: number
+}
+
+export interface TLSProbeResult {
+  service: string
+  target: string
+  status: 'ok' | 'warning' | 'error' | string
+  tlsVersion: string
+  subject: string
+  issuer: string
+  sans: string[]
+  notAfter?: string
+  daysRemaining: number
+  latencyMs: number
+  detail: string
+}
+
+export interface PortProbeResult {
+  name: string
+  host: string
+  port: number
+  scope: 'internal' | 'external' | string
+  status: 'open' | 'closed' | string
+  latencyMs: number
+  detail: string
+}
+
+export interface DiagnosticsReport {
+  checkedAt: string
+  mxHost: string
+  ipv4Addresses: string[]
+  ptrRecords: string[]
+  dnsbl: DNSBLResult[]
+  tlsChecks: TLSProbeResult[]
+  portChecks: PortProbeResult[]
+  telemetry: {
+    uptimeSeconds: number
+    goVersion: string
+    goroutines: number
+    memAllocBytes: number
+    memSysBytes: number
+    postgresDbBytes: number
+    mailboxUsedBytes: number
+    mailboxQuotaBytes: number
+  }
+}
+
+export interface AuditEntry {
+  id: string
+  actor: string
+  actorType: 'admin' | 'open_api' | 'rule' | 'system' | string
+  action: string
+  resourceType: string
+  resourceId: string
+  summary: string
+  status: 'ok' | 'error' | string
+  ipAddress: string
+  metadata: Record<string, unknown>
+  createdAt: string
+}
