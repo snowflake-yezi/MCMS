@@ -23,24 +23,25 @@ type SentAttachmentMeta struct {
 	Size int64  `json:"size"`
 }
 type SendMailInput struct {
-	RequestHash string                `json:"-"`
-	ClientKey   string                `json:"clientKey"`
-	RetryOf     string                `json:"retryOf"`
-	MailboxUID  string                `json:"-"`
-	MailboxID   string                `json:"mailboxId"`
-	FromAddress string                `json:"fromAddress"`
-	FromName    string                `json:"fromName"`
-	To          []string              `json:"to"`
-	Cc          []string              `json:"cc"`
-	Bcc         []string              `json:"bcc"`
-	Subject     string                `json:"subject"`
-	Text        string                `json:"text"`
-	HTML        string                `json:"html"`
-	InReplyTo   string                `json:"inReplyTo"`
-	References  string                `json:"references"`
-	RelayID     string                `json:"relayId"`
-	Actor       string                `json:"actor"`
-	Attachments []SendAttachmentInput `json:"attachments"`
+	SenderDomains []string              `json:"-"`
+	RequestHash   string                `json:"-"`
+	ClientKey     string                `json:"clientKey"`
+	RetryOf       string                `json:"retryOf"`
+	MailboxUID    string                `json:"-"`
+	MailboxID     string                `json:"mailboxId"`
+	FromAddress   string                `json:"fromAddress"`
+	FromName      string                `json:"fromName"`
+	To            []string              `json:"to"`
+	Cc            []string              `json:"cc"`
+	Bcc           []string              `json:"bcc"`
+	Subject       string                `json:"subject"`
+	Text          string                `json:"text"`
+	HTML          string                `json:"html"`
+	InReplyTo     string                `json:"inReplyTo"`
+	References    string                `json:"references"`
+	RelayID       string                `json:"relayId"`
+	Actor         string                `json:"actor"`
+	Attachments   []SendAttachmentInput `json:"attachments"`
 }
 type RetryRecipients struct {
 	To  []string `json:"to"`

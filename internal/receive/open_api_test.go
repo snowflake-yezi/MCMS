@@ -52,7 +52,7 @@ func openAPITestDB(t *testing.T) *pgxpool.Pool {
 		defer conn.Close(context.Background())
 		_, _ = conn.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
 	})
-	cfg.ConnConfig.RuntimeParams["search_path"] = name
+	cfg.ConnConfig.RuntimeParams["search_path"] = name + ",public"
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -61,24 +61,19 @@ func openAPITestDB(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
-	pool := openAPITestDB(t)
+func aliasTestDirectory(t *testing.T, pool *pgxpool.Pool) (*domain.Directory, *atomic.Bool, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	ctx := t.Context()
-
-	integrations := integration.New(pool)
-	if err := integrations.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	var failSetAliases atomic.Bool
-	var createdAccounts atomic.Int32
-	var deletedAccounts atomic.Int32
+	failSetAliases := new(atomic.Bool)
+	createdAccounts := new(atomic.Int32)
+	deletedAccounts := new(atomic.Int32)
 	liveAccounts := map[string]map[string]any{
 		"legacy": {
 			"id": "legacy", "@type": "User", "domainId": "dom_allowed",
 			"emailAddress": "legacy@allowed.test",
 			"aliases":      map[string]any{"x": map[string]any{"name": "private", "domainId": "dom_forbidden"}},
 		},
+		"acct_existing": {"id": "acct_existing", "@type": "User", "domainId": "dom_allowed", "emailAddress": "existing@allowed.test", "aliases": map[string]any{"k": map[string]any{"name": "keep", "domainId": "dom_forbidden", "enable": true}}},
 		"acct_stale_live": {
 			"id": "acct_stale_live", "@type": "User", "domainId": "dom_allowed",
 			"emailAddress": "stale@allowed.test",
@@ -138,6 +133,9 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 				result = string(raw)
 			} else if destroyList, ok := args["destroy"].([]any); ok && len(destroyList) > 0 {
 				deletedAccounts.Add(int32(len(destroyList)))
+				for _, v := range destroyList {
+					delete(liveAccounts, v.(string))
+				}
 				raw, _ := json.Marshal(map[string]any{"destroyed": destroyList})
 				result = string(raw)
 			} else if updateMap, ok := args["update"].(map[string]any); ok && len(updateMap) > 0 {
@@ -164,7 +162,7 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		}
 		fmt.Fprintf(w, `{"methodResponses":[[%q,%s,"mcms"]]}`, method, result)
 	}))
-	defer mockStalwart.Close()
+	t.Cleanup(mockStalwart.Close)
 
 	core, err := domaincore.New(mockStalwart.URL, "sync", "secret")
 	if err != nil {
@@ -188,6 +186,19 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return dir, failSetAliases, createdAccounts, deletedAccounts
+}
+
+func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx := t.Context()
+
+	integrations := integration.New(pool)
+	if err := integrations.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, failSetAliases, createdAccounts, deletedAccounts := aliasTestDirectory(t, pool)
 	scopedKey, err := integrations.CreateKey(ctx, integration.CreateKeyInput{
 		Name:           "Scoped Key",
 		Scopes:         []string{"mailboxes:write", "mailboxes:read"},
@@ -322,6 +333,15 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		}
 		before := deletedAccounts.Load()
 		for _, address := range []string{"existing@allowed.test", "legacy@allowed.test", "stale@allowed.test"} {
+			for _, test := range []struct {
+				method, path string
+				body         any
+			}{{"PATCH", "/password", map[string]string{"password": "updated-password"}}, {"PUT", "/aliases", map[string]any{"aliases": []any{}}}} {
+				resp := doReq(test.method, "/open/v1/mailboxes/"+address+test.path, test.body, "")
+				if resp.Code != 403 {
+					t.Fatal(address, test.method, resp.Code, resp.Body.String())
+				}
+			}
 			w := doReq("DELETE", "/open/v1/mailboxes/"+address, nil, "")
 			if w.Code != 403 || deletedAccounts.Load() != before {
 				t.Fatal(address, w.Code, w.Body.String())

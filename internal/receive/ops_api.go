@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,13 @@ func (api *API) audit(r *http.Request, actor, actorType, action, resourceType, r
 	if api.Ops == nil {
 		return
 	}
+	if active, ok := r.Context().Value(sessionKey{}).(session); ok && active.identity.AuthSource != "" {
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["authSource"] = active.identity.AuthSource
+		meta["principalId"] = principalID(active.identity)
+	}
 	if actor == "" {
 		if u, ok := api.current(r); ok {
 			actor = u.Name
@@ -62,10 +70,10 @@ func (api *API) audit(r *http.Request, actor, actorType, action, resourceType, r
 	})
 }
 
-func (api *API) registerOpsAdmin(router chi.Router) {
-	router.Patch("/mailboxes/{address}/settings", api.adminUpdateMailboxSettings)
-	router.Get("/mailboxes/{address}/vacation", api.adminGetMailboxVacation)
-	router.Put("/mailboxes/{address}/vacation", api.adminSetMailboxVacation)
+func (api *API) registerOpsAdmin(router, scoped chi.Router) {
+	scoped.Patch("/mailboxes/{address}/settings", api.adminUpdateMailboxSettings)
+	scoped.Get("/mailboxes/{address}/vacation", api.adminGetMailboxVacation)
+	scoped.Put("/mailboxes/{address}/vacation", api.adminSetMailboxVacation)
 
 	router.Get("/rules", api.adminListRules)
 	router.Post("/rules", api.adminCreateRule)
@@ -73,9 +81,9 @@ func (api *API) registerOpsAdmin(router chi.Router) {
 	router.Delete("/rules/{id}", api.adminDeleteRule)
 	router.Post("/rules/test", api.adminTestRules)
 
-	router.Get("/quarantine", api.adminListQuarantine)
-	router.Post("/quarantine/release", api.adminQuarantineRelease)
-	router.Post("/quarantine/delete", api.adminQuarantineDelete)
+	scoped.Get("/quarantine", api.adminListQuarantine)
+	scoped.Post("/quarantine/release", api.adminQuarantineRelease)
+	scoped.Post("/quarantine/delete", api.adminQuarantineDelete)
 
 	router.Get("/relays", api.adminListRelays)
 	router.Post("/relays", api.adminCreateRelay)
@@ -91,7 +99,7 @@ func (api *API) registerOpsAdmin(router chi.Router) {
 	router.Post("/diagnostics/run", api.adminDiagnostics)
 
 	router.Get("/logs/audit", api.adminListAuditLogs)
-	router.Get("/logs/deliveries", api.adminListDeliveryLogs)
+	scoped.Get("/logs/deliveries", api.adminListDeliveryLogs)
 }
 
 func (api *API) adminUpdateMailboxSettings(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +120,7 @@ func (api *API) adminUpdateMailboxSettings(w http.ResponseWriter, r *http.Reques
 		"quotaBytes":  rec.QuotaBytes,
 		"description": rec.Description,
 	})
+	rec.Aliases = adminSession(r).visibleAliases(rec.Aliases)
 	answer(w, 200, map[string]any{"mailbox": rec})
 }
 
@@ -310,7 +319,7 @@ func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
-	all := api.addresses()
+	all := api.adminAddresses(r)
 	params := r.URL.Query()
 	ids := all
 	if mb := strings.ToLower(strings.TrimSpace(params.Get("mailbox"))); mb != "" {
@@ -344,6 +353,34 @@ type quarantineRef struct {
 	ID        string `json:"id"`
 }
 
+type junkFolders map[*stalwart.Client]string
+
+func (cache junkFolders) messageState(ctx context.Context, client *stalwart.Client, id string) string {
+	if client == nil {
+		return ""
+	}
+	junk, ok := cache[client]
+	if !ok {
+		folders, err := client.Folders(ctx)
+		if err == nil {
+			for _, folder := range folders {
+				if folder.Role == "junk" {
+					junk = folder.ID
+					break
+				}
+			}
+		}
+		cache[client] = junk
+	}
+	if junk == "" {
+		return ""
+	}
+	msgs, _, err := client.Get(ctx, []string{id})
+	if err == nil && len(msgs) == 1 && msgs[0].ID == id && slices.Contains(msgs[0].FolderIDs, junk) {
+		return msgs[0].State
+	}
+	return ""
+}
 func (api *API) adminQuarantineRelease(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Items []quarantineRef `json:"items"`
@@ -357,15 +394,23 @@ func (api *API) adminQuarantineRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	released := 0
 	for _, ref := range body.Items {
+		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
+			fail(w, 403, "未授权的邮箱")
+			return
+		}
+	}
+	junk := junkFolders{}
+	for _, ref := range body.Items {
 		client := api.client(ref.MailboxID)
-		if client == nil {
+		state := junk.messageState(r.Context(), client, ref.ID)
+		if state == "" {
 			continue
 		}
 		inboxID, err := client.EnsureFolder(r.Context(), "inbox")
 		if err != nil {
 			continue
 		}
-		if err := client.Update(r.Context(), ref.ID, stalwart.Update{FolderID: inboxID}); err != nil {
+		if err := client.Update(r.Context(), ref.ID, stalwart.Update{FolderID: inboxID, IfInState: state}); err != nil {
 			continue
 		}
 		_ = api.Store.Refresh(r.Context(), ref.MailboxID, client, ref.ID)
@@ -388,11 +433,19 @@ func (api *API) adminQuarantineDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	deleted := 0
 	for _, ref := range body.Items {
+		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
+			fail(w, 403, "未授权的邮箱")
+			return
+		}
+	}
+	junk := junkFolders{}
+	for _, ref := range body.Items {
 		client := api.client(ref.MailboxID)
-		if client == nil {
+		state := junk.messageState(r.Context(), client, ref.ID)
+		if state == "" {
 			continue
 		}
-		if err := client.Destroy(r.Context(), ref.ID); err != nil {
+		if err := client.Destroy(r.Context(), ref.ID, state); err != nil {
 			continue
 		}
 		_ = api.Store.DeleteMessage(r.Context(), ref.MailboxID, ref.ID)
@@ -600,7 +653,7 @@ func (api *API) adminListDeliveryLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	all := api.addresses()
+	all := api.adminAddresses(r)
 	domainFilter := strings.ToLower(strings.TrimSpace(q.Get("domain")))
 	mbFilter := strings.ToLower(strings.TrimSpace(q.Get("mailbox")))
 	ids := make([]string, 0, len(all))

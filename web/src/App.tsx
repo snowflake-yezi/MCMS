@@ -18,6 +18,7 @@ import { MailboxesPage } from './pages/MailboxesPage'
 import { MailWorkspacePage } from './pages/MailWorkspacePage'
 import { QuarantinePage } from './pages/QuarantinePage'
 import { RelaysPage } from './pages/RelaysPage'
+import { UsersPage } from './pages/UsersPage'
 import { RulesPage } from './pages/RulesPage'
 
 // Supports legacy bookmarks & start-mcms.cmd links like /#mailboxes, /#domains, /#inbox?mailbox=...
@@ -69,7 +70,7 @@ export function App() {
 
   useEffect(() => {
     function handleExpired() {
-      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
+      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'users', 'integrations']) {
         cache.removeQueries({ queryKey: [key] })
       }
       cache.setQueryData(['session'], { user: null, configured: true })
@@ -83,7 +84,7 @@ export function App() {
     try {
       await api('/api/v1/logout', 'POST', {})
       cache.setQueryData(['session'], { user: null, configured: true })
-      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
+      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'users', 'integrations']) {
         cache.removeQueries({ queryKey: [key] })
       }
       setNotice('')
@@ -142,7 +143,8 @@ export function App() {
   }
 
   const user = session.data.user
-  const defaultHome = user.admin ? '/overview' : '/mail'
+  const managesDomains = user.admin || !!user.domainAdmin
+  const defaultHome = managesDomains ? '/overview' : '/mail'
 
   return (
     <>
@@ -160,8 +162,8 @@ export function App() {
           path="/overview"
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
-              <AdminOnly admin={user.admin}>
-                <DashboardPage username={user.name} />
+              <AdminOnly admin={managesDomains}>
+                <DashboardPage superAdmin={user.admin} username={user.name} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -170,8 +172,8 @@ export function App() {
           path="/domains"
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
-              <AdminOnly admin={user.admin}>
-                <DomainsPage username={user.name} />
+              <AdminOnly admin={managesDomains}>
+                <DomainsPage superAdmin={user.admin} username={user.name} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -180,8 +182,8 @@ export function App() {
           path="/mailboxes"
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
-              <AdminOnly admin={user.admin}>
-                <MailboxesPage username={user.name} />
+              <AdminOnly admin={managesDomains}>
+                <MailboxesPage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={user.name} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -200,8 +202,8 @@ export function App() {
           path="/quarantine"
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
-              <AdminOnly admin={user.admin}>
-                <QuarantinePage username={user.name} />
+              <AdminOnly admin={managesDomains}>
+                <QuarantinePage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={user.name} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -230,8 +232,8 @@ export function App() {
           path="/logs"
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
-              <AdminOnly admin={user.admin}>
-                <LogsPage username={user.name} />
+              <AdminOnly admin={managesDomains}>
+                <LogsPage superAdmin={user.admin} username={user.name} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -246,6 +248,7 @@ export function App() {
             </ConsoleLayout>
           }
         />
+        <Route path="/users" element={<ConsoleLayout user={user} onLogout={handleLogout}><AdminOnly admin={user.admin}><UsersPage userId={user.id} username={user.name} /></AdminOnly></ConsoleLayout>} />
         <Route path="*" element={<Navigate to={defaultHome} replace />} />
       </Routes>
     </>

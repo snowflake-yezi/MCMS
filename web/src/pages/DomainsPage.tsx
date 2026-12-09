@@ -324,7 +324,7 @@ function DomainRegistrationModal({
   )
 }
 
-function DomainDNSTab({ domain, username }: { domain: Domain; username: string }) {
+function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; username: string; superAdmin: boolean }) {
   const client = useQueryClient()
   const toast = useToast()
   const dns = useDomainDNS(username, domain.id)
@@ -607,9 +607,9 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
             </p>
           </div>
         </div>
-        <Button variant="outline" size="xs" onClick={() => setRotateConfirm(true)}>
+        {superAdmin && <Button variant="outline" size="xs" onClick={() => setRotateConfirm(true)}>
           轮换 DKIM 密钥
-        </Button>
+        </Button>}
       </div>
 
       <ConfirmDialog
@@ -838,7 +838,7 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
   )
 }
 
-export function DomainsPage({ username }: { username: string }) {
+export function DomainsPage({ username, superAdmin }: { username: string; superAdmin: boolean }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
@@ -852,6 +852,16 @@ export function DomainsPage({ username }: { username: string }) {
   const [regModalOpen, setRegModalOpen] = useState(false)
 
   const list = domainsQuery.data?.domains ?? []
+  const [deleteTarget, setDeleteTarget] = useState<Domain | null>(null)
+  const removeDomain = useMutation({
+    mutationFn: (id: string) => api(domainPath(id), 'DELETE'),
+    onSuccess: async () => {
+      setDeleteTarget(null)
+      await Promise.all([domainsQuery.refetch(), client.invalidateQueries({ queryKey: ['overview', username] })])
+      toast.success('域名已删除')
+    },
+    onError: (err) => toast.error('删除失败', err.message),
+  })
   const selectedId = searchParams.get('selected') || ''
   const active = list.find((d) => d.id === selectedId) || list[0]
 
@@ -891,8 +901,9 @@ export function DomainsPage({ username }: { username: string }) {
           </Badge>
         }
         description="1 步接入托管域名，统一检查 MX / SPF / DKIM / DMARC 生效状态与泛收件路由。"
-        actions={
+        actions={superAdmin &&
           <>
+            {active && <Button variant="outline" size="sm" disabled={(active.mailboxCount ?? 0)>0} onClick={() => setDeleteTarget(active)}>删除域名</Button>}
             <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
               <Search className="h-3.5 w-3.5" />
               查域名注册
@@ -943,7 +954,7 @@ export function DomainsPage({ username }: { username: string }) {
             icon={<Globe className="h-5 w-5" />}
             title="尚未接入任何邮件域名"
             description="点击下方按钮输入你持有的域名，系统将自动生成 DKIM 密钥并给出完整的 DNS 配置指引。"
-            action={
+            action={superAdmin &&
               <Button size="sm" onClick={() => setConnectOpen(true)}>
                 <Plus className="h-3.5 w-3.5" />
                 接入第一个域名
@@ -1083,7 +1094,7 @@ export function DomainsPage({ username }: { username: string }) {
               </div>
 
               <CardContent>
-                {tab === 'dns' && <DomainDNSTab key={active.id} domain={active} username={username} />}
+                {tab === 'dns' && <DomainDNSTab superAdmin={superAdmin} key={active.id} domain={active} username={username} />}
                 {tab === 'mailboxes' && <DomainMailboxesTab domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab
@@ -1098,10 +1109,11 @@ export function DomainsPage({ username }: { username: string }) {
         </div>
       )}
 
+      <ConfirmDialog open={!!deleteTarget && superAdmin} title="删除域名" description={`确认删除空域名 ${deleteTarget?.name ?? ''}？`} onClose={() => setDeleteTarget(null)} onConfirm={() => deleteTarget && removeDomain.mutate(deleteTarget.id)} danger loading={removeDomain.isPending} />
       {/* Modals */}
       <ConnectDomainModal
         key={`${connectOpen}-${prefillDomain}`}
-        open={connectOpen}
+        open={superAdmin && connectOpen}
         onClose={() => {
           setConnectOpen(false)
           if (searchParams.has('add')) {

@@ -461,7 +461,7 @@ func (api *API) openResetMailboxPassword(w http.ResponseWriter, r *http.Request)
 		password = generateRandomPassword(24)
 		generated = true
 	}
-	if err := api.Directory.ResetMailboxPassword(r.Context(), address, password); err != nil {
+	if err := api.Directory.ResetMailboxPasswordScoped(r.Context(), address, password, api.openKey(r).AllowsDomain); err != nil {
 		audit.markPartial(err)
 		directoryError(w, err)
 		return

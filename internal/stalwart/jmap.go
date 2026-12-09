@@ -42,6 +42,7 @@ type Attachment struct {
 	Size               int64
 }
 type Message struct {
+	State                                    string `json:"-"`
 	ReplyTo                                  []Address
 	MessageID, InReplyTo, References         []string
 	DeliveredTo                              []string
@@ -53,6 +54,7 @@ type Message struct {
 	Attachments                              []Attachment
 }
 type Update struct {
+	IfInState     string
 	Seen, Flagged *bool
 	FolderID      string
 }
@@ -62,6 +64,8 @@ type discovery struct {
 	Primary     map[string]string `json:"primaryAccounts"`
 }
 type Client struct {
+	mailboxUID     string
+	accountID      string
 	endpoint       *url.URL
 	user, password string
 	http           *http.Client
@@ -88,6 +92,15 @@ func New(raw, user, password string) (*Client, error) {
 	}}
 	return client, nil
 }
+
+// Fresh starts discovery without inheriting a prior account incarnation.
+func (client *Client) Fresh() *Client {
+	return &Client{endpoint: client.endpoint, user: client.user, password: client.password, http: client.http}
+}
+
+// PinAccount binds a newly constructed client before publication.
+func (client *Client) PinAccount(id, uid string) { client.accountID = id; client.mailboxUID = uid }
+func (client *Client) MailboxUID() string        { return client.mailboxUID }
 func (client *Client) sameOrigin(address *url.URL) bool {
 	return address.Scheme == client.endpoint.Scheme && strings.EqualFold(address.Host, client.endpoint.Host) && address.User == nil
 }
@@ -132,6 +145,9 @@ func (client *Client) discover(ctx context.Context) (discovery, error) {
 	}
 	if session.APIURL == "" || session.Primary[mailCapability] == "" || !strings.Contains(session.DownloadURL, "{accountId}") || !strings.Contains(session.DownloadURL, "{blobId}") {
 		return session, errors.New("incomplete JMAP session")
+	}
+	if client.accountID != "" && client.accountID != session.Primary[mailCapability] {
+		return discovery{}, errors.New("JMAP account changed")
 	}
 	client.session = &session
 	client.expires = time.Now().Add(3 * time.Minute)
@@ -271,6 +287,7 @@ func threadIDs(ids []string) []string {
 }
 func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyBudget int, properties []string) ([]Message, []string, error) {
 	var data struct {
+		State    string
 		List     []email
 		NotFound []string
 	}
@@ -297,7 +314,7 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 	}
 	messages := make([]Message, 0, len(data.List))
 	for _, item := range data.List {
-		msg := Message{ID: item.ID, BlobID: item.BlobID, Subject: item.Subject, Preview: item.Preview, ReceivedAt: item.ReceivedAt, From: item.From, To: item.To, Cc: item.Cc, Seen: item.Keywords["$seen"], Flagged: item.Keywords["$flagged"]}
+		msg := Message{State: data.State, ID: item.ID, BlobID: item.BlobID, Subject: item.Subject, Preview: item.Preview, ReceivedAt: item.ReceivedAt, From: item.From, To: item.To, Cc: item.Cc, Seen: item.Keywords["$seen"], Flagged: item.Keywords["$flagged"]}
 		msg.ReplyTo = item.ReplyTo
 		msg.MessageID = threadIDs(item.MessageID)
 		msg.InReplyTo = threadIDs(item.InReplyTo)
@@ -414,7 +431,11 @@ func (client *Client) Update(ctx context.Context, id string, update Update) erro
 		patch["mailboxIds"] = map[string]bool{update.FolderID: true}
 	}
 	var result struct{ Updated map[string]json.RawMessage }
-	err := client.call(ctx, "Email/set", map[string]any{"update": map[string]any{id: patch}}, &result)
+	args := map[string]any{"update": map[string]any{id: patch}}
+	if update.IfInState != "" {
+		args["ifInState"] = update.IfInState
+	}
+	err := client.call(ctx, "Email/set", args, &result)
 	if err != nil {
 		return err
 	}
@@ -449,12 +470,12 @@ func (client *Client) EnsureFolder(ctx context.Context, role string) (string, er
 	return "", errors.New("folder creation failed")
 }
 
-func (client *Client) Destroy(ctx context.Context, id string) error {
+func (client *Client) Destroy(ctx context.Context, id, state string) error {
 	var result struct {
 		Destroyed    []string
 		NotDestroyed map[string]json.RawMessage
 	}
-	err := client.call(ctx, "Email/set", map[string]any{"destroy": []string{id}}, &result)
+	err := client.call(ctx, "Email/set", map[string]any{"destroy": []string{id}, "ifInState": state}, &result)
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/auth"
 	"mcms/internal/domain"
 	"mcms/internal/domaincore"
 	"mcms/internal/httpserver"
@@ -58,7 +59,6 @@ func run() error {
 		}
 	}
 	receiver := &receive.API{
-		Clients:      make(map[string]*stalwart.Client),
 		Secure:       os.Getenv("MCMS_SECURE_COOKIES") == "true",
 		JMAPURL:      os.Getenv("MCMS_JMAP_SESSION_URL"),
 		MXAddresses:  os.Getenv("MCMS_MX_ADDRESSES"),
@@ -74,6 +74,11 @@ func run() error {
 		}
 		defer pool.Close()
 		checks["postgres"] = pool.Ping
+		receiver.Auth = auth.New(pool)
+		if err := receiver.Auth.Migrate(ctx); err != nil {
+			return err
+		}
+		go receiver.Auth.Run(ctx)
 		receiver.Store = inbox.New(pool)
 		integrations := integration.New(pool)
 		if err := integrations.Migrate(ctx); err != nil {
@@ -128,11 +133,11 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			receiver.Clients[box.Address] = client
+			receiver.AddStaticClient(box.Address, client)
 		}
 	}
 	if directoryConfig := os.Getenv("MCMS_DIRECTORY_CONFIG"); directoryConfig != "" {
-		if pool == nil || receiver.JMAPURL == "" || len(receiver.Config.Users) == 0 {
+		if pool == nil || receiver.JMAPURL == "" || os.Getenv("MCMS_RECEIVE_CONFIG") == "" {
 			return errors.New("directory requires database and receiving configuration")
 		}
 		var service struct {

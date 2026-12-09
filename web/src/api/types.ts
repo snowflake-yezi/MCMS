@@ -1,4 +1,23 @@
+export type Role = 'super_admin' | 'domain_admin' | 'member'
+export interface PlatformUser {
+  id: string
+  username: string
+  displayName: string
+  role: Role
+  enabled: boolean
+  domainGrants: string[]
+  mailboxGrants: Record<string, string>
+  activeSessions: number
+  lastLoginAt: string | null
+}
 export interface User {
+  id?: string
+  displayName?: string
+  role?: Role
+  superAdmin?: boolean
+  domainAdmin?: boolean
+  allowedDomains?: string[]
+  authSource?: 'db_user' | 'config_user' | 'mailbox'
   name: string
   admin: boolean
 }

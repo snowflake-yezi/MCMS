@@ -24,18 +24,18 @@ func routeParam(r *http.Request, name string) string {
 	return value
 }
 func (api *API) message(w http.ResponseWriter, r *http.Request) {
-	ids, ok := api.allowed(w, r)
+	scope, ok := api.authorizedMailboxes(w, r)
 	if !ok {
 		return
 	}
 	box, id := routeParam(r, "mailbox"), routeParam(r, "id")
-	if !has(ids, box) {
+	if !has(scope.ids, box) {
 		fail(w, 404, "找不到邮件")
 		return
 	}
-	client := api.client(box)
+	client := api.clientForUID(box, scope.owners[box])
 	if client == nil {
-		fail(w, 503, "邮箱未连接")
+		fail(w, 409, "邮箱身份已变更")
 		return
 	}
 	messages, _, err := client.Get(r.Context(), []string{id})

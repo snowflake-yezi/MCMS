@@ -26,7 +26,7 @@ import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { formatRelativeTime, parseSender } from '../lib/format'
 
-export function QuarantinePage({ username }: { username: string }) {
+export function QuarantinePage({ username, allowedDomains }: { username: string; allowedDomains?: string[] }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
@@ -39,7 +39,7 @@ export function QuarantinePage({ username }: { username: string }) {
   const qQuery = useQuarantine(username, mailboxFilter, search, true)
 
   const items = qQuery.data?.items ?? []
-  const mailboxes = boxesQuery.data?.mailboxes ?? []
+  const mailboxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
   const selectedList = useMemo(() => Object.values(selected), [selected])
   const allChecked = items.length > 0 && items.every((m) => !!selected[`${m.mailboxId}:${m.id}`])
 

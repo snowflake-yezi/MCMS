@@ -20,6 +20,7 @@ import (
 //go:embed schema.sql
 var schema string
 
+var ErrMailboxChanged = errors.New("mailbox identity changed")
 var ErrInvalidQuery = errors.New("invalid mailbox search")
 
 type NewMessageEvent struct {
@@ -82,6 +83,7 @@ type MailboxStats struct {
 }
 
 type Query struct {
+	Owners             map[string]string
 	MailboxIDs         []string
 	Folder             string
 	Text               string
@@ -211,7 +213,30 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
 		FROM mcms_inbox_message WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
 		" ORDER BY received_at DESC, mailbox_id, email_id LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	rows, err := store.pool.Query(ctx, statement, args...)
+	var db interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	} = store.pool
+	if query.Owners != nil {
+		for _, addr := range query.MailboxIDs {
+			if query.Owners[addr] == "" {
+				return result, ErrMailboxChanged
+			}
+		}
+		tx, err := store.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return result, err
+		}
+		defer tx.Rollback(ctx)
+		var changed bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_each_text($1::jsonb) b LEFT JOIN mcms_managed_mailbox m ON m.address=b.key LEFT JOIN mcms_static_mailbox s ON s.address=b.key WHERE b.value IS DISTINCT FROM coalesce(m.mailbox_uid,s.mailbox_uid,'static:'||b.key))`, query.Owners).Scan(&changed); err != nil {
+			return result, err
+		}
+		if changed {
+			return result, ErrMailboxChanged
+		}
+		db = tx
+	}
+	rows, err := db.Query(ctx, statement, args...)
 	if err != nil {
 		return result, err
 	}

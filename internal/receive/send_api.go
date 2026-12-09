@@ -24,7 +24,11 @@ func (api *API) sendCapabilities(w http.ResponseWriter, r *http.Request) {
 	if !ok || !api.requireOps(w) {
 		return
 	}
-	result, err := api.Ops.SendCapabilities(r.Context(), senderDomains(scope.ids, scope.records))
+	domains := senderDomains(scope.ids, scope.records)
+	if scope.senderScope != nil {
+		domains = slices.DeleteFunc(domains, func(d string) bool { return !slices.Contains(scope.senderScope, d) })
+	}
+	result, err := api.Ops.SendCapabilities(r.Context(), domains)
 	if err != nil {
 		fail(w, 500, "读取发信能力失败")
 		return
@@ -120,6 +124,9 @@ type sendForm struct {
 	Attachments boundedAttachments `json:"attachments"`
 }
 
+func (scope mailboxScope) allowsSender(address string) bool {
+	return scope.senderScope == nil || slices.Contains(scope.senderScope, addressDomain(address))
+}
 func senderDomains(ids []string, records map[string]domain.MailboxRecord) []string {
 	seen := map[string]bool{}
 	var domains []string
@@ -189,6 +196,9 @@ func (api *API) sendScope(w http.ResponseWriter, r *http.Request) (mailboxScope,
 		return scope, false
 	}
 	scope.records = records
+	if len(key.AllowedDomains) > 0 {
+		scope.senderScope = key.AllowedDomains
+	}
 	for _, addr := range api.addresses() {
 		if key.AllowsAddress(addr) {
 			if uid, ok := api.mailboxIdentity(addr, records); ok {
@@ -269,7 +279,7 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if open && !key.AllowsAddress(from) {
+	if !scope.allowsSender(from) || open && !key.AllowsAddress(from) {
 		fail(w, 403, "不可使用该发件地址")
 		return
 	}
@@ -303,7 +313,7 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "clientKey 无效")
 		return
 	}
-	m, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments})
+	m, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{SenderDomains: scope.senderScope, RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments})
 	id = m.ID
 	if !open {
 		status = sendResponse(w, m, err)
@@ -345,7 +355,7 @@ func (api *API) replaySend(w http.ResponseWriter, r *http.Request, scope mailbox
 		return
 	}
 	audit.id = ref.ID
-	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, ref.ID, key.AllowedDomains...)
+	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, ref.ID, scope.senderScope...)
 	if errors.Is(err, ops.ErrNotFound) {
 		answer(w, 409, map[string]string{"error": "该发信请求已提交过，原发信记录已删除", "sentId": ref.ID})
 		return
@@ -422,7 +432,7 @@ func (api *API) listSent(w http.ResponseWriter, r *http.Request) {
 	if !api.requireOps(w) {
 		return
 	}
-	result, err := api.Ops.ListSentMessages(r.Context(), scope.owners, mailbox, q.Get("q"), limit, offset, api.openKey(r).AllowedDomains...)
+	result, err := api.Ops.ListSentMessages(r.Context(), scope.owners, mailbox, q.Get("q"), limit, offset, scope.senderScope...)
 	if err != nil {
 		fail(w, 500, "读取发信记录失败")
 		return
@@ -443,7 +453,7 @@ func (api *API) getSent(w http.ResponseWriter, r *http.Request) {
 	if !ok || !api.requireOps(w) {
 		return
 	}
-	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, chi.URLParam(r, "id"), api.openKey(r).AllowedDomains...)
+	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, chi.URLParam(r, "id"), scope.senderScope...)
 	if err != nil {
 		sentError(w, err)
 		return
@@ -457,7 +467,7 @@ func (api *API) deleteSent(w http.ResponseWriter, r *http.Request) {
 	}
 	user := scope.user
 	id := chi.URLParam(r, "id")
-	err := api.Ops.DeleteSentMessage(r.Context(), scope.owners, id)
+	err := api.Ops.DeleteSentMessage(r.Context(), scope.owners, id, scope.senderScope...)
 	status := "ok"
 	if err != nil {
 		status = "error"

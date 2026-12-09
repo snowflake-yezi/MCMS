@@ -5,8 +5,10 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"mcms/internal/auth"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,10 +19,31 @@ import (
 	"mcms/internal/stalwart"
 )
 
+type clientEntry struct {
+	client         *stalwart.Client
+	uid, accountID string
+	static         bool
+}
+
+func (api *API) clientForUID(addr, uid string) *stalwart.Client {
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	e := api.Clients[addr]
+	if uid == "" || e.uid != uid {
+		return nil
+	}
+	return e.client
+}
+func (api *API) AddStaticClient(address string, c *stalwart.Client) {
+	if api.Clients == nil {
+		api.Clients = map[string]clientEntry{}
+	}
+	api.Clients[address] = clientEntry{client: c, static: true}
+}
 func (api *API) client(address string) *stalwart.Client {
 	api.boxesMutex.RLock()
 	defer api.boxesMutex.RUnlock()
-	return api.Clients[address]
+	return api.Clients[address].client
 }
 
 func (api *API) addresses() []string {
@@ -63,14 +86,92 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 	// At startup Clients contains the credentials from receive.json. Keep these
 	// available if an overlapping managed account is later removed.
 	staticClients := maps.Clone(api.Clients)
+	clear(api.Clients)
 	type worker struct {
 		uid    string
 		cancel context.CancelFunc
 	}
 	workers := map[string]worker{}
+	if api.Clients == nil {
+		api.Clients = map[string]clientEntry{}
+	}
+	managed := map[string]domain.MailboxRecord{}
+	refresh := func(probeCtx context.Context) error {
+		for addr, template := range staticClients {
+			if _, ok := managed[addr]; ok {
+				continue
+			}
+			c := template.client
+			uid := "static:" + addr
+			accountID := ""
+			if api.Auth != nil && api.JMAPURL != "" {
+				c = c.Fresh()
+				var err error
+				accountID, err = c.AccountID(probeCtx)
+				if err != nil {
+					slog.Warn("static mailbox probe failed; isolating mailbox", "mailbox", addr, "error", err)
+					if w, ok := workers[addr]; ok {
+						w.cancel()
+						delete(workers, addr)
+					}
+					delete(api.Clients, addr)
+					continue
+				}
+				uid, err = api.Auth.StaticIdentity(probeCtx, addr, accountID)
+				if err != nil {
+					slog.Warn("static mailbox identity resolution failed; isolating mailbox", "mailbox", addr, "error", err)
+					if w, ok := workers[addr]; ok {
+						w.cancel()
+						delete(workers, addr)
+					}
+					delete(api.Clients, addr)
+					continue
+				}
+				c.PinAccount(accountID, uid)
+			}
+			if w, ok := workers[addr]; ok {
+				if w.uid == uid {
+					continue
+				}
+				w.cancel()
+			}
+			api.Clients[addr] = clientEntry{c, uid, accountID, true}
+			work, cancel := context.WithCancel(ctx)
+			workers[addr] = worker{uid, cancel}
+			if api.Store != nil {
+				go api.Store.Run(work, addr, c, 4*time.Second)
+			}
+		}
+		return nil
+	}
+	api.refreshStatic = func(ctx context.Context) error {
+		api.boxesMutex.Lock()
+		defer api.boxesMutex.Unlock()
+		return refresh(ctx)
+	}
+	if len(staticClients) > 0 && api.Auth != nil && api.JMAPURL != "" {
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := api.refreshStatic(ctx); err != nil && ctx.Err() == nil {
+						slog.Warn("static mailbox refresh failed", "error", err)
+					}
+				}
+			}
+		}()
+	}
 	return func(records map[string]domain.MailboxRecord) {
 		api.boxesMutex.Lock()
 		defer api.boxesMutex.Unlock()
+		managed = maps.Clone(records)
+		if err := refresh(ctx); err != nil {
+			slog.Error("static mailbox refresh failed", "error", err)
+		}
 		api.mutex.Lock()
 		for key, active := range api.sessions {
 			if !active.user.Admin && !api.bindingsMatch(active, records) {
@@ -80,10 +181,24 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		api.mutex.Unlock()
 		wanted := map[string]string{}
 		for addr := range staticClients {
-			wanted[addr] = ""
+			if entry := api.Clients[addr]; entry.static && entry.uid != "" {
+				wanted[addr] = entry.uid
+			}
 		}
 		for addr, rec := range records {
 			wanted[addr] = rec.MailboxUID
+		}
+		if api.Auth != nil {
+			valid := make(map[string]string, len(wanted))
+			for _, box := range api.Config.Mailboxes {
+				valid[box.Address] = wanted[box.Address]
+			}
+			for addr, rec := range records {
+				valid[addr] = rec.MailboxUID
+			}
+			if err := api.Auth.RevokeStaleMailboxSessions(ctx, valid); err != nil {
+				slog.Error("revoke stale mailbox sessions", "error", err)
+			}
 		}
 		for addr, w := range workers {
 			uid, ok := wanted[addr]
@@ -97,8 +212,15 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			if _, running := workers[addr]; running {
 				continue
 			}
-			client := staticClients[addr]
-			if _, managed := records[addr]; managed {
+			client := staticClients[addr].client
+			if rec, isManaged := records[addr]; isManaged {
+				// Never publish an unpinned client for a managed row without an AccountID;
+				// wait for reconciliation to resolve and bind the upstream account identity.
+				if rec.AccountID == "" {
+					delete(api.Clients, addr)
+					slog.Warn("skipping unpinned managed mailbox pending reconciliation", "mailbox", addr)
+					continue
+				}
 				var err error
 				client, err = stalwart.New(api.JMAPURL, addr+"%"+username, password)
 				if err != nil {
@@ -109,44 +231,94 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			}
 			work, cancel := context.WithCancel(ctx)
 			workers[addr] = worker{uid, cancel}
-			api.Clients[addr] = client
-			go api.Store.Run(work, addr, client, 4*time.Second)
+			client.PinAccount(records[addr].AccountID, uid)
+			api.Clients[addr] = clientEntry{client: client, uid: uid, accountID: records[addr].AccountID}
+			if api.Store != nil {
+				go api.Store.Run(work, addr, client, 4*time.Second)
+			}
 		}
 	}
 }
 
-func (api *API) registerAdmin(router chi.Router) {
-	router.Use(func(next http.Handler) http.Handler {
+type adminSessionKey struct{}
+
+func adminSession(r *http.Request) session {
+	active, _ := r.Context().Value(adminSessionKey{}).(session)
+	return active
+}
+func (api *API) adminAddresses(r *http.Request) []string {
+	s := adminSession(r)
+	return slices.DeleteFunc(api.addresses(), func(addr string) bool { return !s.allowDomain(addressDomain(addr)) })
+}
+func (api *API) requireSuperAdmin(next http.Handler) http.Handler {
+	return api.requireAdmin(next, false)
+}
+func (api *API) requireDomainOrSuperAdmin(next http.Handler) http.Handler {
+	return api.requireAdmin(next, true)
+}
+func (api *API) requireAdmin(next http.Handler, domainAllowed bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active, ok := api.currentSession(r)
+		if !ok {
+			fail(w, 401, "请先登录")
+			return
+		}
+		if active.role() != auth.SuperAdmin && !(domainAllowed && active.role() == auth.DomainAdmin) {
+			fail(w, 403, "权限不足")
+			return
+		}
+		if domainAllowed && active.role() == auth.DomainAdmin {
+			if addr := routeParam(r, "address"); addr != "" && !active.allowDomain(addressDomain(addr)) {
+				fail(w, 403, "未授权的域名")
+				return
+			}
+			if id := routeParam(r, "id"); id != "" {
+				if api.Directory == nil {
+					fail(w, 503, "邮件目录未初始化")
+					return
+				}
+				item, err := api.Directory.Entry(r.Context(), id)
+				if err != nil {
+					directoryError(w, err)
+					return
+				}
+				if !active.allowDomain(item.Name) {
+					fail(w, 403, "未授权的域名")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), adminSessionKey{}, active)))
+	})
+}
+func (api *API) registerAdmin(root chi.Router) {
+	super := root.With(api.requireSuperAdmin)
+	api.registerUsers(super)
+	directoryReady := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user, ok := api.current(r)
-			if !ok {
-				fail(w, 401, "请先登录")
-				return
-			}
-			if !user.Admin {
-				fail(w, 403, "需要平台管理员权限")
-				return
-			}
 			if api.Directory == nil {
-				fail(w, 503, "此实例尚未配置邮件目录服务")
+				fail(w, 503, "邮件目录未初始化")
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
-	})
-	router.Get("/overview", api.overview)
-	router.Get("/domains", api.domains)
+	}
+	router := super.With(directoryReady)
+	scoped := root.With(api.requireDomainOrSuperAdmin, directoryReady)
+	scoped.Get("/overview", api.overview)
+	scoped.Get("/domains", api.domains)
 	router.Post("/domains", api.domains)
 	router.Post("/domains/reconcile", api.reconcile)
-	router.Patch("/domains/{id}", api.updateDomain)
-	router.Get("/domains/{id}/dns", api.domainDNS)
-	router.Post("/domains/{id}/dns/check", api.domainDNS)
+	scoped.Patch("/domains/{id}", api.updateDomain)
+	scoped.Get("/domains/{id}/dns", api.domainDNS)
+	scoped.Post("/domains/{id}/dns/check", api.domainDNS)
 	router.Post("/domains/{id}/dkim/rotate", api.rotate)
-	router.Get("/domains/{id}/mailboxes", api.domainMailboxes)
-	router.Post("/domains/{id}/mailboxes", api.domainMailboxes)
-	router.Patch("/mailboxes/{address}/password", api.adminResetMailboxPassword)
-	router.Put("/mailboxes/{address}/aliases", api.adminUpdateMailboxAliases)
-	router.Delete("/mailboxes/{address}", api.adminDeleteMailbox)
+	scoped.Get("/domains/{id}/mailboxes", api.domainMailboxes)
+	scoped.Post("/domains/{id}/mailboxes", api.domainMailboxes)
+	scoped.Patch("/mailboxes/{address}/password", api.adminResetMailboxPassword)
+	scoped.Put("/mailboxes/{address}/aliases", api.adminUpdateMailboxAliases)
+	scoped.Delete("/mailboxes/{address}", api.adminDeleteMailbox)
+	router.Delete("/domains/{id}", api.deleteDomain)
 	router.Get("/registration", api.registration)
 
 	router.Get("/api-keys", api.adminListAPIKeys)
@@ -163,7 +335,7 @@ func (api *API) registerAdmin(router chi.Router) {
 	router.Get("/webhook-deliveries", api.adminListWebhookDeliveries)
 	router.Post("/webhook-deliveries/{id}/replay", api.adminReplayWebhookDelivery)
 
-	api.registerOpsAdmin(router)
+	api.registerOpsAdmin(router, scoped)
 }
 
 func (api *API) overview(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +345,8 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 		directoryError(w, err)
 		return
 	}
+	active := adminSession(r)
+	domainList = slices.DeleteFunc(domainList, func(d domain.Entry) bool { return !active.allowDomain(d.Name) })
 	var enabledDomains, pausedDomains, dnsOK, dnsAttention, dnsUnchecked int
 	for _, item := range domainList {
 		if item.Enabled {
@@ -189,13 +363,15 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 			dnsUnchecked++
 		}
 	}
-	addresses := api.addresses()
+	addresses := api.adminAddresses(r)
 	var totalMsgs, unreadMsgs, starredMsgs, recent24h, junkMsgs int64
 	recentItems := []inbox.Item{}
 	dailyVolume := []inbox.DayVolume{}
 	var dbBytes int64
 	if api.Store != nil {
-		dbBytes = api.Store.DatabaseSize(ctx)
+		if active.user.Admin {
+			dbBytes = api.Store.DatabaseSize(ctx)
+		}
 		if len(addresses) > 0 {
 			if stats, statsErr := api.Store.Stats(ctx, addresses); statsErr == nil {
 				for _, st := range stats {
@@ -219,18 +395,25 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 	var totalUsedBytes, totalQuotaBytes int64
 	var totalAliases int
 	if recs, recErr := api.Directory.ListMailboxRecords(ctx); recErr == nil {
-		for _, rec := range recs {
+		for addr, rec := range recs {
+			if !active.allowDomain(addressDomain(addr)) {
+				continue
+			}
 			totalUsedBytes += rec.UsedBytes
 			totalQuotaBytes += rec.QuotaBytes
-			totalAliases += len(rec.Aliases)
+			for _, a := range rec.Aliases {
+				if active.allowDomain(addressDomain(a.Address)) {
+					totalAliases++
+				}
+			}
 		}
 	}
 	var rulesEnabled, relaysEnabled, apiKeysActive, webhooksActive int
-	if api.Ops != nil {
+	if api.Ops != nil && active.user.Admin {
 		rulesEnabled = api.Ops.CountEnabledRules(ctx)
 		relaysEnabled = api.Ops.CountRelays(ctx)
 	}
-	if api.Integrations != nil {
+	if api.Integrations != nil && active.user.Admin {
 		if keys, kErr := api.Integrations.ListKeys(ctx); kErr == nil {
 			for _, k := range keys {
 				if k.Enabled {
@@ -320,7 +503,7 @@ func (api *API) domains(w http.ResponseWriter, r *http.Request) {
 			directoryError(w, err)
 			return
 		}
-		if len(items) == 0 {
+		if len(items) == 0 && adminSession(r).user.Admin {
 			if err := api.Directory.Reconcile(r.Context()); err != nil {
 				directoryError(w, err)
 				return
@@ -331,6 +514,7 @@ func (api *API) domains(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		items = slices.DeleteFunc(items, func(d domain.Entry) bool { return !adminSession(r).allowDomain(d.Name) })
 		answer(w, 200, map[string]any{"domains": items})
 		return
 	}
@@ -391,6 +575,10 @@ func (api *API) updateDomain(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "每次请选择一个域名设置")
 		return
 	}
+	if input.CatchAll != nil && strings.TrimSpace(*input.CatchAll) != "" && !adminSession(r).allowDomain(addressDomain(*input.CatchAll)) {
+		fail(w, 403, "未授权的目标邮箱")
+		return
+	}
 	item, err := api.Directory.Update(r.Context(), routeParam(r, "id"), input.Enabled, input.CatchAll)
 	if err != nil {
 		directoryError(w, err)
@@ -415,13 +603,14 @@ func (api *API) domainMailboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		LocalPart string `json:"localPart"`
-		Password  string `json:"password"`
+		Aliases   []domain.AliasInput `json:"aliases"`
+		LocalPart string              `json:"localPart"`
+		Password  string              `json:"password"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	address, err := api.Directory.CreateMailbox(r.Context(), id, input.LocalPart, input.Password)
+	address, _, err := api.Directory.CreateMailboxScoped(r.Context(), id, input.LocalPart, input.Password, input.Aliases, adminSession(r).domainScope(), nil)
 	if errors.Is(err, domaincore.ErrConflict) {
 		fail(w, 409, "这个邮箱地址已存在，可在「邮箱账号」中查看")
 		return
@@ -453,7 +642,7 @@ func (api *API) adminResetMailboxPassword(w http.ResponseWriter, r *http.Request
 	if !readJSON(w, r, &input) {
 		return
 	}
-	if err := api.Directory.ResetMailboxPassword(r.Context(), address, input.Password); err != nil {
+	if err := api.Directory.ResetMailboxPasswordScoped(r.Context(), address, input.Password, adminSession(r).domainScope()); err != nil {
 		directoryError(w, err)
 		return
 	}
@@ -469,18 +658,19 @@ func (api *API) adminUpdateMailboxAliases(w http.ResponseWriter, r *http.Request
 	if !readJSON(w, r, &input) {
 		return
 	}
-	saved, err := api.Directory.UpdateMailboxAliases(r.Context(), address, input.Aliases)
+	saved, err := api.Directory.UpdateMailboxAliasesScoped(r.Context(), address, input.Aliases, adminSession(r).domainScope())
 	if err != nil {
 		directoryError(w, err)
 		return
 	}
+	saved = adminSession(r).visibleAliases(saved)
 	api.audit(r, "", "admin", "mailbox.aliases.update", "mailbox", address, "更新邮箱别名列表", "ok", map[string]any{"count": len(saved)})
 	answer(w, 200, map[string]any{"address": address, "aliases": saved})
 }
 
 func (api *API) adminDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 	address := routeParam(r, "address")
-	if err := api.Directory.DeleteMailbox(r.Context(), address); err != nil {
+	if err := api.Directory.DeleteMailboxScoped(r.Context(), address, adminSession(r).domainScope()); err != nil {
 		directoryError(w, err)
 		return
 	}
@@ -693,4 +883,26 @@ func (api *API) adminReplayWebhookDelivery(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	answer(w, 200, map[string]any{"delivery": delivery})
+}
+
+func (s session) domainScope() func(string) bool {
+	if s.role() == auth.SuperAdmin {
+		return nil
+	}
+	return s.allowDomain
+}
+func (api *API) deleteDomain(w http.ResponseWriter, r *http.Request) {
+	id := routeParam(r, "id")
+	if err := api.Directory.DeleteDomain(r.Context(), id); err != nil {
+		directoryError(w, err)
+		return
+	}
+	api.audit(r, "", "admin", "domain.delete", "domain", id, "删除域名", "ok", nil)
+	answer(w, 200, map[string]bool{"deleted": true})
+}
+
+func (s session) visibleAliases(aliases []domain.MailboxAlias) []domain.MailboxAlias {
+	return slices.DeleteFunc(aliases, func(a domain.MailboxAlias) bool {
+		return s.role() == auth.DomainAdmin && !s.allowDomain(addressDomain(a.Address))
+	})
 }

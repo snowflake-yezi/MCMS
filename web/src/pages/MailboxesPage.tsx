@@ -1055,7 +1055,7 @@ function VacationDrawer({
   )
 }
 
-export function MailboxesPage({ username }: { username: string }) {
+export function MailboxesPage({ username, allowedDomains }: { username: string; allowedDomains?: string[] }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
@@ -1105,7 +1105,7 @@ export function MailboxesPage({ username }: { username: string }) {
     setSearchParams(next, { replace: true })
   }
 
-  const allBoxes = boxesQuery.data?.mailboxes ?? []
+  const allBoxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
   const domains = domainsQuery.data?.domains ?? []
   const domainMap = useMemo(() => new Map(domains.map((d) => [d.name, d])), [domains])
 

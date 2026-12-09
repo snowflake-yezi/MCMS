@@ -55,7 +55,12 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		return empty, err
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		uid = "static:" + owner
+		err = tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid)
+		if errors.Is(err, pgx.ErrNoRows) {
+			uid = "static:" + owner
+		} else if err != nil {
+			return empty, err
+		}
 	}
 	if uid == "" || uid != in.MailboxUID {
 		return empty, ErrUnauthorizedSender
@@ -72,7 +77,11 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		}
 		var hash string
 		var deleted bool
-		err := tx.QueryRow(ctx, `SELECT request_hash, deleted_at IS NOT NULL FROM mcms_sent_message WHERE client_key_hash=$1 FOR SHARE`, keyHash).Scan(&hash, &deleted)
+		var senderDomain string
+		err := tx.QueryRow(ctx, `SELECT request_hash, deleted_at IS NOT NULL,lower(split_part(from_address,'@',2)) FROM mcms_sent_message WHERE client_key_hash=$1 FOR SHARE`, keyHash).Scan(&hash, &deleted, &senderDomain)
+		if err == nil && !deleted && in.SenderDomains != nil && !slices.Contains(in.SenderDomains, senderDomain) {
+			return empty, ErrUnauthorizedSender
+		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return empty, err
 		}
@@ -88,7 +97,7 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 	}
 	if in.RetryOf != "" {
 		var root string
-		err = tx.QueryRow(ctx, `SELECT root.id FROM mcms_sent_message attempt JOIN mcms_sent_message root ON root.id=coalesce(nullif(attempt.retry_of,''),attempt.id) WHERE attempt.id=$1 AND attempt.mailbox_id=$2 AND attempt.mailbox_uid=$3 AND attempt.deleted_at IS NULL AND root.mailbox_id=$2 AND root.mailbox_uid=$3 AND root.deleted_at IS NULL FOR UPDATE OF root`, in.RetryOf, owner, uid).Scan(&root)
+		err = tx.QueryRow(ctx, `SELECT root.id FROM mcms_sent_message attempt JOIN mcms_sent_message root ON root.id=coalesce(nullif(attempt.retry_of,''),attempt.id) WHERE attempt.id=$1 AND attempt.mailbox_id=$2 AND attempt.mailbox_uid=$3 AND attempt.deleted_at IS NULL AND root.mailbox_id=$2 AND root.mailbox_uid=$3 AND root.deleted_at IS NULL AND ($4::text[] IS NULL OR lower(split_part(attempt.from_address,'@',2))=ANY($4) AND lower(split_part(root.from_address,'@',2))=ANY($4)) FOR UPDATE OF root`, in.RetryOf, owner, uid, in.SenderDomains).Scan(&root)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return empty, ErrRetryConflict
 		}
@@ -158,9 +167,9 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 	return saved, deliveryErr
 }
 
-const currentOwner = `mailbox_uid<>'' AND mailbox_uid=coalesce((SELECT m.mailbox_uid FROM mcms_managed_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),'static:'||mailbox_id)`
+const currentOwner = `mailbox_uid<>'' AND mailbox_uid=coalesce((SELECT m.mailbox_uid FROM mcms_managed_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),(SELECT m.mailbox_uid FROM mcms_static_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),'static:'||mailbox_id)`
 const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + currentOwner + ` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2)
- AND (coalesce(cardinality($4::text[]),0)=0 OR lower(split_part(from_address,'@',2))=ANY($4::text[]))
+ AND ($4::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($4::text[]))
  AND ($3='' OR subject ILIKE '%'||$3||'%' OR from_address ILIKE '%'||$3||'%' OR array_to_string(to_addresses||cc_addresses||bcc_addresses,',') ILIKE '%'||$3||'%' OR text_body ILIKE '%'||$3||'%' OR html_body ILIKE '%'||$3||'%')`
 
 func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int, allowedSenderDomains ...string) (SentListResult, error) {
@@ -195,7 +204,7 @@ func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id
 	var m SentMessage
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var err error
-		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND (coalesce(cardinality($3::text[]),0)=0 OR lower(split_part(from_address,'@',2))=ANY($3::text[]))`, id, owners, allowedSenderDomains))
+		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3::text[]))`, id, owners, allowedSenderDomains))
 		if err != nil {
 			return err
 		}
@@ -224,11 +233,11 @@ func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id
 	}
 	return m, err
 }
-func (s *Store) DeleteSentMessage(ctx context.Context, owners map[string]string, id string) error {
+func (s *Store) DeleteSentMessage(ctx context.Context, owners map[string]string, id string, allowedSenderDomains ...string) error {
 	// Keep a quota receipt while erasing message contents and personal details.
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var status string
-		err := tx.QueryRow(ctx, `SELECT status FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) FOR UPDATE`, id, owners).Scan(&status)
+		err := tx.QueryRow(ctx, `SELECT status FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3)) FOR UPDATE`, id, owners, allowedSenderDomains).Scan(&status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

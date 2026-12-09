@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from './client'
 import type {
   APIKeyItem,
+  PlatformUser,
   AuditEntry,
   DNSView,
   DiagnosticsReport,
@@ -258,4 +259,8 @@ export function useDeliveryLogs(username: string, domain = '', q = '', enabled =
       return api<MessagesResponse>(`/api/v1/admin/logs/deliveries?${p.toString()}`, 'GET', undefined, signal)
     },
   })
+}
+
+export function usePlatformUsers(username: string) {
+  return useQuery({queryKey: ['users', username], queryFn: ({signal}) => api<{users: PlatformUser[]}>('/api/v1/admin/users', 'GET', undefined, signal)})
 }

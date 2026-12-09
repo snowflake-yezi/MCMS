@@ -1,38 +1,46 @@
 package receive
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"mcms/internal/auth"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"mcms/internal/domain"
 	"mcms/internal/inbox"
 	"mcms/internal/integration"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
-	"mcms/internal/stalwart"
+	"net"
 )
 
 type session struct {
+	identity    auth.SessionRecord
 	MailboxUIDs map[string]string
 	user        receiveconfig.User
 	expires     time.Time
 }
 type API struct {
+	Auth                      *auth.Store
 	openRates                 openRateLimiter
 	OpenReadRPM, OpenWriteRPM int
 	sends                     sendLimiter
 	Config                    receiveconfig.Config
 	Store                     *inbox.Store
-	Clients                   map[string]*stalwart.Client
+	Clients                   map[string]clientEntry
 	Directory                 *domain.Directory
 	Registry                  *domain.Registry
 	Integrations              *integration.Store
@@ -46,8 +54,9 @@ type API struct {
 	mutex                     sync.Mutex
 	sessions                  map[[32]byte]session
 	loginSlots                chan struct{}
-	failures                  int
-	window                    time.Time
+	failures                  map[string]failureWindow
+	sweep                     time.Time
+	refreshStatic             func(context.Context) error
 }
 
 func answer(w http.ResponseWriter, status int, body any) {
@@ -85,9 +94,34 @@ func (api *API) current(r *http.Request) (receiveconfig.User, bool) {
 	return s.user, ok
 }
 func (api *API) currentSession(r *http.Request) (session, bool) {
+	if cached, ok := r.Context().Value(sessionKey{}).(session); ok {
+		return cached, !cached.expires.IsZero()
+	}
+	return api.loadSession(r)
+}
+
+type sessionKey struct{}
+
+// Bootstrap credentials and grants can change while the database outlives a deployment.
+func configVersion(user receiveconfig.User) int64 {
+	encoded, _ := json.Marshal(user)
+	sum := sha256.Sum256(encoded)
+	return int64(binary.BigEndian.Uint64(sum[:8]))
+}
+func (api *API) loadSession(r *http.Request) (session, bool) {
 	cookie, err := r.Cookie("mcms_session")
 	if err != nil {
 		return session{}, false
+	}
+	if api.Auth != nil {
+		rec, err := api.Auth.LoadSession(r.Context(), cookie.Value)
+		if err != nil {
+			return session{}, false
+		}
+		if rec.AuthSource == auth.ConfigUser && !slices.ContainsFunc(api.Config.Users, func(u receiveconfig.User) bool { return u.Name == rec.Username && configVersion(u) == rec.TokenVersion }) {
+			return session{}, false
+		}
+		return sessionFromRecord(rec), true
 	}
 	key := sha256.Sum256([]byte(cookie.Value))
 	api.mutex.Lock()
@@ -111,19 +145,40 @@ func (api *API) Register(router chi.Router) {
 			next.ServeHTTP(w, r)
 		})
 	}, http.NewCrossOriginProtection().Handler)
+	// Cache one live authorization snapshot for the duration of this request only.
+	group = group.With(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if api.Auth != nil && r.URL.Path != "/api/v1/login" && r.URL.Path != "/api/v1/logout" {
+				active, ok := api.loadSession(r)
+				if ok && active.identity.Refreshed {
+					cookie, _ := r.Cookie("mcms_session")
+					api.cookie(w, cookie.Value, 12*3600)
+				}
+				r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, active))
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	group.Get("/api/v1/session", func(w http.ResponseWriter, r *http.Request) {
 		var identity any
-		if user, ok := api.current(r); ok {
-			identity = map[string]any{"name": user.Name, "admin": user.Admin}
+		if active, ok := api.currentSession(r); ok {
+			identity = active.publicUser()
 		}
-		answer(w, 200, map[string]any{"user": identity, "configured": len(api.Config.Users) > 0})
+		answer(w, 200, map[string]any{"user": identity, "configured": len(api.Config.Users) > 0 || api.Auth != nil || api.JMAPURL != ""})
 	})
 	group.Post("/api/v1/login", api.login)
 	group.Post("/api/v1/logout", func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie("mcms_session"); err == nil {
-			api.mutex.Lock()
-			delete(api.sessions, sha256.Sum256([]byte(cookie.Value)))
-			api.mutex.Unlock()
+			if api.Auth != nil {
+				if err := api.Auth.RevokeSession(r.Context(), cookie.Value); err != nil {
+					fail(w, 503, "无法结束会话")
+					return
+				}
+			} else {
+				api.mutex.Lock()
+				delete(api.sessions, sha256.Sum256([]byte(cookie.Value)))
+				api.mutex.Unlock()
+			}
 		}
 		api.cookie(w, "", -1)
 		answer(w, 200, map[string]bool{"ok": true})
@@ -139,11 +194,79 @@ func (api *API) Register(router chi.Router) {
 	group.Patch("/api/v1/mailboxes/{mailbox}/messages/{id}", api.message)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/raw", api.message)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/attachments/{part}", api.message)
+	group.Post("/api/v1/account/password", api.accountPassword)
+	group.Post("/api/v1/account/sessions/revoke-others", api.accountRevokeOthers)
 	group.Route("/api/v1/admin", api.registerAdmin)
 	api.registerOpenAPI(router)
 }
 func (api *API) cookie(w http.ResponseWriter, token string, seconds int) {
 	http.SetCookie(w, &http.Cookie{Name: "mcms_session", Value: token, Path: "/", MaxAge: seconds, Secure: api.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+}
+func principalID(rec auth.SessionRecord) string {
+	if rec.UserID != "" {
+		return rec.UserID
+	}
+	return rec.AuthSource + ":" + rec.Username
+}
+
+type failureWindow struct {
+	count int
+	end   time.Time
+}
+
+func authKeys(r *http.Request, name string) [2]string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	return [2]string{"ip:" + ip, "account:" + strings.ToLower(strings.TrimSpace(name))}
+}
+func (api *API) authFailure(r *http.Request, name string) {
+	api.mutex.Lock()
+	defer api.mutex.Unlock()
+	now := time.Now()
+	if api.failures == nil {
+		api.failures = map[string]failureWindow{}
+	}
+	for _, key := range authKeys(r, name) {
+		v, ok := api.failures[key]
+		if !ok && len(api.failures) >= 16384 {
+			continue
+		}
+		if !now.Before(v.end) {
+			v = failureWindow{end: now.Add(time.Minute)}
+		}
+		v.count++
+		api.failures[key] = v
+	}
+}
+func (api *API) admitAuth(w http.ResponseWriter, r *http.Request, name string) bool {
+	api.mutex.Lock()
+	now := time.Now()
+	if !now.Before(api.sweep) {
+		maps.DeleteFunc(api.failures, func(_ string, v failureWindow) bool { return !now.Before(v.end) })
+		api.sweep = now.Add(time.Minute)
+	}
+	limited := false
+	for _, k := range authKeys(r, name) {
+		v, ok := api.failures[k]
+		limited = limited || !ok && len(api.failures) >= 16384 || v.count >= 30 && now.Before(v.end)
+	}
+	api.mutex.Unlock()
+	if limited {
+		w.Header().Set("Retry-After", "60")
+		fail(w, 429, "尝试过多，请稍后重试")
+	}
+	return !limited
+}
+func (api *API) hashSlot(w http.ResponseWriter) bool {
+	select {
+	case api.loginSlots <- struct{}{}:
+		return true
+	default:
+		fail(w, 429, "请稍后重试")
+		return false
+	}
 }
 func (api *API) login(w http.ResponseWriter, r *http.Request) {
 	var form struct {
@@ -153,7 +276,7 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &form) {
 		return
 	}
-	if len(api.Config.Users) == 0 {
+	if len(api.Config.Users) == 0 && api.Auth == nil && api.JMAPURL == "" {
 		fail(w, 503, "收件账号尚未配置")
 		return
 	}
@@ -161,38 +284,56 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "账号或密码过长")
 		return
 	}
-	api.mutex.Lock()
-	if time.Since(api.window) > time.Minute {
-		api.window = time.Now()
-		api.failures = 0
-	}
-	limited := api.failures >= 30
-	api.mutex.Unlock()
-	if limited {
-		w.Header().Set("Retry-After", "60")
-		fail(w, 429, "尝试过多，请稍后重试")
+	if !api.admitAuth(w, r, form.Username) {
 		return
 	}
-	select {
-	case api.loginSlots <- struct{}{}:
-		defer func() { <-api.loginSlots }()
-	default:
-		fail(w, 429, "请稍后重试")
-		return
-	}
+
 	var matched *receiveconfig.User
-	hash := api.Config.Users[0].Hash
+	rec := auth.SessionRecord{Role: auth.Member, AuthSource: auth.ConfigUser}
 	for index := range api.Config.Users {
-		if api.Config.Users[index].Name == strings.TrimSpace(form.Username) {
+		if strings.EqualFold(api.Config.Users[index].Name, strings.TrimSpace(form.Username)) {
 			matched = &api.Config.Users[index]
-			hash = matched.Hash
+			rec.TokenVersion = configVersion(*matched)
+			if matched.Admin {
+				rec.Role = auth.SuperAdmin
+			}
 			break
+		}
+	}
+	if matched != nil {
+		if !api.hashSlot(w) {
+			return
+		}
+		valid := receiveconfig.Verify(form.Password, matched.Hash)
+		<-api.loginSlots
+		if !valid {
+			api.authFailure(r, form.Username)
+			fail(w, 401, "账号或密码错误")
+			return
+		}
+	}
+	if matched == nil && api.Auth != nil {
+		if !api.hashSlot(w) {
+			return
+		}
+		u, err := api.Auth.AuthenticateUser(r.Context(), form.Username, form.Password)
+		<-api.loginSlots
+		if err == nil {
+			rec = auth.SessionRecord{AuthSource: auth.DBUser, Role: u.Role, UserID: u.ID, Username: u.Username, TokenVersion: u.TokenVersion, DisplayName: u.DisplayName, DomainGrants: u.DomainGrants}
+			matched = &receiveconfig.User{Name: u.Username, Admin: u.Role == auth.SuperAdmin}
+		} else if errors.Is(err, auth.ErrCredentials) {
+			api.authFailure(r, form.Username)
+			fail(w, 401, "账号或密码错误")
+			return
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			fail(w, 503, "无法验证账号")
+			return
 		}
 	}
 	// Capture identities before checking credentials. A concurrent replacement must
 	// invalidate the resulting session, never bind old credentials to the new UID.
 	var records map[string]domain.MailboxRecord
-	if matched == nil || !matched.Admin {
+	if rec.AuthSource != auth.DBUser && (matched == nil || !matched.Admin) {
 		var err error
 		records, err = api.mailboxRecords(r)
 		if err != nil {
@@ -200,7 +341,7 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	valid := receiveconfig.Verify(form.Password, hash) && matched != nil
+	valid := matched != nil
 	if matched == nil {
 		address := strings.ToLower(strings.TrimSpace(form.Username))
 		if api.JMAPURL != "" && api.client(address) != nil {
@@ -211,14 +352,14 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			}
 			if err == nil {
 				matched = &receiveconfig.User{Name: address, Mailboxes: []string{address}}
+				rec.AuthSource = auth.Mailbox
+				rec.CredVersion = records[address].CredVersion
 				valid = true
 			}
 		}
 	}
 	if !valid {
-		api.mutex.Lock()
-		api.failures++
-		api.mutex.Unlock()
+		api.authFailure(r, form.Username)
 		fail(w, 401, "账号或密码错误")
 		return
 	}
@@ -234,35 +375,62 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	token := receiveconfig.RandomString(32)
-	api.mutex.Lock()
-	now := time.Now()
-	for key, saved := range api.sessions {
-		if now.After(saved.expires) {
-			delete(api.sessions, key)
+	rec.TokenHash = auth.TokenHash(token)
+	rec.Username = matched.Name
+	rec.MailboxBindings = active.MailboxUIDs
+	rec.ExpiresAt = active.expires
+	active.identity = rec
+	if api.Auth != nil {
+		if err := api.Auth.CreateSession(r.Context(), rec); err != nil {
+			fail(w, 503, "无法保存会话")
+			return
 		}
+	} else {
+		api.mutex.Lock()
+		now := time.Now()
+		for key, saved := range api.sessions {
+			if now.After(saved.expires) {
+				delete(api.sessions, key)
+			}
+		}
+		api.sessions[sha256.Sum256([]byte(token))] = active
+		api.mutex.Unlock()
 	}
-	api.sessions[sha256.Sum256([]byte(token))] = active
-	api.mutex.Unlock()
 	api.cookie(w, token, 12*3600)
-	api.audit(r, matched.Name, "admin", "auth.login", "session", matched.Name, "控制台登录成功", "ok", map[string]any{"admin": matched.Admin})
-	answer(w, 200, map[string]any{"user": map[string]any{"name": matched.Name, "admin": matched.Admin}})
-}
-func (api *API) allowed(w http.ResponseWriter, r *http.Request) ([]string, bool) {
-	scope, ok := api.authorizedMailboxes(w, r)
-	return scope.ids, ok
+	api.audit(r, matched.Name, "admin", "auth.login", "session", matched.Name, "控制台登录成功", "ok", map[string]any{"admin": matched.Admin, "principalId": principalID(rec), "authSource": rec.AuthSource})
+	answer(w, 200, map[string]any{"user": active.publicUser()})
 }
 func (api *API) mailboxRecords(r *http.Request) (map[string]domain.MailboxRecord, error) {
-	if api.Directory == nil {
-		return nil, nil
+	records := map[string]domain.MailboxRecord{}
+	if api.Directory != nil {
+		var err error
+		records, err = api.Directory.ListMailboxRecords(r.Context())
+		if err != nil {
+			return nil, err
+		}
 	}
-	return api.Directory.ListMailboxRecords(r.Context())
+	if api.refreshStatic != nil {
+		if err := api.refreshStatic(r.Context()); err != nil {
+			return nil, err
+		}
+		api.boxesMutex.RLock()
+		defer api.boxesMutex.RUnlock()
+		for addr, entry := range api.Clients {
+			if entry.static {
+				if _, managed := records[addr]; !managed {
+					records[addr] = domain.MailboxRecord{Address: addr, MailboxUID: entry.uid, AccountID: entry.accountID}
+				}
+			}
+		}
+	}
+	return records, nil
 }
 func (api *API) mailboxIdentity(addr string, records map[string]domain.MailboxRecord) (string, bool) {
 	if rec, ok := records[addr]; ok {
 		return rec.MailboxUID, rec.MailboxUID != ""
 	}
 	for _, box := range api.Config.Mailboxes {
-		if box.Address == addr {
+		if box.Address == addr && (api.Auth == nil || api.JMAPURL == "") {
 			return "static:" + addr, true
 		}
 	}
@@ -281,10 +449,11 @@ func (api *API) bindingsMatch(active session, records map[string]domain.MailboxR
 
 // The address list, bound UIDs and alias records come from one directory snapshot.
 type mailboxScope struct {
-	ids     []string
-	owners  map[string]string
-	records map[string]domain.MailboxRecord
-	user    receiveconfig.User
+	senderScope []string
+	ids         []string
+	owners      map[string]string
+	records     map[string]domain.MailboxRecord
+	user        receiveconfig.User
 }
 
 func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
@@ -301,8 +470,11 @@ func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mai
 	}
 	scope.records = records
 	scope.user = active.user
-	if !active.user.Admin {
-		if !api.bindingsMatch(active, records) {
+	if active.role() == auth.DomainAdmin {
+		scope.senderScope = append([]string{}, active.identity.DomainGrants...)
+	}
+	if !active.user.Admin && active.identity.AuthSource != auth.DBUser {
+		if active.identity.AuthSource == auth.Mailbox && records[active.user.Name].CredVersion != active.identity.CredVersion || !api.bindingsMatch(active, records) {
 			fail(w, 403, "邮箱身份已变更，请重新登录")
 			return scope, false
 		}
@@ -313,6 +485,9 @@ func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mai
 	scope.owners = map[string]string{}
 	for _, addr := range api.addresses() {
 		if uid, ok := api.mailboxIdentity(addr, records); ok {
+			if !active.allowDomain(addressDomain(addr)) && active.MailboxUIDs[addr] != uid {
+				continue
+			}
 			scope.owners[addr] = uid
 			scope.ids = append(scope.ids, addr)
 		}
@@ -366,7 +541,7 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		}
 		st := stats[id]
 		rec := records[id]
-		aliases := rec.Aliases
+		aliases := slices.DeleteFunc(slices.Clone(rec.Aliases), func(a domain.MailboxAlias) bool { return !scope.allowsSender(a.Address) })
 		if aliases == nil {
 			aliases = []domain.MailboxAlias{}
 		}
@@ -417,7 +592,8 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
-	ids, ok := api.allowed(w, r)
+	scope, ok := api.authorizedMailboxes(w, r)
+	ids := scope.ids
 	if !ok {
 		return
 	}
@@ -450,7 +626,7 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := api.Store.Search(r.Context(), inbox.Query{
-		MailboxIDs:         ids,
+		MailboxIDs: ids, Owners: scope.owners,
 		Text:               params.Get("q"),
 		Folder:             params.Get("folder"),
 		UnreadOnly:         params.Get("unread") == "true",
@@ -459,6 +635,10 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		Limit:              limit,
 		Offset:             offset,
 	})
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
 	if errors.Is(err, inbox.ErrInvalidQuery) {
 		fail(w, 400, "检索条件无效")
 		return
@@ -468,4 +648,35 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	answer(w, 200, result)
+}
+
+func sessionFromRecord(rec auth.SessionRecord) session {
+	return session{identity: rec, MailboxUIDs: rec.MailboxBindings, user: receiveconfig.User{Name: rec.Username, Admin: rec.Role == auth.SuperAdmin, Mailboxes: slices.Sorted(maps.Keys(rec.MailboxBindings))}, expires: rec.ExpiresAt}
+}
+func (s session) role() string {
+	if s.identity.Role != "" {
+		return s.identity.Role
+	}
+	if s.user.Admin {
+		return auth.SuperAdmin
+	}
+	return auth.Member
+}
+func (s session) allowDomain(name string) bool {
+	return s.role() == auth.SuperAdmin || (s.role() == auth.DomainAdmin && slices.Contains(s.identity.DomainGrants, name))
+}
+func addressDomain(addr string) string {
+	_, name, _ := strings.Cut(strings.ToLower(strings.TrimSpace(addr)), "@")
+	return name
+}
+func (s session) publicUser() any {
+	domains := s.identity.DomainGrants
+	if domains == nil {
+		domains = []string{}
+	}
+	return map[string]any{
+		"id": s.identity.UserID, "name": s.user.Name, "displayName": s.identity.DisplayName,
+		"role": s.role(), "admin": s.role() == auth.SuperAdmin, "superAdmin": s.role() == auth.SuperAdmin,
+		"domainAdmin": s.role() == auth.DomainAdmin, "authSource": s.identity.AuthSource, "allowedDomains": domains,
+	}
 }

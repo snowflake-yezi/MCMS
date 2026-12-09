@@ -25,6 +25,8 @@ import {
 } from 'lucide-react'
 import { useDomains, useMailboxes, useOverview } from '../api/queries'
 import type { User } from '../api/types'
+import { Badge } from '../components/ui/Badge'
+import { AccountSecurity } from '../components/AccountSecurity'
 import { CommandPalette } from '../components/CommandPalette'
 import { ServiceHealthPill } from '../components/ServiceHealthPill'
 import { cn } from '../lib/cn'
@@ -39,6 +41,7 @@ interface ConsoleLayoutProps {
 }
 
 const routeTitles: Record<string, { title: string; group: string }> = {
+  '/users': { title: '用户与权限', group: '邮局配置' },
   '/overview': { title: '控制总览', group: '运行监控' },
   '/domains': { title: '域名与 DNS', group: '邮局配置' },
   '/mailboxes': { title: '邮箱与配额', group: '邮局配置' },
@@ -66,9 +69,10 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
   const [mobileOpen, setMobileOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
 
+  const managesDomains = user.admin || !!user.domainAdmin
   const boxesQuery = useMailboxes(user.name, true)
-  const domainsQuery = useDomains(user.name, user.admin)
-  const overviewQuery = useOverview(user.name, user.admin)
+  const domainsQuery = useDomains(user.name, managesDomains)
+  const overviewQuery = useOverview(user.name, managesDomains)
 
   const totalUnread = boxesQuery.data?.summary?.unread ?? 0
   const totalJunk = boxesQuery.data?.summary?.junk ?? 0
@@ -96,7 +100,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
       group: 'MCMS',
     }
 
-  const navGroups: { heading: string; items: NavItem[] }[] = user.admin
+  const navGroups: { heading: string; items: NavItem[] }[] = managesDomains
     ? [
         {
           heading: '运行监控',
@@ -146,12 +150,13 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
               badgeTone: 'violet',
             },
             { to: '/diagnostics', label: '邮局体检', icon: Activity },
-            { to: '/logs', label: '审计与日志', icon: ScrollText },
+            { to: '/logs', label: user.domainAdmin ? '投递流水' : '审计与日志', icon: ScrollText },
           ],
         },
         {
           heading: '开放与收件',
           items: [
+            { to: '/users', label: '用户与权限', icon: Users },
             { to: '/integrations', label: '开放平台', icon: Webhook },
             {
               to: '/mail',
@@ -203,7 +208,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
           )}
         >
           <Link
-            to={user.admin ? '/overview' : '/mail'}
+            to={managesDomains ? '/overview' : '/mail'}
             onClick={() => setMobileOpen(false)}
             aria-hidden={mini}
             tabIndex={mini ? -1 : undefined}
@@ -260,9 +265,9 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
         {/* Refined Quick Create Action */}
         <div className={cn('px-3 pt-3.5', mini && 'px-2')}>
             <Link
-              to={user.admin ? '/mailboxes?create=1' : '/mail?compose=1'}
+              to={managesDomains ? '/mailboxes?create=1' : '/mail?compose=1'}
               onClick={() => setMobileOpen(false)}
-              title={user.admin ? '创建邮箱账号' : '写邮件'}
+              title={managesDomains ? '创建邮箱账号' : '写邮件'}
               className={cn(
                 'group flex h-8.5 items-center rounded-lg border text-xs font-semibold transition-all duration-150 active:scale-[0.985]',
                 'border-indigo-500/25 bg-white text-indigo-700 shadow-[0_1px_2px_rgba(79,70,229,0.08)] hover:border-indigo-500/45 hover:bg-indigo-50/70',
@@ -272,9 +277,9 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
             >
               <span className="flex items-center gap-2">
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-indigo-600 text-white shadow-2xs transition-transform duration-150 group-hover:scale-105 dark:bg-indigo-500">
-                  {user.admin ? <Plus className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                  {managesDomains ? <Plus className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
                 </span>
-                {!mini && <span>{user.admin ? '创建邮箱账号' : '写邮件'}</span>}
+                {!mini && <span>{managesDomains ? '创建邮箱账号' : '写邮件'}</span>}
               </span>
               {!mini && (
                 <span className="font-mono text-[10px] font-medium text-indigo-400 transition-transform duration-150 group-hover:translate-x-0.5 dark:text-indigo-300/70">
@@ -294,7 +299,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
                 </p>
               )}
               <div className="space-y-0.5">
-                {group.items.map((item) => {
+                {group.items.filter(item => !user.domainAdmin || ['/overview','/mail','/mailboxes','/domains','/quarantine','/logs'].includes(item.to)).map((item) => {
                   const Icon = item.icon
                   return (
                     <NavLink
@@ -349,6 +354,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
           ))}
         </nav>
 
+        {user.authSource === 'db_user' && <AccountSecurity />}
         {/* User Account Footer */}
         <div
           className={cn(
@@ -365,9 +371,9 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
                 <p className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                   {user.name}
                 </p>
-                <p className="truncate text-[10.5px] text-zinc-500 dark:text-zinc-500">
-                  {user.admin ? '邮局超级管理员' : '邮箱成员'}
-                </p>
+                <Badge className="text-[10px]" variant={managesDomains ? 'info' : 'neutral'}>
+                  {user.admin ? '超级管理员' : user.domainAdmin ? '域管理员' : '成员'}
+                </Badge>
               </div>
             )}
           </div>

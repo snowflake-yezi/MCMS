@@ -43,6 +43,8 @@ func passwordHash(password string) string {
 	salt := RandomString(16)
 	return salt + "." + base64.RawURLEncoding.EncodeToString(derive(password, salt))
 }
+func HashPassword(password string) string { return passwordHash(password) }
+
 func Verify(password, hash string) bool {
 	salt, sum, ok := strings.Cut(hash, ".")
 	if !ok || len(salt) < 16 {
@@ -70,10 +72,11 @@ func Load(path string) (Config, error) {
 	}
 	names := make(map[string]bool)
 	for _, user := range config.Users {
-		if user.Name == "" || names[user.Name] || user.Hash == "" {
+		name := strings.ToLower(strings.TrimSpace(user.Name))
+		if name == "" || user.Name != strings.TrimSpace(user.Name) || names[name] || user.Hash == "" {
 			return config, errors.New("invalid or duplicate web account")
 		}
-		names[user.Name] = true
+		names[name] = true
 		for _, address := range user.Mailboxes {
 			if !addresses[address] {
 				return config, errors.New("unknown mailbox in grant")

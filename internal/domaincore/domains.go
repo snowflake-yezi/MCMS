@@ -239,10 +239,14 @@ func (client *Client) CreateMailbox(ctx context.Context, domainID, local, passwo
 }
 
 func (client *Client) ResetMailboxPassword(ctx context.Context, accountID, password string) error {
+	return client.ResetMailboxPasswordIfInState(ctx, accountID, "", password)
+}
+
+func (client *Client) ResetMailboxPasswordIfInState(ctx context.Context, accountID, ifInState, password string) error {
 	if accountID == "" || password == "" {
 		return errors.New("invalid password reset request")
 	}
-	return client.update(ctx, "Account", accountID, map[string]any{
+	return client.updateIfInState(ctx, "Account", accountID, ifInState, map[string]any{
 		"credentials": map[string]any{
 			"0": map[string]string{"@type": "Password", "secret": password},
 		},
@@ -250,6 +254,10 @@ func (client *Client) ResetMailboxPassword(ctx context.Context, accountID, passw
 }
 
 func (client *Client) SetMailboxAliases(ctx context.Context, accountID string, aliases []AliasInfo) error {
+	return client.SetMailboxAliasesIfInState(ctx, accountID, "", aliases)
+}
+
+func (client *Client) SetMailboxAliasesIfInState(ctx context.Context, accountID, ifInState string, aliases []AliasInfo) error {
 	if accountID == "" {
 		return errors.New("invalid account id")
 	}
@@ -269,7 +277,7 @@ func (client *Client) SetMailboxAliases(ctx context.Context, accountID string, a
 		}
 		wire[strconv.Itoa(i)] = entry
 	}
-	return client.update(ctx, "Account", accountID, map[string]any{"aliases": wire})
+	return client.updateIfInState(ctx, "Account", accountID, ifInState, map[string]any{"aliases": wire})
 }
 
 func (client *Client) UpdateMailboxSettings(ctx context.Context, accountID string, quotaBytes *int64, description *string) error {
@@ -318,9 +326,14 @@ func validLocal(local string) bool {
 }
 
 func (client *Client) ListAccounts(ctx context.Context, domainID string) ([]AccountInfo, error) {
+	values, _, err := client.ListAccountsWithState(ctx, domainID)
+	return values, err
+}
+
+func (client *Client) ListAccountsWithState(ctx context.Context, domainID string) ([]AccountInfo, string, error) {
 	ids, err := client.query(ctx, "Account", map[string]string{"domainId": domainID})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	type wireAlias struct {
 		Name        string  `json:"name"`
@@ -338,9 +351,9 @@ func (client *Client) ListAccounts(ctx context.Context, domainID string) ([]Acco
 		Quotas        map[string]int64     `json:"quotas"`
 		Aliases       map[string]wireAlias `json:"aliases"`
 	}
-	rows, err := getMany[account](ctx, client, "Account", ids, []string{"id", "@type", "domainId", "emailAddress", "description", "usedDiskQuota", "quotas", "aliases"})
+	rows, state, err := getManyWithState[account](ctx, client, "Account", ids, []string{"id", "@type", "domainId", "emailAddress", "description", "usedDiskQuota", "quotas", "aliases"})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	values := make([]AccountInfo, 0, len(rows))
 	for _, row := range rows {
@@ -381,7 +394,7 @@ func (client *Client) ListAccounts(ctx context.Context, domainID string) ([]Acco
 		})
 	}
 	slices.SortFunc(values, func(a, b AccountInfo) int { return strings.Compare(a.EmailAddress, b.EmailAddress) })
-	return values, nil
+	return values, state, nil
 }
 
 func (client *Client) ListMailboxes(ctx context.Context, domainID string) ([]string, error) {
@@ -394,4 +407,8 @@ func (client *Client) ListMailboxes(ctx context.Context, domainID string) ([]str
 		values = append(values, row.EmailAddress)
 	}
 	return values, nil
+}
+
+func (client *Client) DeleteDomain(ctx context.Context, id string) error {
+	return client.destroy(ctx, "Domain", id)
 }

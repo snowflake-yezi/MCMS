@@ -25,7 +25,7 @@ func TestMemberCanOnlyAccessGrantedMailbox(t *testing.T) {
 		{"/api/v1/mailboxes", 200}, {"/api/v1/messages?mailbox=private%40example.org", 404},
 		{"/api/v1/mailboxes/private%40example.org/messages/msg/attachments/blob", 404},
 		{"/api/v1/mailboxes/private%40example.org/messages/msg/raw", 404},
-		{"/api/v1/mailboxes/team%40example.org/messages/msg", 503},
+		{"/api/v1/mailboxes/team%40example.org/messages/msg", 409},
 	} {
 		request := httptest.NewRequest(http.MethodGet, test.path, nil)
 		request.AddCookie(&http.Cookie{Name: "mcms_session", Value: token})
@@ -63,5 +63,31 @@ func TestMemberCanOnlyAccessGrantedMailbox(t *testing.T) {
 				t.Fatalf("%s member=%v: %d", path, member, out.Code)
 			}
 		}
+	}
+}
+
+func TestAuthWindowsIsolateSourceAndAccount(t *testing.T) {
+	api := &API{}
+	req := httptest.NewRequest("POST", "/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	for range 30 {
+		api.authFailure(req, " Alice ")
+	}
+	check := func(ip, name string, want bool) {
+		t.Helper()
+		req.RemoteAddr = ip
+		w := httptest.NewRecorder()
+		if got := api.admitAuth(w, req, name); got != want || !got && w.Code != 429 {
+			t.Fatal(ip, name, w.Code)
+		}
+	}
+	check("127.0.0.2:42", "ALICE", false)
+	check("127.0.0.1:91", "bob", false)
+	check("127.0.0.2:42", "bob", true)
+	api.failures["stale"] = failureWindow{}
+	api.sweep = time.Time{}
+	check("127.0.0.2:42", "bob", true)
+	if _, ok := api.failures["stale"]; ok {
+		t.Fatal("stale window retained")
 	}
 }

@@ -26,9 +26,10 @@ const ACTOR_LABELS: Record<string, { label: string; tone: 'info' | 'success' | '
   system: { label: '系统', tone: 'neutral' },
 }
 
-export function LogsPage({ username }: { username: string }) {
+export function LogsPage({ username, superAdmin }: { username: string; superAdmin: boolean }) {
   const navigate = useNavigate()
-  const [tab, setTab] = useState<'audit' | 'deliveries'>('audit')
+  const [selectedTab, setTab] = useState<'audit' | 'deliveries'>('audit')
+  const tab = superAdmin ? selectedTab : 'deliveries'
   const [actorType, setActorType] = useState('all')
   const [auditSearch, setAuditSearch] = useState('')
   const [deliveryDomain, setDeliveryDomain] = useState('')
@@ -67,7 +68,7 @@ export function LogsPage({ username }: { username: string }) {
             ['audit', '操作审计日志', ScrollText],
             ['deliveries', '入站投递流水', Terminal],
           ] as const
-        ).map(([key, label, Icon]) => {
+        ).filter(([key]) => superAdmin || key === 'deliveries').map(([key, label, Icon]) => {
           const active = tab === key
           return (
             <button

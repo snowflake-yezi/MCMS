@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"mcms/internal/domain"
-	"mcms/internal/stalwart"
+
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -148,14 +148,14 @@ func TestAuthorizedSenderDomains(t *testing.T) {
 
 func TestManagedMailboxSessionBinding(t *testing.T) {
 	const addr = "team@example.org"
-	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: addr}}}, Clients: map[string]*stalwart.Client{}}
+	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: addr}}}, Clients: map[string]clientEntry{}}
 	router := chi.NewRouter()
 	api.Register(router)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // workers exit before syncing
 	api.JMAPURL = "https://localhost/jmap"
 	reconcile := api.ManagedClients(ctx, "sync", "password")
-	records := map[string]domain.MailboxRecord{addr: {MailboxUID: "first"}}
+	records := map[string]domain.MailboxRecord{addr: {MailboxUID: "first", AccountID: "acct-first"}}
 	reconcile(records)
 	oldClient := api.client(addr)
 	if oldClient == nil {
@@ -180,10 +180,19 @@ func TestManagedMailboxSessionBinding(t *testing.T) {
 			t.Fatalf("%s: %d", path, w.Code)
 		}
 	}
-	records[addr] = domain.MailboxRecord{MailboxUID: "replacement"}
+	records[addr] = domain.MailboxRecord{MailboxUID: "replacement", AccountID: "acct-replacement"}
 	reconcile(records)
+	if api.clientForUID(addr, "first") != nil || api.clientForUID(addr, "replacement") == nil {
+		t.Fatal("client lookup ignored incarnation")
+	}
 	if _, ok := api.sessions[key]; ok || api.client(addr) == oldClient {
 		t.Fatal("replacement retained stale session or client")
+	}
+	// Legacy managed row with empty AccountID must NOT publish an unpinned client.
+	records[addr] = domain.MailboxRecord{MailboxUID: "unpinned", AccountID: ""}
+	reconcile(records)
+	if api.client(addr) != nil || api.clientForUID(addr, "unpinned") != nil {
+		t.Fatal("published unpinned client for managed row with empty AccountID")
 	}
 }
 

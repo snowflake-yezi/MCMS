@@ -37,7 +37,7 @@ import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
 import { avatarInitial, avatarStyle, formatBytes, formatRelativeTime, parseSender } from '../lib/format'
 
-export function DashboardPage({ username }: { username: string }) {
+export function DashboardPage({ username, superAdmin }: { username: string; superAdmin: boolean }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
@@ -90,7 +90,7 @@ export function DashboardPage({ username }: { username: string }) {
         }
         actions={
           <>
-            <Button variant="outline" size="sm" onClick={() => navigate('/diagnostics')}>
+            {superAdmin && <><Button variant="outline" size="sm" onClick={() => navigate('/diagnostics')}>
               <Activity className="h-3.5 w-3.5 text-emerald-500" />
               邮局体检
             </Button>
@@ -102,7 +102,7 @@ export function DashboardPage({ username }: { username: string }) {
             >
               <RefreshCw className="h-3.5 w-3.5" />
               同步内核
-            </Button>
+            </Button></>}
             <Button size="sm" onClick={() => navigate('/mailboxes?create=1')}>
               <Plus className="h-3.5 w-3.5" />
               创建邮箱
@@ -288,7 +288,7 @@ export function DashboardPage({ username }: { username: string }) {
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-5">
+        {superAdmin && <Card className="lg:col-span-5">
           <CardHeader>
             <div>
               <CardTitle>邮局模块运行态势</CardTitle>
@@ -359,7 +359,7 @@ export function DashboardPage({ username }: { username: string }) {
               )
             })}
           </CardContent>
-        </Card>
+        </Card>}
       </div>
 
       {/* Bottom Row: Recent Mail Stream + Core Services & DNS Watchlist */}

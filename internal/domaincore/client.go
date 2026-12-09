@@ -155,12 +155,20 @@ func (client *Client) create(ctx context.Context, entity string, values map[stri
 }
 
 func (client *Client) update(ctx context.Context, entity, id string, values map[string]any) error {
+	return client.updateIfInState(ctx, entity, id, "", values)
+}
+
+func (client *Client) updateIfInState(ctx context.Context, entity, id, ifInState string, values map[string]any) error {
 	method := "x:" + entity + "/set"
 	var out struct {
 		Updated    map[string]json.RawMessage
 		NotUpdated map[string]failure
 	}
-	if err := client.call(ctx, method, map[string]any{"update": map[string]any{id: values}}, &out); err != nil {
+	args := map[string]any{"update": map[string]any{id: values}}
+	if ifInState != "" {
+		args["ifInState"] = ifInState
+	}
+	if err := client.call(ctx, method, args, &out); err != nil {
 		return err
 	}
 	if problem, ok := out.NotUpdated[id]; ok {
@@ -215,13 +223,28 @@ func (client *Client) query(ctx context.Context, entity string, filter map[strin
 }
 
 func getMany[T any](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, error) {
+	rows, _, err := getManyWithState[T](ctx, client, entity, ids, properties)
+	return rows, err
+}
+
+func getManyWithState[T any](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, string, error) {
 	var result []T
+	var state string
 	for page := range slices.Chunk(ids, 32) {
-		var out struct{ List []T }
+		var out struct {
+			List  []T
+			State string
+		}
 		if err := client.call(ctx, "x:"+entity+"/get", map[string]any{"ids": page, "properties": properties}, &out); err != nil {
-			return nil, err
+			return nil, "", err
+		}
+		if out.State != "" {
+			if state != "" && state != out.State {
+				return nil, "", ErrConflict
+			}
+			state = out.State
 		}
 		result = append(result, out.List...)
 	}
-	return result, nil
+	return result, state, nil
 }

@@ -33,13 +33,20 @@ type cursor struct {
 	roleState  string
 }
 
-func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string) (cursor, error) {
+func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source) (cursor, error) {
 	var state cursor
 	if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id) VALUES ($1) ON CONFLICT DO NOTHING", mailboxID); err != nil {
 		return state, err
 	}
 	err := tx.QueryRow(ctx, `SELECT email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state
 		FROM mcms_inbox_sync WHERE mailbox_id = $1 FOR UPDATE`, mailboxID).Scan(&state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState)
+	if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" {
+		var uid string
+		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&uid)
+		if err == nil && uid != bound.MailboxUID() {
+			err = ErrMailboxChanged
+		}
+	}
 	return state, err
 }
 
@@ -270,7 +277,7 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 		var more bool
 		var newEvents []NewMessageEvent
 		err := pgx.BeginFunc(pageCtx, store.pool, func(tx pgx.Tx) error {
-			state, err := loadCursor(pageCtx, tx, mailboxID)
+			state, err := loadCursor(pageCtx, tx, mailboxID, source)
 			if err != nil {
 				return err
 			}
@@ -318,7 +325,7 @@ func (store *Store) Refresh(ctx context.Context, mailboxID string, source Source
 		return err
 	}
 	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		state, err := loadCursor(ctx, tx, mailboxID)
+		state, err := loadCursor(ctx, tx, mailboxID, source)
 		if err != nil {
 			return err
 		}

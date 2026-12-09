@@ -59,3 +59,6 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER mcms_mailbox_history_delete AFTER DELETE OR UPDATE OF mailbox_uid ON mcms_managed_mailbox FOR EACH ROW EXECUTE FUNCTION mcms_scrub_mailbox_history();
 CREATE INDEX IF NOT EXISTS mcms_managed_mailbox_domain ON mcms_managed_mailbox(domain_id);
+
+ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS cred_version bigint NOT NULL DEFAULT 1;
+CREATE TABLE IF NOT EXISTS mcms_static_mailbox(address text PRIMARY KEY, account_id text NOT NULL, mailbox_uid text NOT NULL DEFAULT gen_random_uuid()::text);
