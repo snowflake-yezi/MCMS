@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -61,12 +63,18 @@ func run() error {
 			}
 		}
 	}
+	smtpProbeAddr := strings.TrimSpace(os.Getenv("MCMS_SMTP_PROBE_ADDR"))
+	if smtpProbeAddr == "" && stalwartHost != "" {
+		smtpProbeAddr = net.JoinHostPort(stalwartHost, "25")
+	}
 	receiver := &receive.API{
-		Secure:       os.Getenv("MCMS_SECURE_COOKIES") == "true",
-		JMAPURL:      os.Getenv("MCMS_JMAP_SESSION_URL"),
-		MXAddresses:  os.Getenv("MCMS_MX_ADDRESSES"),
-		StalwartHost: stalwartHost,
-		PGHost:       os.Getenv("PGHOST"),
+		SMTPProbeAddr: smtpProbeAddr,
+		WebHost:       strings.TrimSpace(os.Getenv("MCMS_WEB_HOST")),
+		Secure:        os.Getenv("MCMS_SECURE_COOKIES") == "true",
+		JMAPURL:       os.Getenv("MCMS_JMAP_SESSION_URL"),
+		MXAddresses:   os.Getenv("MCMS_MX_ADDRESSES"),
+		StalwartHost:  stalwartHost,
+		PGHost:        os.Getenv("PGHOST"),
 	}
 	if err := configureNetwork(receiver); err != nil {
 		return err

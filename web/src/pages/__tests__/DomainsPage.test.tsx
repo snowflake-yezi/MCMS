@@ -14,6 +14,7 @@ it('refreshes detection, then applies a manual shared entry to the DNS table', a
       const row = { type: 'A', name: settings.effectiveMxHost, value: settings.effectiveAddresses }
       return { records: [row], checks: settings.ipMode === 'auto' ? [{ ...row, status: 'ok' }] : [] }
     }
+    if (url.pathname.endsWith('/tls')) return { mxHost: url.searchParams.get('host'), status: 'no_starttls', dnsNames: [], checkedAt: settings.updatedAt }
     if (url.pathname.endsWith('/detect')) Object.assign(settings, { manualAddresses: '1.0.0.1', updatedAt: '2025-03-02T12:00:00Z', detectedAddresses: '9.9.9.9', effectiveAddresses: '9.9.9.9', ipSource: 'detected' })
     if (method === 'PUT') Object.assign(settings, body, { effectiveAddresses: body.manualAddresses, ipSource: 'manual' })
     return settings
@@ -21,7 +22,7 @@ it('refreshes detection, then applies a manual shared entry to the DNS table', a
   renderConsole(<DomainsPage username="owner" superAdmin />)
   expect(await screen.findByText(/共享入口已生效/)).toBeVisible()
   settings.mxHost = 'fresh.example.org'
-  await userEvent.click(screen.getByRole('button', { name: '邮局入口设置' }))
+  await userEvent.click(screen.getByRole('button', { name: 'MX 与证书配置' }))
   const modal = within(screen.getByRole('dialog'))
   const mx = modal.getByLabelText('MX 收信主机名')
   await waitFor(() => expect(mx).toHaveValue('fresh.example.org'))
@@ -41,4 +42,56 @@ it('refreshes detection, then applies a manual shared entry to the DNS table', a
   const row = within(await screen.findByRole('row', { name: /8\.8\.8\.8/ }))
   expect(row.getByText('邮局共享入口')).toBeVisible()
   expect(row.getByText(/需在对应根域配置一次/)).toBeVisible()
+})
+
+it('previews an unsaved MX, switches deployment methods and rechecks the presented certificate', async () => {
+  const active = 'mx.example.test', candidate = 'mx2.example.test'
+  let matched = false
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/domains')) return { domains: [{ id: 'd', name: 'example.test', enabled: true }] }
+    if (url.pathname.endsWith('/dns')) return { records: [], checks: [] }
+    if (url.pathname.endsWith('/tls')) return { mxHost: url.searchParams.get('host'), webHost: 'console.example.test',
+      status: matched ? 'ok' : 'mismatch', hostnameMatches: matched, dnsNames: [matched ? candidate : 'old.example.test'],
+      notAfter: '2030-01-01T00:00:00Z', checkedAt: '2026-01-01T00:00:00Z' }
+    return { effectiveMxHost: active, envMxHost: 'env.example.test', mxHost: '', ipMode: 'auto', effectiveAddresses: '192.0.2.25', envAddresses: '192.0.2.25' }
+  })
+  renderConsole(<DomainsPage username="owner" superAdmin />)
+  await userEvent.click(await screen.findByRole('button', { name: /25 端口证书.*去配置/ }))
+  let modal = within(screen.getByRole('dialog'))
+  expect(await modal.findByText('实时 25 端口 STARTTLS 证书体检')).toBeVisible()
+  await userEvent.click(modal.getByRole('button', { name: '关闭弹窗' }))
+  await userEvent.click(screen.getByRole('button', { name: 'MX 与证书配置' }))
+  modal = within(screen.getByRole('dialog'))
+  await userEvent.type(modal.getByLabelText('MX 收信主机名'), candidate)
+  await userEvent.click(modal.getByRole('button', { name: /MX TLS 证书配置指南/ }))
+  expect(await modal.findByText('old.example.test')).toBeVisible()
+  expect(modal.getByText(`缺失目标 MX：${candidate}`)).toBeVisible()
+  expect(modal.getByText(/未保存预览/)).toBeVisible()
+  expect(modal.getByText(/^certbot certonly/)).toHaveTextContent(`-d console.example.test -d env.example.test -d ${active} -d ${candidate}`)
+  await userEvent.click(modal.getByRole('button', { name: /导入已有 PEM/ }))
+  expect(modal.getByText(/从阿里云/)).toHaveTextContent(`console.example.test、env.example.test、${active}、${candidate}`)
+  expect(modal.getByText(/rm -f \/etc\/letsencrypt/)).toHaveTextContent('/root/mcms-pem')
+  matched = true
+  const before = request.mock.calls.length
+  await userEvent.click(modal.getByRole('button', { name: '立即重新检测' }))
+  await waitFor(() => expect(modal.queryByText('old.example.test')).not.toBeInTheDocument())
+  expect(modal.getAllByText('有效且匹配').length).toBeGreaterThan(0)
+  expect(request.mock.calls.slice(before).some(([url]) => url.searchParams.get('host') === candidate)).toBe(true)
+})
+
+it('renders a redacted certificate summary for a domain admin', async () => {
+  const mxHost = 'mx.example.test'
+  mockApi(url => {
+    if (url.pathname.endsWith('/domains')) return { domains: [{ id: 'd', name: 'example.test', enabled: true }] }
+    if (url.pathname.endsWith('/dns')) return { records: [], checks: [] }
+    if (url.pathname.endsWith('/tls')) return { mxHost, status: 'ok', issuer: 'Test CA', hostnameMatches: true,
+      notAfter: '2030-01-01T00:00:00Z', checkedAt: '2026-01-01T00:00:00Z' }
+    return { effectiveMxHost: mxHost, effectiveAddresses: '192.0.2.25' }
+  })
+  renderConsole(<DomainsPage username="scoped" superAdmin={false} />)
+  await userEvent.click(await screen.findByRole('button', { name: /25 端口证书.*查看/ }))
+  const modal = within(screen.getByRole('dialog'))
+  expect(await modal.findByText('Test CA')).toBeVisible()
+  expect(modal.queryByText('证书覆盖域名')).not.toBeInTheDocument()
+  expect(modal.queryByText('主题')).not.toBeInTheDocument()
 })

@@ -36,6 +36,8 @@ services:
     ports:
       - '127.0.0.1:18082:8080'
     environment:
+      MCMS_WEB_HOST: ${MCMS_WEB_HOST:-}
+      MCMS_SMTP_PROBE_ADDR: ${MCMS_SMTP_PROBE_ADDR:-stalwart:25}
       MCMS_LISTEN: ':8080'
       MCMS_TRUSTED_PROXIES: ${MCMS_TRUSTED_PROXIES:-caddy}
       MCMS_ALLOW_LEGACY_SENT_SCRUB: ${MCMS_ALLOW_LEGACY_SENT_SCRUB:-false}

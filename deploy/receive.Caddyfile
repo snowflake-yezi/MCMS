@@ -1,7 +1,7 @@
 {
 	auto_https disable_redirects
 }
-http://{$MCMS_WEB_HOST}, http://{$MCMS_MX_HOST} {
+:80 {
 	handle /.well-known/acme-challenge/* {
 		root * /srv/acme
 		file_server

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,14 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 	config := receiveconfig.Config{Users: []receiveconfig.User{{Name: "bootstrap", Hash: receiveconfig.HashPassword("bootstrap-pass"), Admin: true}}, Mailboxes: []receiveconfig.Mailbox{{Address: address}, {Address: "external@forbidden.test"}}}
 	restart := func() http.Handler {
 		api := API{Config: config, Auth: auth.New(pool), Directory: dir, Ops: opStore}
+		api.WebHost = "mail.console.test"
+		api.SMTPProbeAddr = "stalwart:25"
+		api.ProbeMXTLS = func(_ context.Context, addr, host string) domain.MXTLSReport {
+			if addr != "stalwart:25" {
+				t.Fatal("unexpected probe destination", addr)
+			}
+			return domain.MXTLSReport{MXHost: host, Status: "ok", Subject: api.WebHost, DNSNames: []string{api.WebHost, "mx1.example.test"}}
+		}
 		r := chi.NewRouter()
 		api.Register(r)
 		return r
@@ -138,6 +147,32 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 			request(super, "PUT", path, `{"ipMode":"manual","manualAddresses":"`+address+`"}`, 400, key)
 		}
 		request(super, "PUT", path, `{"ipMode":"manual","mxHost":"mx.ingress.test","manualAddresses":"8.8.8.8"}`, 200, key)
+		for _, tc := range []struct {
+			cookie      *http.Cookie
+			query, host string
+		}{
+			{super, "", "mx.ingress.test"}, {admin, "", "mx.ingress.test"}, {super, "?host=mx2.example.test", "mx2.example.test"},
+		} {
+			var report map[string]any
+			if err := json.Unmarshal(request(tc.cookie, "GET", path+"/tls"+tc.query, "", 200).Body.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report["mxHost"] != tc.host || report["effectiveAddresses"] != "8.8.8.8" || report["status"] != "ok" {
+				t.Fatal(report)
+			}
+			if tc.cookie == super {
+				if report["webHost"] != "mail.console.test" || report["subject"] != "mail.console.test" || !reflect.DeepEqual(report["dnsNames"], []any{"mail.console.test", "mx1.example.test"}) {
+					t.Fatal(report)
+				}
+			} else {
+				for _, field := range []string{"webHost", "subject", "dnsNames"} {
+					if _, present := report[field]; present {
+						t.Fatalf("domain admin received %s: %v", field, report)
+					}
+				}
+			}
+		}
+		request(super, "GET", path+"/tls?host=bad%20host!", "", 400)
 		request(super, "PUT", path, `{"ipMode":"auto","expectedUpdatedAt":"2000-01-01T00:00:00Z"}`, 409, key)
 		dir.IPDetector = func(context.Context) domain.IPProbe { return domain.IPProbe{} }
 		request(super, "POST", path+"/detect", "{}", 502, key)
@@ -314,4 +349,49 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 	config.Users[0].Admin = false
 	router = restart()
 	request(super, "GET", "/admin/users", "", 401)
+}
+
+func TestIngressTLSConcurrentProbeLimit(t *testing.T) {
+	dir, _, _, _ := aliasTestDirectory(t, openAPITestDB(t))
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	api := API{Directory: dir, ProbeMXTLS: func(ctx context.Context, _, host string) domain.MXTLSReport {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return domain.MXTLSReport{MXHost: host}
+	}}
+	request := func() <-chan *httptest.ResponseRecorder {
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			w := httptest.NewRecorder()
+			api.getIngressTLS(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/admin/ingress/tls", nil))
+			result <- w
+		}()
+		return result
+	}
+	first, second := request(), request()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("two concurrent requests did not reach the probe")
+		}
+	}
+	select {
+	case w := <-request():
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "2" || !strings.Contains(w.Body.String(), "证书检测请求过多，请稍后重试") {
+			t.Fatalf("unexpected limit response: %d %v %s", w.Code, w.Header(), w.Body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("third request waited for a probe slot")
+	}
+	close(release)
+	if (<-first).Code != http.StatusOK || (<-second).Code != http.StatusOK || (<-request()).Code != http.StatusOK {
+		t.Fatal("expected admitted probes to succeed and release their slots")
+	}
 }

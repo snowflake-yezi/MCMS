@@ -37,6 +37,10 @@ type session struct {
 func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
 
 type API struct {
+	WebHost, SMTPProbeAddr                                    string
+	ProbeMXTLS                                                func(context.Context, string, string) domain.MXTLSReport
+	tlsProbeOnce                                              sync.Once
+	tlsProbeSlots                                             chan struct{}
 	TrustedProxies                                            []netip.Prefix
 	TrustedProxyHosts                                         []string
 	LookupIP                                                  func(context.Context, string, string) ([]netip.Addr, error)

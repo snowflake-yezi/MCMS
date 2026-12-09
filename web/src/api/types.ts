@@ -491,6 +491,26 @@ export interface DeliveryEntry {
   hasAttachments: boolean
 }
 
+export interface MXTLSReport {
+  mxHost: string
+  webHost?: string
+  effectiveAddresses: string
+  status: 'ok' | 'expiring' | 'mismatch' | 'expired' | 'untrusted' | 'no_starttls' | 'error'
+  validForMx: boolean
+  hostnameMatches: boolean
+  chainTrusted: boolean
+  starttlsSupported: boolean
+  subject?: string
+  issuer?: string
+  dnsNames?: string[]
+  notBefore?: string
+  notAfter?: string
+  daysRemaining?: number
+  probeSource: 'smtp_starttls' | 'none'
+  error?: string
+  checkedAt: string
+}
+
 export interface IngressSettings {
   mxHost: string
   envMxHost: string

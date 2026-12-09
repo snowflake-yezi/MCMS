@@ -319,6 +319,7 @@ func (api *API) registerAdmin(root chi.Router) {
 	}
 	router := super.With(directoryReady)
 	scoped := root.With(api.requireDomainOrSuperAdmin, directoryReady)
+	scoped.Get("/ingress/tls", api.getIngressTLS)
 	scoped.Get("/ingress", api.getIngressSettings)
 	router.Put("/ingress", api.mutateIngress)
 	router.Post("/ingress/detect", api.mutateIngress)
@@ -353,6 +354,53 @@ func (api *API) registerAdmin(root chi.Router) {
 	router.Post("/webhook-deliveries/{id}/replay", api.adminReplayWebhookDelivery)
 
 	api.registerOpsAdmin(router, scoped)
+}
+
+func (api *API) probeMXTLS(ctx context.Context, addr, host string) domain.MXTLSReport {
+	if api.ProbeMXTLS != nil {
+		return api.ProbeMXTLS(ctx, addr, host)
+	}
+	return domain.ProbeMXTLS(ctx, addr, host, nil, time.Now())
+}
+
+func (api *API) getIngressTLS(w http.ResponseWriter, r *http.Request) {
+	api.tlsProbeOnce.Do(func() { api.tlsProbeSlots = make(chan struct{}, 2) })
+	select {
+	case api.tlsProbeSlots <- struct{}{}:
+		defer func() { <-api.tlsProbeSlots }()
+	default:
+		w.Header().Set("Retry-After", "2")
+		fail(w, http.StatusTooManyRequests, "证书检测请求过多，请稍后重试")
+		return
+	}
+	settings, err := api.Directory.IngressSettings(r.Context())
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	host := settings.EffectiveMXHost
+	if raw := r.URL.Query().Get("host"); raw != "" {
+		host, err = domain.Normalize(raw)
+		if err != nil {
+			fail(w, 400, "MX 主机名格式无效")
+			return
+		}
+	}
+	report := api.probeMXTLS(r.Context(), api.SMTPProbeAddr, host)
+	report.EffectiveAddresses = settings.EffectiveAddresses
+	if adminSession(r).role() != auth.SuperAdmin {
+		answer(w, http.StatusOK, map[string]any{
+			"mxHost": report.MXHost, "effectiveAddresses": report.EffectiveAddresses,
+			"status": report.Status, "validForMx": report.ValidForMX,
+			"hostnameMatches": report.HostnameMatches, "chainTrusted": report.ChainTrusted,
+			"starttlsSupported": report.StartTLSSupported, "issuer": report.Issuer,
+			"notBefore": report.NotBefore, "notAfter": report.NotAfter, "daysRemaining": report.DaysRemaining,
+			"probeSource": report.ProbeSource, "error": report.Error, "checkedAt": report.CheckedAt,
+		})
+		return
+	}
+	report.WebHost = api.WebHost
+	answer(w, 200, report)
 }
 
 func (api *API) getIngressSettings(w http.ResponseWriter, r *http.Request) {

@@ -9,6 +9,7 @@ import type {
   DNSView,
   DiagnosticsReport,
   IngressSettings,
+  MXTLSReport,
   Domain,
   DomainRelayRoute,
   MailRule,
@@ -65,6 +66,13 @@ export function useOverview(username: string, enabled = true) {
 }
 
 export const ingressEndpoint = '/api/v1/admin/ingress'
+
+export function useIngressTLS(username: string, host = '', enabled = true) {
+  return useQuery({
+    queryKey: ['ingressTLS', username, host], enabled, retry: false, staleTime: 30_000,
+    queryFn: ({ signal }) => api<MXTLSReport>(`${ingressEndpoint}/tls${host ? `?${new URLSearchParams({ host })}` : ''}`, 'GET', undefined, signal),
+  })
+}
 
 export function useIngressSettings(username: string, enabled = true) {
   return useQuery({

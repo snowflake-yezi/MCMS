@@ -19,13 +19,15 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react'
-import { IngressModal } from './IngressModal'
+import { TLSBadge } from './MXTLSPanel'
+import { IngressModal, type IngressTab } from './IngressModal'
 import { api } from '../api/client'
 import {
   domainEndpoint,
   domainPath,
   useDomainDNS,
   useIngressSettings,
+  useIngressTLS,
   useDomainMailboxes,
   useDomains,
   useMailboxes,
@@ -326,10 +328,11 @@ function DomainRegistrationModal({
   )
 }
 
-function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; username: string; superAdmin: boolean }) {
+function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () => void; domain: Domain; username: string; superAdmin: boolean }) {
   const client = useQueryClient()
   const toast = useToast()
   const ingress = useIngressSettings(username).data
+  const tls = useIngressTLS(username, ingress?.effectiveMxHost, !!ingress)
   const dns = useDomainDNS(username, domain.id)
   const [rotateConfirm, setRotateConfirm] = useState(false)
   const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
@@ -389,7 +392,9 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
 
   return (
     <div className="space-y-5">
-      {ingress && <Badge variant="info">当前入口：{ingress.effectiveMxHost} → {ingress.effectiveAddresses || '未设置 IP'}（{({ detected: '自动探测', manual: '手动指定', env: '启动配置', none: '无地址' })[ingress.ipSource]}）</Badge>}
+      {ingress && <div className="flex flex-wrap items-center gap-2"><Badge variant="info">当前入口：{ingress.effectiveMxHost} → {ingress.effectiveAddresses || '未设置 IP'}（{({ detected: '自动探测', manual: '手动指定', env: '启动配置', none: '无地址' })[ingress.ipSource]}）</Badge>
+        <button type="button" onClick={openTLS} className="cursor-pointer"><TLSBadge prefix="25 端口证书 · " status={tls.isError ? 'error' : tls.data?.status} suffix={superAdmin ? ' · 去配置' : ' · 查看'} /></button>
+      </div>}
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -571,7 +576,7 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
                       </div>
                       {shared && <p className="mt-2 text-xs text-zinc-500">{result?.status === 'ok'
                         ? '共享入口已生效 · 所有新域名共用此服务器 IP，在对应根域配置一次即可，无需在当前域名重复添加'
-                        : '所有新域名共用的邮局服务器入口（需在对应根域配置一次）；' + (superAdmin ? '如需切换服务器 IP 可点击右上角「邮局入口设置」' : '如需切换服务器 IP，请联系超级管理员')}</p>}
+                        : '所有新域名共用的邮局服务器入口（需在对应根域配置一次）；' + (superAdmin ? '如需切换服务器 IP 可点击右上角「MX 与证书配置」' : '如需切换服务器 IP，请联系超级管理员')}</p>}
                       {hasIssue && (result.detail || actual) && (
                         <div className="mt-2 rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
                           {result.detail && <p>{result.detail}</p>}
@@ -857,7 +862,10 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
   const [search, setSearch] = useState('')
   const [connectOpen, setConnectOpen] = useState(searchParams.has('add'))
   const [prefillDomain, setPrefillDomain] = useState('')
-  const [ingressOpen, setIngressOpen] = useState(false)
+  const [ingressTab, setIngressTab] = useState<IngressTab | null>(null)
+  const ingress = useIngressSettings(username).data
+  const tls = useIngressTLS(username, ingress?.effectiveMxHost, !!ingress)
+  const tlsStatus = tls.data?.status
   const [regModalOpen, setRegModalOpen] = useState(false)
 
   const list = domainsQuery.data?.domains ?? []
@@ -928,7 +936,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                 删除域名
               </Button>
             )}
-            <Button variant="outline" size="sm" onClick={() => setIngressOpen(true)}><Settings className="h-3.5 w-3.5" />邮局入口设置</Button>
+            <Button variant="outline" size="sm" onClick={() => setIngressTab('ingress')}><Settings className="h-3.5 w-3.5" />MX 与证书配置{(tlsStatus === 'mismatch' || tlsStatus === 'expired' || tlsStatus === 'untrusted') && <span aria-hidden className={cn('h-2 w-2 rounded-full', tlsStatus === 'mismatch' ? 'bg-amber-500' : 'bg-rose-500')} />}</Button>
             <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
               <Search className="h-3.5 w-3.5" />
               查域名注册
@@ -1119,7 +1127,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
               </div>
 
               <CardContent>
-                {tab === 'dns' && <DomainDNSTab superAdmin={superAdmin} key={active.id} domain={active} username={username} />}
+                {tab === 'dns' && <DomainDNSTab openTLS={() => setIngressTab('tls')} superAdmin={superAdmin} key={active.id} domain={active} username={username} />}
                 {tab === 'mailboxes' && <DomainMailboxesTab domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab
@@ -1136,7 +1144,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
 
       <ConfirmDialog open={!!deleteTarget && superAdmin} title="删除域名" description={`确认删除空域名 ${deleteTarget?.name ?? ''}？`} onClose={() => setDeleteTarget(null)} onConfirm={() => deleteTarget && removeDomain.mutate(deleteTarget.id)} danger loading={removeDomain.isPending} />
       {/* Modals */}
-      {superAdmin && ingressOpen && <IngressModal username={username} onClose={() => setIngressOpen(false)} />}
+      {ingressTab && <IngressModal initialTab={ingressTab} readOnly={!superAdmin} username={username} onClose={() => setIngressTab(null)} />}
       <ConnectDomainModal
         key={`${connectOpen}-${prefillDomain}`}
         open={superAdmin && connectOpen}
