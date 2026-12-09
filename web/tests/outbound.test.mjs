@@ -185,6 +185,12 @@ test('webmail session, draft and send lifecycle', async t => {
       t.after(() => router.dispose())
       await act(async () => root.render(h(QueryClientProvider,{client:cache},h(RouterProvider,{router}))))
       await settle(20)
+      // A cold lazy route can still be loading after the initial query settles.
+      const deadline = Date.now() + 5000
+      while (document.querySelector('[role="status"]')?.textContent.includes('正在加载页面')) {
+        assert.ok(Date.now() < deadline, 'route did not finish loading')
+        await settle(10)
+      }
       return {cache,calls,router}
     }
     const compose = (draft, close, sessionKey = '') => h(ComposeDrawer,{open:true,sessionKey,initialDraft:draft,isAdmin:true,username:'p:s',mailboxes:[{id:box,address:box}],onClose:close})

@@ -360,6 +360,7 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var respBody map[string]any
+	var receipt json.RawMessage
 	beforeCommit := func(ctx context.Context, tx pgx.Tx, address string, aliases []domain.MailboxAlias) error {
 		mxHost := api.Directory.MXHost()
 		respBody = map[string]any{
@@ -387,7 +388,8 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		return integration.CompleteIdempotencyTx(ctx, tx, claim.keyID, claim.idemKey, claim.lease, 201, raw)
+		receipt, err = integration.CompleteIdempotencyTx(ctx, tx, claim.keyID, claim.idemKey, claim.lease, 201, raw)
+		return err
 	}
 	address, _, err := api.Directory.CreateMailboxScoped(r.Context(), target.ID, input.LocalPart, password, input.Aliases, key.AllowsDomain, beforeCommit)
 	if err != nil {
@@ -400,6 +402,9 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 
 	if generated {
 		respBody["password"] = password
+	} else if receipt != nil {
+		answer(w, 201, receipt)
+		return
 	}
 	answer(w, 201, respBody)
 }

@@ -1,5 +1,6 @@
 import { Modal } from '../components/ui/Modal'
-import { localDayBound, replyAllFields, replyFields } from '../lib/mailDraft'
+import { quotedDraft } from '../lib/quotedDraft'
+import { localDayBound, replyAllFields } from '../lib/mailDraft'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
@@ -65,18 +66,6 @@ function highlighted(text: string, query: string) {
   const words = query.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   if (!words.length) return text
   return text.split(new RegExp(`(${words.join('|')})`, 'ig')).map((part, i) => i % 2 ? <mark key={i} className="rounded bg-amber-200 text-zinc-900">{part}</mark> : part)
-}
-
-function quotedDraft(detail: MessageDetail, reply: boolean, mailbox?: MailboxItem): ComposeDraft {
-  const subject = detail.subject || ''
-  const hasPrefix = (reply ? /^re:/i : /^fwd?:/i).test(subject)
-  return {
-    ...(reply ? replyFields(detail, mailbox, parseSender(detail.from).email) : { to: [] }),
-    modeLabel: reply ? '回复邮件' : '转发邮件',
-    fromMailbox: detail.mailboxId,
-    subject: hasPrefix ? subject : `${reply ? 'Re' : 'Fwd'}: ${subject}`,
-    text: `\n\n--- ${reply ? '原始邮件' : '转发邮件'} ---\n发件人：${detail.from}\n时间：${formatFullDateTime(detail.receivedAt)}\n主题：${subject}\n\n${detail.text || detail.snippet || ''}`,
-  }
 }
 
 export function MailWorkspacePage({ user }: { user: User }) {
@@ -179,7 +168,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   }, [selectedBox, mailboxes, summary])
 
   const [help, setHelp] = useState(false)
-  const [filters, setFilters] = useState({ sender: '', after: '', before: '' })
+  const [filters, setFilters] = useState({ sender: '', domain: '', after: '', before: '' })
   const [checked, setChecked] = useState<string[]>([])
   const isDrafts = folder === 'drafts'
   const draftsQuery = useDrafts(scope, selectedBox, isDrafts)
@@ -204,7 +193,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       const params = new URLSearchParams({
         mailbox: selectedBox,
         folder,
-        q: query, sender: filters.sender, after: localDayBound(filters.after), before: localDayBound(filters.before, true),
+        q: query, sender: filters.sender, domain: filters.domain, after: localDayBound(filters.after), before: localDayBound(filters.before, true),
         offset: String(offset),
         limit: String(PAGE_SIZE),
       })
@@ -549,11 +538,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
           </form>
 
           {!isDrafts && !isSent && <details className="space-y-2 text-xs"><summary className="cursor-pointer font-semibold text-zinc-500">筛选条件</summary>
-            <div className="grid grid-cols-2 gap-2">{(['sender','after','before'] as const).map((field,i) => <label key={field} className={i===0?'col-span-2':''}>{['发件人','起始日期','截止日期'][i]}
-              <input className="block w-full rounded border p-1" type={i===0?'text':'date'} value={filters[field]} onChange={e=>{setFilters({...filters,[field]:e.target.value});setOffset(0)}} /></label>)}
+            <div className="grid grid-cols-2 gap-2">{(['sender','domain','after','before'] as const).map((field,i) => <label key={field} className={i===0?'col-span-2':''}>{['发件人','域名','起始日期','截止日期'][i]}
+              <input className="block w-full rounded border p-1" type={i<2?'text':'date'} value={filters[field]} onChange={e=>{setFilters({...filters,[field]:e.target.value});setOffset(0)}} /></label>)}
               <label><input type="checkbox" checked={unreadOnly} onChange={e=>{setUnreadOnly(e.target.checked);setOffset(0)}} /> 仅未读</label>
               <label><input type="checkbox" checked={attachmentsOnly} onChange={e=>{setAttachmentsOnly(e.target.checked);setOffset(0)}} /> 仅含附件</label>
-              <Button size="xs" variant="ghost" onClick={()=>{setFilters({sender:'',after:'',before:''});setUnreadOnly(false);setAttachmentsOnly(false);clearSearch()}}>重置</Button>
+              <Button size="xs" variant="ghost" onClick={()=>{setFilters({sender:'',domain:'',after:'',before:''});setUnreadOnly(false);setAttachmentsOnly(false);clearSearch()}}>重置</Button>
             </div></details>}
           {selectedItems.length>0 && !isDrafts && !isSent && <div className="flex flex-wrap items-center gap-1 rounded-lg bg-indigo-500/10 p-2 text-xs">
             <label><input type="checkbox" checked={selectedItems.length===items.length} onChange={e=>setChecked(e.target.checked?items.map(keyOf):[])} /> 全选</label>

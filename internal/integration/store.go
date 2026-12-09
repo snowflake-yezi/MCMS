@@ -7,7 +7,6 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"errors"
-	"github.com/jackc/pgx/v5/pgconn"
 	"net/http"
 	"slices"
 	"strings"
@@ -381,19 +380,22 @@ func (store *Store) ReserveIdempotency(ctx context.Context, keyID, idemKey, meth
 	return res, err
 }
 func (store *Store) CompleteIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time, status int, body []byte) error {
-	return completeIdempotency(ctx, store.pool, keyID, idemKey, lease, status, body)
+	_, err := completeIdempotency(ctx, store.pool, keyID, idemKey, lease, status, body)
+	return err
 }
-func CompleteIdempotencyTx(ctx context.Context, tx pgx.Tx, keyID, idemKey string, lease time.Time, status int, body []byte) error {
+// CompleteIdempotencyTx returns the JSONB representation used for subsequent replays.
+func CompleteIdempotencyTx(ctx context.Context, tx pgx.Tx, keyID, idemKey string, lease time.Time, status int, body []byte) ([]byte, error) {
 	return completeIdempotency(ctx, tx, keyID, idemKey, lease, status, body)
 }
 func completeIdempotency(ctx context.Context, db interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-}, keyID, idemKey string, lease time.Time, status int, body []byte) error {
-	tag, err := db.Exec(ctx, `UPDATE mcms_idempotency SET state='completed',lease_until=NULL,status_code=$4,response_body=$5::jsonb WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3`, keyID, idemKey, lease, status, body)
-	if err == nil && tag.RowsAffected() != 1 {
-		return ErrLeaseLost
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, keyID, idemKey string, lease time.Time, status int, body []byte) ([]byte, error) {
+	var stored []byte
+	err := db.QueryRow(ctx, `UPDATE mcms_idempotency SET state='completed',lease_until=NULL,status_code=$4,response_body=$5::jsonb WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3 RETURNING response_body`, keyID, idemKey, lease, status, body).Scan(&stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrLeaseLost
 	}
-	return err
+	return stored, err
 }
 func (store *Store) ReleaseIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time) error {
 	tag, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3`, keyID, idemKey, lease)

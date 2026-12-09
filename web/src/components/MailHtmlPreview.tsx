@@ -13,8 +13,8 @@ export function buildSandboxedHtml(rawHtml: string, remote = false): string {
 export function MailHtmlPreview({ html, compact = false }: { html: string; compact?: boolean }) {
   const [allowedHtml, setAllowedHtml] = useState<string | null>(null)
   const remote = allowedHtml === html
-  return <>{!remote && (hasRemoteImages(html) || /<(?:img|picture|source)\b|url\(/i.test(html)) && <div className="flex items-center justify-between bg-zinc-100 px-4 py-2 text-xs text-zinc-700">
-    为保护隐私已拦截外部图片<button type="button" className="font-semibold text-indigo-700" onClick={() => setAllowedHtml(html)}>显示外部图片</button>
+  return <>{!remote && hasRemoteImages(html) && <div className="flex items-center justify-between bg-zinc-100 px-4 py-2 text-xs text-zinc-700">
+    为保护隐私已拦截外部图片<button type="button" className="font-semibold text-indigo-700" onClick={() => setAllowedHtml(html)}>显示远程图片</button>
   </div>}<iframe title="安全沙箱邮件正文" sandbox="" referrerPolicy="no-referrer"
     srcDoc={buildSandboxedHtml(html, remote)} className={`block w-full border-0 bg-white ${compact ? 'h-56' : 'h-[540px]'}`} /></>
 }

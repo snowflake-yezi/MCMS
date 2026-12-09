@@ -320,6 +320,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     setAddresses({ to: { chips: to, pending: '' }, cc: { chips: cc, pending: '' }, bcc: { chips: bcc, pending: '' } })
     if (!to.length && !cc.length && !bcc.length) { setError('请至少填写一个收件人。'); return }
     if (![...to, ...cc, ...bcc].every(validAddress)) { setError('请检查收件地址格式。'); return }
+    if (!subject.trim() && !(htmlMode ? html : text).trim()) { setError('请填写主题或正文。'); return }
     sending.current = true
     setBusy(true)
     setError('')

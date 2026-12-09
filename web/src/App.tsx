@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { Loader2, Mail, ShieldAlert } from 'lucide-react'
@@ -9,18 +9,46 @@ import { Button } from './components/ui/Button'
 import { Card } from './components/ui/Card'
 import { useToast } from './components/ui/Toast'
 import { ConsoleLayout } from './layouts/ConsoleLayout'
-import { DashboardPage } from './pages/DashboardPage'
-import { DiagnosticsPage } from './pages/DiagnosticsPage'
-import { DomainsPage } from './pages/DomainsPage'
-import { IntegrationsPage } from './pages/IntegrationsPage'
-import { LoginPage } from './pages/LoginPage'
-import { LogsPage } from './pages/LogsPage'
-import { MailboxesPage } from './pages/MailboxesPage'
-import { MailWorkspacePage } from './pages/MailWorkspacePage'
-import { QuarantinePage } from './pages/QuarantinePage'
-import { RelaysPage } from './pages/RelaysPage'
-import { UsersPage } from './pages/UsersPage'
-import { RulesPage } from './pages/RulesPage'
+
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then(module => ({ default: module.DashboardPage })))
+const DiagnosticsPage = lazy(() => import('./pages/DiagnosticsPage').then(module => ({ default: module.DiagnosticsPage })))
+const DomainsPage = lazy(() => import('./pages/DomainsPage').then(module => ({ default: module.DomainsPage })))
+const IntegrationsPage = lazy(() => import('./pages/IntegrationsPage').then(module => ({ default: module.IntegrationsPage })))
+const LoginPage = lazy(() => import('./pages/LoginPage').then(module => ({ default: module.LoginPage })))
+const LogsPage = lazy(() => import('./pages/LogsPage').then(module => ({ default: module.LogsPage })))
+const MailboxesPage = lazy(() => import('./pages/MailboxesPage').then(module => ({ default: module.MailboxesPage })))
+const MailWorkspacePage = lazy(() => import('./pages/MailWorkspacePage').then(module => ({ default: module.MailWorkspacePage })))
+const QuarantinePage = lazy(() => import('./pages/QuarantinePage').then(module => ({ default: module.QuarantinePage })))
+const RelaysPage = lazy(() => import('./pages/RelaysPage').then(module => ({ default: module.RelaysPage })))
+const UsersPage = lazy(() => import('./pages/UsersPage').then(module => ({ default: module.UsersPage })))
+const RulesPage = lazy(() => import('./pages/RulesPage').then(module => ({ default: module.RulesPage })))
+
+function RouteFallback() {
+  return <div role="status" className="flex items-center justify-center gap-2 p-12 text-sm text-zinc-500 dark:text-zinc-400">
+    <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />正在加载页面…
+  </div>
+}
+
+class RouteErrorBoundary extends Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    if (this.state.failed) return <Card className="mx-auto my-12 max-w-sm space-y-4 p-6 text-center">
+      <p role="alert">页面加载失败，请重新加载后再试。</p>
+      <Button onClick={() => window.location.reload()}>重新加载</Button>
+    </Card>
+    return this.props.children
+  }
+}
+
+function RouteContent({ children }: { children: React.ReactNode }) {
+  const { pathname } = useLocation()
+  return <RouteErrorBoundary key={pathname}><Suspense fallback={<RouteFallback />}>{children}</Suspense></RouteErrorBoundary>
+}
+
+function PageLayout({ children, ...props }: React.ComponentProps<typeof ConsoleLayout>) {
+  return <ConsoleLayout {...props}><RouteContent>{children}</RouteContent></ConsoleLayout>
+}
 
 // Supports legacy bookmarks & start-mcms.cmd links like /#mailboxes, /#domains, /#inbox?mailbox=...
 function LegacyHashBridge() {
@@ -161,14 +189,16 @@ export function App() {
 
   if (!session.data.user) {
     return (
-      <LoginPage
-        configured={session.data.configured}
-        notice={notice}
-        onSuccess={async () => {
-          setNotice('')
-          await session.refetch()
-        }}
-      />
+      <RouteContent>
+        <LoginPage
+          configured={session.data.configured}
+          notice={notice}
+          onSuccess={async () => {
+            setNotice('')
+            await session.refetch()
+          }}
+        />
+      </RouteContent>
     )
   }
 
@@ -177,110 +207,110 @@ export function App() {
   const defaultHome = managesDomains ? '/overview' : '/mail'
 
   return (
-    <>
+    <RouteContent>
       <LegacyHashBridge />
       <Routes>
         <Route
           path="/mail"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout} fullBleed>
+            <PageLayout user={user} onLogout={handleLogout} fullBleed>
               <MailWorkspacePage user={user} />
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/overview"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
                 <DashboardPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/domains"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
                 <DomainsPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/mailboxes"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
                 <MailboxesPage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/rules"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
                 <RulesPage username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/quarantine"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
                 <QuarantinePage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/relays"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
                 <RelaysPage username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/diagnostics"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
                 <DiagnosticsPage username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/logs"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
                 <LogsPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
         <Route
           path="/integrations"
           element={
-            <ConsoleLayout user={user} onLogout={handleLogout}>
+            <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
                 <IntegrationsPage username={sessionScope(user)} />
               </AdminOnly>
-            </ConsoleLayout>
+            </PageLayout>
           }
         />
-        <Route path="/users" element={<ConsoleLayout user={user} onLogout={handleLogout}><AdminOnly admin={user.admin}><UsersPage userId={user.id} username={sessionScope(user)} /></AdminOnly></ConsoleLayout>} />
+        <Route path="/users" element={<PageLayout user={user} onLogout={handleLogout}><AdminOnly admin={user.admin}><UsersPage userId={user.id} username={sessionScope(user)} /></AdminOnly></PageLayout>} />
         <Route path="*" element={<Navigate to={defaultHome} replace />} />
       </Routes>
-    </>
+    </RouteContent>
   )
 }

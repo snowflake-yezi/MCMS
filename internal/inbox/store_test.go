@@ -83,7 +83,7 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	if err := testpg.EnsureTrigram(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
-	config.ConnConfig.RuntimeParams["search_path"] = name + ",public"
+	config.ConnConfig.RuntimeParams["search_path"] = name
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +193,7 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	if err := testpg.EnsureTrigram(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
-	config.ConnConfig.RuntimeParams["search_path"] = name + ",public"
+	config.ConnConfig.RuntimeParams["search_path"] = name
 	config.MaxConns = 4
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

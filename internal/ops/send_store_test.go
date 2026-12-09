@@ -22,6 +22,11 @@ import (
 // Each run gets a private schema, even when multiple packages share a test DB.
 func outboundDB(t *testing.T) *Store {
 	t.Helper()
+	return outboundDBWithConnections(t, 1)
+}
+
+func outboundDBWithConnections(t *testing.T, connections int32) *Store {
+	t.Helper()
 	dsn := os.Getenv("MCMS_TEST_POSTGRES")
 	if dsn == "" {
 		t.Skip("set MCMS_TEST_POSTGRES to an isolated PostgreSQL 17 database")
@@ -49,7 +54,7 @@ func outboundDB(t *testing.T) *Store {
 		}
 	})
 	cfg.ConnConfig.RuntimeParams["search_path"] = name
-	cfg.MaxConns = 1
+	cfg.MaxConns = connections
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -78,12 +83,39 @@ func TestOutboundUpgradeAndSubmission(t *testing.T) {
  CREATE TABLE mcms_managed_mailbox(address text primary key,domain_id text references mcms_managed_domain(id) on delete cascade);
  INSERT INTO mcms_managed_domain VALUES('d','example.org',true,'[]');
  INSERT INTO mcms_managed_mailbox VALUES('owner@example.org','d')`)
-	legacy, _, _ := strings.Cut(opsSchema, "ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deleted_at")
-	exec(strings.Replace(legacy, ",\n    deleted_at timestamptz", "", 1))
+	// Keep this historical table independent of the migration under test.
+	exec(`CREATE TABLE mcms_sent_message (
+    id text PRIMARY KEY,
+    mailbox_id text NOT NULL,
+    from_address text NOT NULL,
+    from_name text NOT NULL DEFAULT '',
+    to_addresses text[] NOT NULL DEFAULT '{}'::text[],
+    cc_addresses text[] NOT NULL DEFAULT '{}'::text[],
+    bcc_addresses text[] NOT NULL DEFAULT '{}'::text[],
+    subject text NOT NULL DEFAULT '',
+    text_body text NOT NULL DEFAULT '',
+    html_body text NOT NULL DEFAULT '',
+    message_id text NOT NULL DEFAULT '',
+    in_reply_to text NOT NULL DEFAULT '',
+    relay_id text NOT NULL DEFAULT '',
+    relay_name text NOT NULL DEFAULT '',
+    status text NOT NULL DEFAULT 'pending',
+    error_message text NOT NULL DEFAULT '',
+    attachments jsonb NOT NULL DEFAULT '[]'::jsonb,
+    size_bytes bigint NOT NULL DEFAULT 0,
+    actor text NOT NULL DEFAULT '',
+    sent_at timestamptz NOT NULL DEFAULT now()
+)`)
 	exec(`INSERT INTO mcms_sent_message(id,mailbox_id,from_address,status,relay_id,text_body,bcc_addresses) VALUES('legacy','owner@example.org','owner@example.org','sent','old-relay','previous owner','{private@example.org}')`)
 	exec(`INSERT INTO mcms_sent_message(id,mailbox_id,from_address,relay_name,size_bytes) VALUES('future-static','static@example.org','private@example.org','old relay',456)`)
 	exec(`DELETE FROM mcms_managed_mailbox; INSERT INTO mcms_managed_mailbox(address,domain_id) VALUES('owner@example.org','d')`)
 	migrate()
+	var schemaReady bool
+	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('mcms_draft') IS NOT NULL AND to_regclass('mcms_draft_canceled_key') IS NOT NULL AND
+ (SELECT count(*)=3 FROM pg_index WHERE indisvalid AND indexrelid IN ('mcms_sent_search_idx'::regclass,'mcms_sent_client_key_hash_uidx'::regclass,'mcms_sent_retry_idx'::regclass)) AND
+ EXISTS(SELECT FROM mcms_sent_message WHERE id='legacy' AND mailbox_uid='' AND request_hash='' AND retry_of='' AND client_key_hash='' AND search_text NOT LIKE '%previous owner%')`).Scan(&schemaReady); err != nil || !schemaReady {
+		t.Fatal("legacy upgrade", schemaReady, err)
+	}
 	for _, identity := range []string{"", "static:static@example.org"} {
 		if _, err := s.GetSentMessage(ctx, map[string]string{"static@example.org": identity}, "future-static"); !errors.Is(err, ErrNotFound) {
 			t.Fatal(err)
@@ -415,5 +447,66 @@ func TestReplacementDropsAliasAuthority(t *testing.T) {
 	in := SendMailInput{MailboxID: addr, MailboxUID: rec.MailboxUID, FromAddress: "alias@example.org", To: []string{"to@example.net"}, Subject: "test"}
 	if _, err := s.SendMail(ctx, in); !errors.Is(err, ErrUnauthorizedSender) {
 		t.Fatal(err)
+	}
+}
+
+func TestDailyLimitConcurrentReservations(t *testing.T) {
+	s := outboundDBWithConnections(t, 6)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err = s.pool.Exec(ctx, `INSERT INTO mcms_outbound_relay(id,name,host,port,security,daily_limit) VALUES('smtp','quota','127.0.0.1',$1,'plain',2)`, ln.Addr().(*net.TCPAddr).Port); err != nil {
+		t.Fatal(err)
+	}
+	// Serve every connection, so an excess reservation can actually deliver.
+	smtpDone := make(chan int, 1)
+	go func() {
+		delivered := 0
+		defer func() { smtpDone <- delivered }()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			err = smtpScript(conn, "PLAIN", []smtpStep{{"MAIL FROM:<owner@example.org>", "250 ok"}, {"RCPT TO:<dest@example.net>", "250 ok"}, {"DATA", "354 send"}, {"QUIT", "221 bye"}}, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			delivered++
+		}
+	}()
+	start := make(chan struct{})
+	results := make(chan error, 6)
+	for range 6 {
+		go func() {
+			<-start
+			m, err := s.SendMail(ctx, SendMailInput{MailboxID: "owner@example.org", MailboxUID: "static:owner@example.org", To: []string{"dest@example.net"}, Subject: "test"})
+			if err == nil && m.Status != "sent" {
+				err = errors.New("receipt status: " + m.Status)
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	limited := 0
+	for range 6 {
+		err := <-results
+		if errors.Is(err, ErrDailyLimitReached) {
+			limited++
+		} else if err != nil {
+			t.Error(err)
+		}
+	}
+	ln.Close()
+	if delivered := <-smtpDone; delivered != 2 || limited != 4 {
+		t.Fatalf("delivered=%d limited=%d", delivered, limited)
 	}
 }

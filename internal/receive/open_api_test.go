@@ -16,6 +16,7 @@ import (
 	"net/textproto"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func openAPITestDB(t *testing.T) *pgxpool.Pool {
 		defer conn.Close(context.Background())
 		_, _ = conn.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
 	})
-	cfg.ConnConfig.RuntimeParams["search_path"] = name + ",public"
+	cfg.ConnConfig.RuntimeParams["search_path"] = name
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +86,7 @@ func aliasTestDirectory(t *testing.T, pool *pgxpool.Pool) (*domain.Directory, *a
 		},
 	}
 
+	var liveAccountsMu sync.Mutex
 	mockStalwart := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			MethodCalls [][3]json.RawMessage
@@ -99,6 +101,8 @@ func aliasTestDirectory(t *testing.T, pool *pgxpool.Pool) (*domain.Directory, *a
 		var args map[string]any
 		_ = json.Unmarshal(in.MethodCalls[0][1], &args)
 
+		liveAccountsMu.Lock()
+		defer liveAccountsMu.Unlock()
 		var result string
 		switch method {
 		case "x:Account/query":
@@ -330,6 +334,52 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 	if strings.Contains(replay.Body.String(), pass) || strings.Contains(replay.Body.String(), `"password"`) {
 		t.Fatalf("replayed response leaked password: %s", replay.Body.String())
 	}
+	t.Run("concurrent mailbox creation replays one result", func(t *testing.T) {
+		api.openRates = openRateLimiter{}
+		before := createdAccounts.Load()
+		start := make(chan struct{})
+		results := make(chan *httptest.ResponseRecorder, 5)
+		input := map[string]string{"domain": "allowed.test", "localPart": "race", "password": "fixture-password"}
+		for range 5 {
+			go func() { <-start; results <- doReq("POST", "/open/v1/mailboxes", input, "race") }()
+		}
+		close(start)
+		var originalBody string
+		var successes []string
+		originals := 0
+		for range 5 {
+			r := <-results
+			switch r.Code {
+			case 409:
+				if r.Header().Get("Retry-After") == "" {
+					t.Errorf("unexpected conflict: %s", r.Body)
+				}
+			case 201:
+				successes = append(successes, r.Body.String())
+				if r.Header().Get("X-Idempotency-Replayed") == "" {
+					originals++
+					originalBody = r.Body.String()
+				}
+			default:
+				t.Errorf("unexpected response: %d %s", r.Code, r.Body)
+			}
+		}
+		if originals != 1 || createdAccounts.Load() != before+1 {
+			t.Fatalf("originals=%d creations=%d", originals, createdAccounts.Load()-before)
+		}
+		retry := doReq("POST", "/open/v1/mailboxes", input, "race")
+		if retry.Code != http.StatusCreated || retry.Header().Get("X-Idempotency-Replayed") != "true" {
+			t.Fatalf("expected replayed 201, got %d headers=%v", retry.Code, retry.Header())
+		}
+		if got := createdAccounts.Load() - before; got != 1 {
+			t.Fatalf("expected one Stalwart creation after retry, got %d", got)
+		}
+		for _, body := range append(successes, retry.Body.String()) {
+			if body != originalBody {
+				t.Fatalf("replay differs: %q vs original %q", body, originalBody)
+			}
+		}
+	})
 	t.Run("delete checks stored and live aliases", func(t *testing.T) {
 		api.openRates = openRateLimiter{}
 		if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES('legacy@allowed.test','dom_allowed',''),('stale@allowed.test','dom_allowed','acct_stale_live')`); err != nil {
