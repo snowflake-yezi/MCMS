@@ -21,6 +21,7 @@ import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Skeleton } from '../components/ui/EmptyState'
+import { PageHeader } from '../components/ui/PageHeader'
 import { QuotaBar } from '../components/ui/QuotaBar'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
@@ -56,39 +57,36 @@ export function DiagnosticsPage({ username }: { username: string }) {
   const portsOpen = report?.portChecks.filter((x) => x.status === 'open').length ?? 0
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              邮局体检与诊断中心
-            </h1>
-            {report && (
-              <Badge variant={rblListed === 0 ? 'success' : 'danger'} dot>
-                {rblListed === 0 ? 'IP 声誉良好' : `命中 ${rblListed} 项黑名单`}
-              </Badge>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="邮局体检与诊断中心"
+        glow="emerald"
+        badge={
+          report ? (
+            <Badge variant={rblListed === 0 ? 'success' : 'danger'} dot>
+              {rblListed === 0 ? 'IP 声誉良好' : `命中 ${rblListed} 项黑名单`}
+            </Badge>
+          ) : undefined
+        }
+        description="实时执行 6 大国际 DNSBL 黑名单扫描、MX/PTR 反向解析、TLS 证书到期倒计时与内外网端口连通性探测。"
+        actions={
+          <>
+            {report?.checkedAt && (
+              <span className="hidden font-mono text-[11px] text-zinc-400 dark:text-zinc-500 sm:inline">
+                上次体检：{formatFullTime(report.checkedAt)}
+              </span>
             )}
-          </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            参考 Poste.io 诊断工具箱：实时执行 6 大国际 DNSBL 黑名单扫描、MX/PTR 反向解析、TLS 证书到期倒计时与内外网端口连通性探测。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {report?.checkedAt && (
-            <span className="hidden text-[11px] text-slate-400 sm:inline">
-              上次体检：{formatFullTime(report.checkedAt)}
-            </span>
-          )}
-          <Button
-            size="sm"
-            loading={runMutation.isPending || diagQuery.isFetching}
-            onClick={() => runMutation.mutate()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            立即重新体检
-          </Button>
-        </div>
-      </div>
+            <Button
+              size="sm"
+              loading={runMutation.isPending || diagQuery.isFetching}
+              onClick={() => runMutation.mutate()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              立即重新体检
+            </Button>
+          </>
+        }
+      />
 
       {diagQuery.isPending ? (
         <div className="grid gap-4 md:grid-cols-3">
@@ -107,66 +105,74 @@ export function DiagnosticsPage({ username }: { username: string }) {
         <>
           {/* Summary Strip */}
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Card className="border-t-2 border-t-sky-500 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <Card className="p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 <span>MX 主机与公网 IP</span>
-                <Globe className="h-4 w-4 text-sky-500" />
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                  <Globe className="h-3.5 w-3.5" />
+                </span>
               </div>
-              <p className="mt-2 truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
+              <p className="mt-2.5 truncate font-mono text-sm font-bold text-zinc-950 dark:text-white">
                 {report.mxHost || '未配置'}
               </p>
-              <p className="mt-1 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="mt-1 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                 A: {report.ipv4Addresses.join(', ') || '解析失败'}
               </p>
-              <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+              <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
                 PTR: {report.ptrRecords.join(', ') || '未配置反向解析'}
               </p>
             </Card>
 
-            <Card className="border-t-2 border-t-emerald-500 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <Card className="p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 <span>DNSBL 黑名单扫描</span>
-                <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                </span>
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-slate-900 tabular-nums dark:text-white">
+              <div className="mt-2.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                   {rblClean} / {report.dnsbl.length}
                 </span>
-                <span className="text-xs text-emerald-600 dark:text-emerald-400">未命中</span>
+                <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">未命中</span>
               </div>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                 {rblListed > 0 ? `警告：命中 ${rblListed} 个 RBL` : 'Spamhaus / SpamCop / Barracuda 等'}
               </p>
             </Card>
 
-            <Card className="border-t-2 border-t-indigo-500 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <Card className="p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 <span>TLS 证书健康</span>
-                <Lock className="h-4 w-4 text-indigo-500" />
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-indigo-500/20 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                  <Lock className="h-3.5 w-3.5" />
+                </span>
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-slate-900 tabular-nums dark:text-white">
+              <div className="mt-2.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                   {tlsOk} / {report.tlsChecks.length}
                 </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">端口证书有效</span>
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">端口证书有效</span>
               </div>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                 覆盖 HTTPS / SMTPS / IMAPS / STARTTLS
               </p>
             </Card>
 
-            <Card className="border-t-2 border-t-amber-500 p-4">
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <Card className="p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 <span>服务端口与运行态</span>
-                <Cpu className="h-4 w-4 text-amber-500" />
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-amber-500/20 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                  <Cpu className="h-3.5 w-3.5" />
+                </span>
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-slate-900 tabular-nums dark:text-white">
+              <div className="mt-2.5 flex items-baseline gap-2">
+                <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                   {portsOpen} / {report.portChecks.length}
                 </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">端口开放</span>
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">端口开放</span>
               </div>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                 已连续运行 {formatUptime(report.telemetry.uptimeSeconds)}
               </p>
             </Card>
@@ -188,7 +194,7 @@ export function DiagnosticsPage({ username }: { username: string }) {
               </CardHeader>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200/80 bg-slate-50/50 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                  <thead className="border-b border-zinc-200/80 bg-zinc-50/50 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                     <tr>
                       <th className="px-4 py-2.5">黑名单库</th>
                       <th className="px-3 py-2.5">状态</th>
@@ -196,14 +202,14 @@ export function DiagnosticsPage({ username }: { username: string }) {
                       <th className="px-4 py-2.5 text-right">耗时</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                     {report.dnsbl.map((item) => (
-                      <tr key={item.zone} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <tr key={item.zone} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.035]">
                         <td className="px-4 py-2.5">
-                          <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          <div className="font-semibold text-zinc-800 dark:text-zinc-100">
                             {item.label}
                           </div>
-                          <div className="font-mono text-[10px] text-slate-400">{item.zone}</div>
+                          <div className="font-mono text-[10px] text-zinc-400">{item.zone}</div>
                         </td>
                         <td className="px-3 py-2.5">
                           {item.status === 'clean' ? (
@@ -223,10 +229,10 @@ export function DiagnosticsPage({ username }: { username: string }) {
                             </Badge>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                        <td className="px-3 py-2.5 text-[11px] text-zinc-600 dark:text-zinc-300">
                           {item.detail}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-mono text-[11px] text-slate-400 tabular-nums">
+                        <td className="px-4 py-2.5 text-right font-mono text-[11px] text-zinc-400 tabular-nums">
                           {item.latencyMs}ms
                         </td>
                       </tr>
@@ -256,14 +262,14 @@ export function DiagnosticsPage({ username }: { username: string }) {
                   return (
                     <div
                       key={t.service}
-                      className="rounded-xl border border-slate-200/90 bg-slate-50/50 p-3.5 dark:border-slate-800 dark:bg-slate-900/50"
+                      className="rounded-xl border border-zinc-200/90 bg-zinc-50/50 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.025]"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div>
-                          <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          <p className="text-xs font-bold text-zinc-900 dark:text-zinc-100">
                             {t.service}
                           </p>
-                          <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          <p className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                             {t.target} {t.tlsVersion ? `· ${t.tlsVersion}` : ''}
                           </p>
                         </div>
@@ -286,7 +292,7 @@ export function DiagnosticsPage({ username }: { username: string }) {
                       </div>
                       {t.subject ? (
                         <>
-                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-white/[0.06]">
                             <div
                               className={cn(
                                 'h-full rounded-full',
@@ -295,9 +301,9 @@ export function DiagnosticsPage({ username }: { username: string }) {
                               style={{ width: `${pct}%` }}
                             />
                           </div>
-                          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                             <span>
-                              CN: <strong className="font-mono text-slate-700 dark:text-slate-200">{t.subject}</strong> · 颁发者：{t.issuer || '-'}
+                              CN: <strong className="font-mono text-zinc-700 dark:text-zinc-200">{t.subject}</strong> · 颁发者：{t.issuer || '-'}
                             </span>
                             {t.notAfter && (
                               <span className="font-mono text-[10px]">
@@ -334,7 +340,7 @@ export function DiagnosticsPage({ username }: { username: string }) {
                 {report.portChecks.map((p) => (
                   <div
                     key={`${p.scope}-${p.host}-${p.port}`}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/50 px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/50"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/50 px-3 py-2.5 text-xs dark:border-white/[0.08] dark:bg-white/[0.025]"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -344,11 +350,11 @@ export function DiagnosticsPage({ username }: { username: string }) {
                             p.status === 'open' ? 'bg-emerald-500' : 'bg-rose-500',
                           )}
                         />
-                        <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                        <span className="truncate font-semibold text-zinc-800 dark:text-zinc-100">
                           {p.name}
                         </span>
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                      <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
                         {p.host}:{p.port} · {p.scope === 'internal' ? '内网' : '公网'}
                       </p>
                     </div>
@@ -372,32 +378,32 @@ export function DiagnosticsPage({ username }: { username: string }) {
               </CardHeader>
               <CardContent className="space-y-3.5 text-xs">
                 <div className="grid grid-cols-2 gap-2.5">
-                  <div className="rounded-lg border border-slate-100 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/50">
-                    <span className="text-[11px] text-slate-400">Go 运行时 / 协程</span>
-                    <p className="mt-1 font-mono font-bold text-slate-900 dark:text-slate-100">
+                  <div className="rounded-lg border border-zinc-100 bg-zinc-50/80 p-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                    <span className="text-[11px] text-zinc-400">Go 运行时 / 协程</span>
+                    <p className="mt-1 font-mono font-bold text-zinc-900 dark:text-zinc-100">
                       {report.telemetry.goVersion} · {report.telemetry.goroutines}
                     </p>
                   </div>
-                  <div className="rounded-lg border border-slate-100 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/50">
-                    <span className="text-[11px] text-slate-400">控制面堆内存 / Sys</span>
-                    <p className="mt-1 font-mono font-bold text-slate-900 dark:text-slate-100">
+                  <div className="rounded-lg border border-zinc-100 bg-zinc-50/80 p-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                    <span className="text-[11px] text-zinc-400">控制面堆内存 / Sys</span>
+                    <p className="mt-1 font-mono font-bold text-zinc-900 dark:text-zinc-100">
                       {formatBytes(report.telemetry.memAllocBytes)} / {formatBytes(report.telemetry.memSysBytes)}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/50">
-                  <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <div className="flex items-center justify-between rounded-lg border border-zinc-100 bg-zinc-50/80 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                  <span className="inline-flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
                     <Database className="h-3.5 w-3.5 text-sky-500" />
                     PostgreSQL 17 数据库体积
                   </span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                  <span className="font-mono font-bold text-zinc-900 dark:text-zinc-100">
                     {formatBytes(report.telemetry.postgresDbBytes)}
                   </span>
                 </div>
 
-                <div className="rounded-lg border border-slate-100 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <div className="rounded-lg border border-zinc-100 bg-zinc-50/80 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
                     <HardDrive className="h-3.5 w-3.5 text-indigo-500" />
                     全站邮箱总用量 / 已分配总配额
                   </div>

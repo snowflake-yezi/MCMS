@@ -63,13 +63,13 @@ export function parseSender(raw: string): { name: string; email: string } {
 }
 
 const avatarPalettes = [
-  'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300',
-  'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300',
-  'bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300',
-  'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300',
-  'bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300',
-  'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300',
-  'bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300',
+  'bg-indigo-500/12 text-indigo-700 ring-1 ring-indigo-500/20 dark:bg-indigo-500/20 dark:text-indigo-300 dark:ring-indigo-400/25',
+  'bg-emerald-500/12 text-emerald-700 ring-1 ring-emerald-500/20 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-400/25',
+  'bg-violet-500/12 text-violet-700 ring-1 ring-violet-500/20 dark:bg-violet-500/20 dark:text-violet-300 dark:ring-violet-400/25',
+  'bg-amber-500/12 text-amber-700 ring-1 ring-amber-500/20 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-400/25',
+  'bg-sky-500/12 text-sky-700 ring-1 ring-sky-500/20 dark:bg-sky-500/20 dark:text-sky-300 dark:ring-sky-400/25',
+  'bg-rose-500/12 text-rose-700 ring-1 ring-rose-500/20 dark:bg-rose-500/20 dark:text-rose-300 dark:ring-rose-400/25',
+  'bg-cyan-500/12 text-cyan-700 ring-1 ring-cyan-500/20 dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-cyan-400/25',
 ]
 
 export function avatarStyle(seed: string): string {
@@ -92,7 +92,7 @@ export function evaluatePasswordStrength(password: string): {
   label: string
   colorClass: string
 } {
-  if (!password) return { score: 0, label: '未输入', colorClass: 'bg-slate-200 dark:bg-slate-700' }
+  if (!password) return { score: 0, label: '未输入', colorClass: 'bg-zinc-200 dark:bg-white/[0.1]' }
   let score = 0
   if (password.length >= 12) score++
   if (password.length >= 18) score++
@@ -102,7 +102,7 @@ export function evaluatePasswordStrength(password: string): {
     return { score: 1, label: '过短（需 12 位以上）', colorClass: 'bg-rose-500' }
   }
   if (score <= 2) return { score: 2, label: '中等', colorClass: 'bg-amber-500' }
-  if (score === 3) return { score: 3, label: '较强', colorClass: 'bg-blue-500' }
+  if (score === 3) return { score: 3, label: '较强', colorClass: 'bg-indigo-500' }
   return { score: 4, label: '高强度', colorClass: 'bg-emerald-500' }
 }
 

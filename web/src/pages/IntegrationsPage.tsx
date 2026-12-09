@@ -24,6 +24,7 @@ import { CopyButton } from '../components/ui/CopyButton'
 import { Drawer } from '../components/ui/Drawer'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog, Modal } from '../components/ui/Modal'
+import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
 import { formatFullDateTime, formatRelativeTime } from '../lib/format'
@@ -129,7 +130,7 @@ function CreateAPIKeyModal({
     >
       <form id="create-apikey-form" onSubmit={submit} className="space-y-4">
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             密钥名称（用途标识）
           </label>
           <input
@@ -140,12 +141,12 @@ function CreateAPIKeyModal({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="例如：CRM 同步服务 / 自动化建号脚本"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
         <div>
-          <label className="mb-2 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-2 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             权限范围（Scopes）
           </label>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -157,20 +158,20 @@ function CreateAPIKeyModal({
                   className={cn(
                     'flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 text-xs transition-colors',
                     checked
-                      ? 'border-blue-500/60 bg-blue-50/50 dark:border-blue-500/40 dark:bg-blue-500/10'
-                      : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/40',
+                      ? 'border-indigo-500/60 bg-indigo-50/50 dark:border-indigo-500/40 dark:bg-indigo-500/10'
+                      : 'border-zinc-200 hover:bg-zinc-50 dark:border-white/[0.08] dark:hover:bg-white/[0.035]',
                   )}
                 >
                   <input
                     type="checkbox"
                     checked={checked}
                     onChange={() => toggleScope(id)}
-                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    className="mt-0.5 rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500"
                   />
                   <div className="min-w-0">
-                    <p className="font-semibold text-slate-900 dark:text-slate-100">{meta.label}</p>
-                    <p className="font-mono text-[10px] text-blue-600 dark:text-blue-400">{id}</p>
-                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">{meta.desc}</p>
+                    <p className="font-semibold text-zinc-900 dark:text-zinc-100">{meta.label}</p>
+                    <p className="font-mono text-[10px] text-indigo-600 dark:text-indigo-400">{id}</p>
+                    <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">{meta.desc}</p>
                   </div>
                 </label>
               )
@@ -180,7 +181,7 @@ function CreateAPIKeyModal({
 
         {domains.length > 0 && (
           <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               限制可访问域名（不选则默认允许全部域名）
             </label>
             <div className="flex flex-wrap gap-1.5">
@@ -194,8 +195,8 @@ function CreateAPIKeyModal({
                     className={cn(
                       'h-7 rounded-md border px-2.5 font-mono text-[11px] transition-colors cursor-pointer',
                       active
-                        ? 'border-blue-500 bg-blue-600 text-white'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800',
+                        ? 'border-indigo-500 bg-indigo-600 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-300 dark:hover:bg-white/[0.06]',
                     )}
                   >
                     {dom}
@@ -311,7 +312,7 @@ function WebhookDrawer({
         className="space-y-4"
       >
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             订阅名称
           </label>
           <input
@@ -321,12 +322,12 @@ function WebhookDrawer({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="例如：工单系统实时导入 / 验证码机器人"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             第三方接收地址（Target URL）
           </label>
           <input
@@ -335,12 +336,12 @@ function WebhookDrawer({
             value={targetUrl}
             onChange={(e) => setTargetUrl(e.target.value)}
             placeholder="https://your-service.example.com/hooks/mcms-mail"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             签名密钥（HMAC-SHA256 Secret，留空自动生成）
           </label>
           <input
@@ -348,17 +349,17 @@ function WebhookDrawer({
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
             placeholder="留空则自动生成 whsec_..."
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
-        <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/50">
-          <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+        <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-4 dark:border-white/[0.08] dark:bg-white/[0.025]">
+          <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
             推送过滤条件（全部留空则推送全站新邮件）
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
                 限定域名（逗号分隔）
               </label>
               <input
@@ -366,11 +367,11 @@ function WebhookDrawer({
                 value={filterDomains}
                 onChange={(e) => setFilterDomains(e.target.value)}
                 placeholder={domains[0] || 'example.org'}
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#101219]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
                 限定邮箱（逗号分隔）
               </label>
               <input
@@ -378,11 +379,11 @@ function WebhookDrawer({
                 value={filterMailboxes}
                 onChange={(e) => setFilterMailboxes(e.target.value)}
                 placeholder="support@example.org"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs dark:border-white/[0.1] dark:bg-[#101219]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
                 发件人包含关键词
               </label>
               <input
@@ -390,11 +391,11 @@ function WebhookDrawer({
                 value={filterSender}
                 onChange={(e) => setFilterSender(e.target.value)}
                 placeholder="例如 github.com"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#101219]"
               />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
                 主题包含关键词
               </label>
               <input
@@ -402,17 +403,17 @@ function WebhookDrawer({
                 value={filterSubject}
                 onChange={(e) => setFilterSubject(e.target.value)}
                 placeholder="例如 验证码 / 发票"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs dark:border-white/[0.1] dark:bg-[#101219]"
               />
             </div>
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-slate-700 dark:text-slate-300">
+          <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-zinc-700 dark:text-zinc-300">
             <input
               type="checkbox"
               checked={includeBody}
               onChange={(e) => setIncludeBody(e.target.checked)}
-              className="rounded border-slate-300 text-blue-600"
+              className="rounded border-zinc-300 text-indigo-600"
             />
             <span>载荷中包含纯文本正文（<code className="font-mono">data.text_body</code>，最大 64 KB）</span>
           </label>
@@ -533,7 +534,7 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
               <code className="font-mono">MCMS_API_KEY</code> 中。
             </CardDescription>
           </div>
-          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs dark:border-slate-700 dark:bg-slate-800">
+          <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-white/[0.1] dark:bg-white/[0.06]">
             {(['curl', 'python', 'node'] as const).map((item) => (
               <button
                 key={item}
@@ -542,8 +543,8 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
                 className={cn(
                   'rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer',
                   lang === item
-                    ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
-                    : 'text-slate-500 dark:text-slate-400',
+                    ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-700 dark:text-white'
+                    : 'text-zinc-500 dark:text-zinc-400',
                 )}
               >
                 {item === 'curl' ? 'cURL' : item === 'python' ? 'Python' : 'Node.js'}
@@ -556,10 +557,10 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
             <CopyButton
               value={snippets[lang]}
               toastLabel="示例代码"
-              className="bg-slate-800 text-slate-200 hover:bg-slate-700 hover:text-white border-slate-700"
+              className="bg-zinc-800 text-zinc-200 hover:bg-zinc-700 hover:text-white border-zinc-700"
             />
           </div>
-          <pre className="overflow-x-auto rounded-xl bg-[#0f172a] p-4 font-mono text-xs leading-relaxed text-slate-200">
+          <pre className="overflow-x-auto rounded-xl bg-[#0a0c12] border border-white/[0.08] p-4 font-mono text-xs leading-relaxed text-zinc-200">
             <code>{snippets[lang]}</code>
           </pre>
         </CardContent>
@@ -574,7 +575,7 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
         </CardHeader>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+            <thead className="border-b border-zinc-200 bg-zinc-50/70 text-[11px] font-semibold text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
               <tr>
                 <th className="w-20 px-4 py-2.5">方法</th>
                 <th className="px-4 py-2.5">路径</th>
@@ -582,9 +583,9 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
                 <th className="px-4 py-2.5">说明</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {endpoints.map(([method, path, scope, desc]) => (
-                <tr key={`${method}:${path}`} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                <tr key={`${method}:${path}`} className="hover:bg-zinc-50/60 dark:hover:bg-white/[0.06]/30">
                   <td className="px-4 py-2.5">
                     <Badge
                       variant={
@@ -601,13 +602,13 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
                       {method}
                     </Badge>
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] font-medium text-slate-900 dark:text-slate-100">
+                  <td className="px-4 py-2.5 font-mono text-[11px] font-medium text-zinc-900 dark:text-zinc-100">
                     {path}
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] text-blue-600 dark:text-blue-400">
+                  <td className="px-4 py-2.5 font-mono text-[11px] text-indigo-600 dark:text-indigo-400">
                     {scope}
                   </td>
-                  <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">{desc}</td>
+                  <td className="px-4 py-2.5 text-zinc-600 dark:text-zinc-300">{desc}</td>
                 </tr>
               ))}
             </tbody>
@@ -717,41 +718,36 @@ export function IntegrationsPage({ username }: { username: string }) {
   })
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            开放平台与第三方集成
-          </h1>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            通过 Scoped API Key 远程创建账号与增量拉取邮件，通过 HMAC 签名 Webhook 将新邮件实时导入外部业务系统。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {tab === 'keys' && (
-            <Button size="sm" onClick={() => setCreateKeyOpen(true)}>
-              <Plus className="h-3.5 w-3.5" />
-              签发 API 密钥
-            </Button>
-          )}
-          {tab === 'webhooks' && (
-            <Button
-              size="sm"
-              onClick={() => {
-                setEditingWebhook(null)
-                setWebhookDrawerOpen(true)
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              新建 Webhook
-            </Button>
-          )}
-        </div>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="开放平台与第三方集成"
+        description="通过 Scoped API Key 远程创建账号与增量拉取邮件，通过 HMAC 签名 Webhook 将新邮件实时导入外部业务系统。"
+        actions={
+          <>
+            {tab === 'keys' && (
+              <Button size="sm" onClick={() => setCreateKeyOpen(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                签发 API 密钥
+              </Button>
+            )}
+            {tab === 'webhooks' && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditingWebhook(null)
+                  setWebhookDrawerOpen(true)
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建 Webhook
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex gap-1 border-b border-zinc-200 dark:border-white/[0.08]">
         {(
           [
             ['keys', `API 密钥 (${keys.length})`, KeyRound],
@@ -766,8 +762,8 @@ export function IntegrationsPage({ username }: { username: string }) {
             className={cn(
               'relative inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold transition-colors cursor-pointer',
               tab === id
-                ? 'text-blue-600 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-blue-600 dark:text-blue-400 dark:after:bg-blue-400'
-                : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
+                ? 'text-indigo-600 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-indigo-600 dark:text-indigo-400 dark:after:bg-indigo-400'
+                : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200',
             )}
           >
             <Icon className="h-3.5 w-3.5" />
@@ -799,7 +795,7 @@ export function IntegrationsPage({ username }: { username: string }) {
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[760px] text-left text-xs">
-                <thead className="border-b border-slate-200/80 bg-slate-50/50 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                <thead className="border-b border-zinc-200/80 bg-zinc-50/50 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                   <tr>
                     <th className="px-5 py-3">名称 / 前缀</th>
                     <th className="px-4 py-3">权限 Scopes</th>
@@ -809,12 +805,12 @@ export function IntegrationsPage({ username }: { username: string }) {
                     <th className="px-5 py-3 text-right">操作</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                   {keys.map((k) => (
-                    <tr key={k.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                    <tr key={k.id} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.06]/30">
                       <td className="px-5 py-3">
-                        <p className="font-semibold text-slate-900 dark:text-slate-100">{k.name}</p>
-                        <code className="font-mono text-[11px] text-slate-500">
+                        <p className="font-semibold text-zinc-900 dark:text-zinc-100">{k.name}</p>
+                        <code className="font-mono text-[11px] text-zinc-500">
                           {k.keyPrefix}••••••••
                         </code>
                       </td>
@@ -829,13 +825,13 @@ export function IntegrationsPage({ username }: { username: string }) {
                       </td>
                       <td className="px-4 py-3">
                         {k.allowedDomains.length === 0 ? (
-                          <span className="text-slate-500">全部域名</span>
+                          <span className="text-zinc-500">全部域名</span>
                         ) : (
                           <div className="flex flex-wrap gap-1">
                             {k.allowedDomains.map((d) => (
                               <span
                                 key={d}
-                                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-slate-800"
+                                className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/[0.06]"
                               >
                                 {d}
                               </span>
@@ -843,7 +839,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-slate-500 tabular-nums dark:text-slate-400">
+                      <td className="px-4 py-3 text-zinc-500 tabular-nums dark:text-zinc-400">
                         {k.lastUsedAt ? formatRelativeTime(k.lastUsedAt) : '尚未使用'}
                       </td>
                       <td className="px-4 py-3">
@@ -866,7 +862,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                             size="icon"
                             onClick={() => setDeleteKeyTarget(k)}
                             aria-label="吊销密钥"
-                            className="text-slate-400 hover:text-rose-600"
+                            className="text-zinc-400 hover:text-rose-600"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
@@ -916,7 +912,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                 }
               />
             ) : (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                 {webhooks.map((wh) => (
                   <div
                     key={wh.id}
@@ -924,7 +920,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                   >
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                        <span className="text-sm font-semibold text-zinc-900 dark:text-white">
                           {wh.name}
                         </span>
                         <Badge variant={wh.enabled ? 'success' : 'warning'} dot>
@@ -932,10 +928,10 @@ export function IntegrationsPage({ username }: { username: string }) {
                         </Badge>
                         {wh.includeBody && <Badge variant="violet">含纯文本正文</Badge>}
                       </div>
-                      <p className="truncate font-mono text-xs text-blue-600 dark:text-blue-400">
+                      <p className="truncate font-mono text-xs text-indigo-600 dark:text-indigo-400">
                         {wh.targetUrl}
                       </p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span className="inline-flex items-center gap-1">
                           <ShieldCheck className="h-3 w-3 text-emerald-500" />
                           Secret: <code className="font-mono">{wh.secret.slice(0, 12)}••••</code>
@@ -983,7 +979,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                         size="icon"
                         onClick={() => setDeleteWebhookTarget(wh)}
                         aria-label="删除订阅"
-                        className="text-slate-400 hover:text-rose-600"
+                        className="text-zinc-400 hover:text-rose-600"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -1012,13 +1008,13 @@ export function IntegrationsPage({ username }: { username: string }) {
               </Button>
             </CardHeader>
             {deliveries.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-400">
+              <div className="p-8 text-center text-xs text-zinc-400">
                 暂无推送记录，点击上方订阅的「测试推送」即可立即验证连通性。
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[780px] text-left text-xs">
-                  <thead className="border-b border-slate-200/80 bg-slate-50/50 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                  <thead className="border-b border-zinc-200/80 bg-zinc-50/50 text-[11px] font-semibold text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                     <tr>
                       <th className="px-4 py-2.5">时间 / 事件</th>
                       <th className="px-4 py-2.5">订阅目标</th>
@@ -1028,24 +1024,24 @@ export function IntegrationsPage({ username }: { username: string }) {
                       <th className="px-4 py-2.5 text-right">操作</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                     {deliveries.map((d) => {
                       const badge = deliveryBadge[d.status] ?? deliveryBadge.pending
                       return (
-                        <tr key={d.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                        <tr key={d.id} className="hover:bg-zinc-50/60 dark:hover:bg-white/[0.06]/30">
                           <td className="px-4 py-2.5">
-                            <p className="font-mono text-[11px] font-semibold text-slate-900 dark:text-slate-100">
+                            <p className="font-mono text-[11px] font-semibold text-zinc-900 dark:text-zinc-100">
                               {d.eventType}
                             </p>
-                            <p className="text-[10px] text-slate-400 tabular-nums">
+                            <p className="text-[10px] text-zinc-400 tabular-nums">
                               {formatFullDateTime(d.createdAt)}
                             </p>
                           </td>
                           <td className="px-4 py-2.5">
-                            <p className="font-medium text-slate-800 dark:text-slate-200">
+                            <p className="font-medium text-zinc-800 dark:text-zinc-200">
                               {d.subscriptionName}
                             </p>
-                            <p className="max-w-xs truncate font-mono text-[10px] text-slate-400">
+                            <p className="max-w-xs truncate font-mono text-[10px] text-zinc-400">
                               {d.mailboxId || d.targetUrl}
                             </p>
                           </td>
@@ -1054,11 +1050,11 @@ export function IntegrationsPage({ username }: { username: string }) {
                               {badge.label} ({d.attempts}/{d.maxAttempts})
                             </Badge>
                           </td>
-                          <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
+                          <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:text-zinc-300">
                             {d.lastHttpStatus ? `HTTP ${d.lastHttpStatus}` : 'ERR'} · {d.lastDurationMs}ms
                           </td>
                           <td className="px-4 py-2.5">
-                            <code className="block max-w-xs truncate font-mono text-[10px] text-slate-500">
+                            <code className="block max-w-xs truncate font-mono text-[10px] text-zinc-500">
                               {d.lastResponse || '—'}
                             </code>
                           </td>
@@ -1117,16 +1113,16 @@ export function IntegrationsPage({ username }: { username: string }) {
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>服务端仅保存此密钥的 SHA-256 摘要，关闭弹窗后将无法再次查看明文。</span>
             </div>
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-950 px-3.5 py-3 text-emerald-400 dark:border-slate-700">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-zinc-950 px-3.5 py-3 text-emerald-400 dark:border-white/[0.1]">
               <code className="break-all font-mono text-xs">{revealedKey.token}</code>
               <CopyButton
                 value={revealedKey.token}
                 toastLabel="完整 API 密钥"
-                className="shrink-0 bg-slate-800 text-white hover:bg-slate-700"
+                className="shrink-0 bg-zinc-800 text-white hover:bg-zinc-700"
               />
             </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] dark:border-slate-800 dark:bg-slate-900">
-              <div className="mb-1.5 flex items-center justify-between font-semibold text-slate-700 dark:text-slate-300">
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-[11px] dark:border-white/[0.08] dark:bg-[#101219]">
+              <div className="mb-1.5 flex items-center justify-between font-semibold text-zinc-700 dark:text-zinc-300">
                 <span className="inline-flex items-center gap-1">
                   <Terminal className="h-3.5 w-3.5" />
                   立即测试连通性
@@ -1136,7 +1132,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                   toastLabel="测试命令"
                 />
               </div>
-              <code className="block break-all font-mono text-slate-600 dark:text-slate-400">
+              <code className="block break-all font-mono text-zinc-600 dark:text-zinc-400">
                 curl -H &quot;Authorization: Bearer {revealedKey.token}&quot; &quot;{window.location.origin}/open/v1/health&quot;
               </code>
             </div>

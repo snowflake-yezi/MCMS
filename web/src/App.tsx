@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Loader2, ShieldAlert } from 'lucide-react'
+import { Loader2, Mail, ShieldAlert } from 'lucide-react'
 import { api } from './api/client'
 import { useSession } from './api/queries'
 import { Button } from './components/ui/Button'
@@ -42,14 +42,14 @@ function AdminOnly({ admin, children }: { admin: boolean; children: React.ReactN
   const navigate = useNavigate()
   if (!admin) {
     return (
-      <Card className="mx-auto max-w-md p-8 text-center">
-        <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
+      <Card className="mx-auto mt-10 max-w-md p-8 text-center">
+        <div className="mx-auto mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400">
           <ShieldAlert className="h-5 w-5" />
         </div>
-        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+        <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
           需要平台管理员权限
         </h2>
-        <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+        <p className="mt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           当前账号属于普通邮箱成员，仅可访问已获授权的邮件工作台。
         </p>
         <Button size="sm" className="mt-5" onClick={() => navigate('/mail')}>
@@ -69,7 +69,7 @@ export function App() {
 
   useEffect(() => {
     function handleExpired() {
-      for (const key of ['mail', 'messages', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
+      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
         cache.removeQueries({ queryKey: [key] })
       }
       cache.setQueryData(['session'], { user: null, configured: true })
@@ -83,7 +83,7 @@ export function App() {
     try {
       await api('/api/v1/logout', 'POST', {})
       cache.setQueryData(['session'], { user: null, configured: true })
-      for (const key of ['mail', 'messages', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
+      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'integrations']) {
         cache.removeQueries({ queryKey: [key] })
       }
       setNotice('')
@@ -95,9 +95,12 @@ export function App() {
 
   if (session.isPending) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 dark:bg-[#090d16]">
-        <div className="flex items-center gap-2.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-          <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#fafafa] dark:bg-[#06070a]">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-violet-600 text-white shadow-[0_8px_24px_rgba(79,70,229,0.35)]">
+          <Mail className="h-5 w-5" />
+        </div>
+        <div className="flex items-center gap-2 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
           正在连接 MCMS 控制面…
         </div>
       </div>
@@ -106,15 +109,18 @@ export function App() {
 
   if (session.isError) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 dark:bg-[#090d16]">
-        <Card className="max-w-sm p-6 text-center">
-          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+      <div className="flex min-h-screen items-center justify-center bg-[#fafafa] px-4 dark:bg-[#06070a]">
+        <Card className="max-w-sm p-7 text-center">
+          <div className="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl border border-rose-500/25 bg-rose-500/10 text-rose-600 dark:text-rose-400">
+            <ShieldAlert className="h-5 w-5" />
+          </div>
+          <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             无法连接 MCMS 控制面
           </p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+          <p className="mt-1.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
             请确认后端服务与网络连接正常后重试。
           </p>
-          <Button size="sm" className="mt-4" onClick={() => void session.refetch()}>
+          <Button size="sm" className="mt-5" onClick={() => void session.refetch()}>
             重新连接
           </Button>
         </Card>

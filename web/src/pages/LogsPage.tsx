@@ -15,6 +15,7 @@ import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { PageHeader } from '../components/ui/PageHeader'
 import { cn } from '../lib/cn'
 import { formatFullTime, parseSender } from '../lib/format'
 
@@ -42,29 +43,25 @@ export function LogsPage({ username }: { username: string }) {
   const deliveries = deliveryQuery.data?.items ?? []
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            操作审计与入站投递日志
-          </h1>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            参考 Mailcow / Poste.io 日志中心：集中追溯管理员后台操作、第三方 Open API 调用、规则自动命中与入站邮件投递流水。
-          </p>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          loading={tab === 'audit' ? auditQuery.isFetching : deliveryQuery.isFetching}
-          onClick={() => void (tab === 'audit' ? auditQuery.refetch() : deliveryQuery.refetch())}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          刷新日志
-        </Button>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="操作审计与入站投递日志"
+        description="集中追溯管理员后台操作、第三方 Open API 调用、规则自动命中与入站邮件投递流水。"
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            loading={tab === 'audit' ? auditQuery.isFetching : deliveryQuery.isFetching}
+            onClick={() => void (tab === 'audit' ? auditQuery.refetch() : deliveryQuery.refetch())}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            刷新日志
+          </Button>
+        }
+      />
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex items-center gap-1 border-b border-zinc-200 dark:border-white/[0.08]">
         {(
           [
             ['audit', '操作审计日志', ScrollText],
@@ -80,8 +77,8 @@ export function LogsPage({ username }: { username: string }) {
               className={cn(
                 'inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors cursor-pointer',
                 active
-                  ? 'border-blue-600 text-blue-600 dark:border-sky-400 dark:text-sky-400'
-                  : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white',
+                  ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400'
+                  : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white',
               )}
             >
               <Icon className="h-3.5 w-3.5" />
@@ -93,7 +90,7 @@ export function LogsPage({ username }: { username: string }) {
 
       {tab === 'audit' ? (
         <Card className="overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/40">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
@@ -108,10 +105,10 @@ export function LogsPage({ username }: { username: string }) {
                   type="button"
                   onClick={() => setActorType(val)}
                   className={cn(
-                    'h-7 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer',
+                    'h-7 rounded-lg px-2.5 text-xs font-medium transition-all cursor-pointer',
                     actorType === val
-                      ? 'bg-slate-900 text-white dark:bg-blue-600'
-                      : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700 dark:hover:bg-slate-800',
+                      ? 'bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500'
+                      : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 dark:bg-white/[0.04] dark:text-zinc-300 dark:ring-white/[0.1] dark:hover:bg-white/[0.08]',
                   )}
                 >
                   {label}
@@ -119,13 +116,13 @@ export function LogsPage({ username }: { username: string }) {
               ))}
             </div>
             <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
               <input
                 type="search"
                 value={auditSearch}
                 onChange={(e) => setAuditSearch(e.target.value)}
                 placeholder="筛选操作者、动作或资源…"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               />
             </div>
           </div>
@@ -145,7 +142,7 @@ export function LogsPage({ username }: { username: string }) {
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[780px] text-left text-xs">
-                <thead className="border-b border-slate-200/80 bg-slate-50/40 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/30 dark:text-slate-400">
+                <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                   <tr>
                     <th className="px-4 py-2.5">时间</th>
                     <th className="px-3 py-2.5">来源 / 操作者</th>
@@ -155,41 +152,41 @@ export function LogsPage({ username }: { username: string }) {
                     <th className="px-4 py-2.5 text-right">结果</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                   {auditEntries.map((e) => {
                     const actorMeta = ACTOR_LABELS[e.actorType] ?? {
                       label: e.actorType,
                       tone: 'neutral' as const,
                     }
                     return (
-                      <tr key={e.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                        <td className="px-4 py-2.5 whitespace-nowrap font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      <tr key={e.id} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.035]">
+                        <td className="px-4 py-2.5 whitespace-nowrap font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
                           {formatFullTime(e.createdAt)}
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center gap-1.5">
                             <Badge variant={actorMeta.tone}>{actorMeta.label}</Badge>
-                            <span className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                            <span className="font-mono text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
                               {e.actor}
                             </span>
                           </div>
                         </td>
                         <td className="px-3 py-2.5">
-                          <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                          <code className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700 dark:bg-white/[0.06] dark:text-zinc-200">
                             {e.action}
                           </code>
                         </td>
                         <td className="px-3 py-2.5 max-w-md">
-                          <p className="truncate font-medium text-slate-800 dark:text-slate-100">
+                          <p className="truncate font-medium text-zinc-800 dark:text-zinc-100">
                             {e.summary}
                           </p>
                           {e.resourceId && (
-                            <p className="truncate font-mono text-[10px] text-slate-400">
+                            <p className="truncate font-mono text-[10px] text-zinc-400">
                               {e.resourceType}: {e.resourceId}
                             </p>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-slate-400">
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-zinc-400">
                           {e.ipAddress || '-'}
                         </td>
                         <td className="px-4 py-2.5 text-right">
@@ -215,11 +212,11 @@ export function LogsPage({ username }: { username: string }) {
         </Card>
       ) : (
         <Card className="overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/40">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
             <select
               value={deliveryDomain}
               onChange={(e) => setDeliveryDomain(e.target.value)}
-              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-8 rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="">全部托管域名</option>
               {domains.map((d) => (
@@ -229,13 +226,13 @@ export function LogsPage({ username }: { username: string }) {
               ))}
             </select>
             <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
               <input
                 type="search"
                 value={deliverySearch}
                 onChange={(e) => setDeliverySearch(e.target.value)}
                 placeholder="检索发件人、主题或关键词…"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               />
             </div>
           </div>
@@ -255,7 +252,7 @@ export function LogsPage({ username }: { username: string }) {
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[820px] text-left text-xs">
-                <thead className="border-b border-slate-200/80 bg-slate-50/40 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/30 dark:text-slate-400">
+                <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                   <tr>
                     <th className="px-4 py-2.5">投递时间</th>
                     <th className="px-3 py-2.5">收件箱 (RCPT)</th>
@@ -265,31 +262,31 @@ export function LogsPage({ username }: { username: string }) {
                     <th className="px-4 py-2.5 text-right">阅读</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                   {deliveries.map((msg) => {
                     const sender = parseSender(msg.from)
                     const folder = msg.folderRoles?.[0] || 'inbox'
                     return (
                       <tr
                         key={`${msg.mailboxId}:${msg.id}`}
-                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                        className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.035]"
                       >
-                        <td className="px-4 py-2.5 whitespace-nowrap font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                        <td className="px-4 py-2.5 whitespace-nowrap font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
                           {formatFullTime(msg.receivedAt)}
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
                           {msg.mailboxId}
                         </td>
-                        <td className="px-3 py-2.5 max-w-[200px] truncate font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        <td className="px-3 py-2.5 max-w-[200px] truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
                           {sender.email}
                         </td>
                         <td className="px-3 py-2.5 max-w-xs">
                           <div className="flex items-center gap-1.5">
-                            <span className="truncate font-medium text-slate-900 dark:text-slate-100">
+                            <span className="truncate font-medium text-zinc-900 dark:text-zinc-100">
                               {msg.subject || '（无主题）'}
                             </span>
                             {msg.hasAttachments && (
-                              <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
+                              <Paperclip className="h-3 w-3 shrink-0 text-zinc-400" />
                             )}
                           </div>
                         </td>

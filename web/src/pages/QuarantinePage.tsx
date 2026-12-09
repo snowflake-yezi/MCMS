@@ -22,6 +22,7 @@ import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog } from '../components/ui/Modal'
+import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { formatRelativeTime, parseSender } from '../lib/format'
 
@@ -100,62 +101,59 @@ export function QuarantinePage({ username }: { username: string }) {
   })
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              垃圾邮件隔离区（Quarantine）
-            </h1>
-            <Badge variant={items.length > 0 ? 'danger' : 'success'} className="tabular-nums">
-              {items.length} 封待审核
-            </Badge>
-          </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            参考 Mailcow Quarantine 集中审计视图：统一汇聚全站所有邮箱被拦截或规则移入垃圾箱的邮件，支持一键放行回收件箱或从内核彻底销毁。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {selectedList.length > 0 && (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                loading={releaseMutation.isPending}
-                onClick={() => releaseMutation.mutate(selectedList)}
-              >
-                <RotateCcw className="h-3.5 w-3.5 text-emerald-500" />
-                批量释放 ({selectedList.length})
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={() => setConfirmPurge(selectedList)}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                永久销毁 ({selectedList.length})
-              </Button>
-            </>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            loading={qQuery.isFetching}
-            onClick={() => void qQuery.refetch()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
-          </Button>
-        </div>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="垃圾邮件隔离区（Quarantine）"
+        glow="amber"
+        badge={
+          <Badge variant={items.length > 0 ? 'danger' : 'success'} className="tabular-nums">
+            {items.length} 封待审核
+          </Badge>
+        }
+        description="统一汇聚全站所有邮箱被拦截或规则移入垃圾箱的邮件，支持一键放行回收件箱或从内核彻底销毁。"
+        actions={
+          <>
+            {selectedList.length > 0 && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={releaseMutation.isPending}
+                  onClick={() => releaseMutation.mutate(selectedList)}
+                >
+                  <RotateCcw className="h-3.5 w-3.5 text-emerald-500" />
+                  批量释放 ({selectedList.length})
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => setConfirmPurge(selectedList)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  永久销毁 ({selectedList.length})
+                </Button>
+              </>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              loading={qQuery.isFetching}
+              onClick={() => void qQuery.refetch()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </Button>
+          </>
+        }
+      />
 
       <Card className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/40">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={mailboxFilter}
               onChange={(e) => setMailboxFilter(e.target.value)}
-              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-8 rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="">全部纳管邮箱</option>
               {mailboxes.map((m) => (
@@ -166,13 +164,13 @@ export function QuarantinePage({ username }: { username: string }) {
             </select>
           </div>
           <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索隔离邮件发件人 / 主题…"
-              className="h-8 w-full rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
@@ -197,17 +195,17 @@ export function QuarantinePage({ username }: { username: string }) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[760px] text-left text-xs">
-              <thead className="border-b border-slate-200/80 bg-slate-50/40 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/30 dark:text-slate-400">
+              <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                 <tr>
                   <th className="w-10 px-4 py-2.5">
                     <button
                       type="button"
                       onClick={toggleAll}
-                      className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                       aria-label="全选"
                     >
                       {allChecked ? (
-                        <CheckSquare className="h-4 w-4 text-blue-600" />
+                        <CheckSquare className="h-4 w-4 text-indigo-600" />
                       ) : (
                         <Square className="h-4 w-4" />
                       )}
@@ -219,7 +217,7 @@ export function QuarantinePage({ username }: { username: string }) {
                   <th className="px-4 py-2.5 text-right">审核操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                 {items.map((msg) => {
                   const key = `${msg.mailboxId}:${msg.id}`
                   const checked = !!selected[key]
@@ -227,16 +225,16 @@ export function QuarantinePage({ username }: { username: string }) {
                   return (
                     <tr
                       key={key}
-                      className="transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                      className="transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.035]"
                     >
                       <td className="px-4 py-3">
                         <button
                           type="button"
                           onClick={() => toggleOne(msg)}
-                          className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                         >
                           {checked ? (
-                            <CheckSquare className="h-4 w-4 text-blue-600" />
+                            <CheckSquare className="h-4 w-4 text-indigo-600" />
                           ) : (
                             <Square className="h-4 w-4" />
                           )}
@@ -250,19 +248,19 @@ export function QuarantinePage({ username }: { username: string }) {
                       </td>
                       <td className="px-3 py-3 max-w-md">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                          <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
                             {msg.subject || '（无主题）'}
                           </span>
                           {msg.hasAttachments && (
-                            <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
+                            <Paperclip className="h-3 w-3 shrink-0 text-zinc-400" />
                           )}
                         </div>
-                        <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
                           <span className="font-mono">{sender.email}</span>
                           {msg.snippet ? ` · ${msg.snippet}` : ''}
                         </div>
                       </td>
-                      <td className="px-3 py-3 text-slate-500 tabular-nums dark:text-slate-400">
+                      <td className="px-3 py-3 text-zinc-500 tabular-nums dark:text-zinc-400">
                         {formatRelativeTime(msg.receivedAt)}
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -292,7 +290,7 @@ export function QuarantinePage({ username }: { username: string }) {
                             variant="ghost"
                             size="icon"
                             title="从内核永久销毁"
-                            className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                            className="text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
                             onClick={() => setConfirmPurge([msg])}
                           >
                             <Trash2 className="h-3.5 w-3.5" />

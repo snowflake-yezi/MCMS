@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  ArrowUpRight,
   CheckCircle2,
   Database,
   Filter,
@@ -29,6 +30,7 @@ import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { CopyButton } from '../components/ui/CopyButton'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { PageHeader } from '../components/ui/PageHeader'
 import { QuotaBar } from '../components/ui/QuotaBar'
 import { TrafficChart } from '../components/ui/TrafficChart'
 import { useToast } from '../components/ui/Toast'
@@ -64,65 +66,64 @@ export function DashboardPage({ username }: { username: string }) {
   const dnsScore = dnsTotal > 0 ? Math.round((dnsOk / dnsTotal) * 100) : 0
 
   return (
-    <div className="space-y-5">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/90 bg-white px-5 py-4 shadow-2xs dark:border-slate-800 dark:bg-slate-900/90">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              邮局运行控制总览
-            </h1>
-            <Badge variant={status.data?.ready ? 'success' : 'warning'} dot>
-              {status.data?.ready ? '核心引擎在线' : '内核状态检查中'}
-            </Badge>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="邮局运行控制总览"
+        badge={
+          <Badge variant={status.data?.ready ? 'success' : 'warning'} dot>
+            {status.data?.ready ? '核心引擎在线' : '内核状态检查中'}
+          </Badge>
+        }
+        description={
+          <>
             <span>全局掌控托管域名、配额用量、入站规则、隔离安全与开放集成状态</span>
             {data?.mxHost && (
               <>
-                <span className="text-slate-300 dark:text-slate-700">·</span>
-                <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300">
+                <span className="text-zinc-300 dark:text-zinc-700">·</span>
+                <span className="inline-flex items-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-50 px-2 py-0.5 font-mono text-[11px] text-zinc-700 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300">
                   MX: {data.mxHost}
                   <CopyButton value={data.mxHost} toastLabel="MX 主机名" iconOnly className="h-4 w-4" />
                 </span>
               </>
             )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => navigate('/diagnostics')}>
-            <Activity className="h-3.5 w-3.5 text-emerald-500" />
-            邮局体检
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            loading={reconcile.isPending}
-            onClick={() => reconcile.mutate()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            同步内核
-          </Button>
-          <Button size="sm" onClick={() => navigate('/mailboxes?create=1')}>
-            <Plus className="h-3.5 w-3.5" />
-            创建邮箱
-          </Button>
-        </div>
-      </div>
+          </>
+        }
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => navigate('/diagnostics')}>
+              <Activity className="h-3.5 w-3.5 text-emerald-500" />
+              邮局体检
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={reconcile.isPending}
+              onClick={() => reconcile.mutate()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              同步内核
+            </Button>
+            <Button size="sm" onClick={() => navigate('/mailboxes?create=1')}>
+              <Plus className="h-3.5 w-3.5" />
+              创建邮箱
+            </Button>
+          </>
+        }
+      />
 
-      {/* Top 4 Mailcow/Poste.io Color-Accented KPI Cards */}
+      {/* Top 4 Precision Telemetry KPI Cards */}
       {overview.isPending ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {[0, 1, 2, 3].map((idx) => (
             <Card key={idx} className="p-5">
               <Skeleton className="h-4 w-24" />
               <Skeleton className="mt-3 h-8 w-20" />
-              <Skeleton className="mt-2 h-3 w-32" />
+              <Skeleton className="mt-3 h-3 w-32" />
             </Card>
           ))}
         </div>
       ) : overview.isError ? (
-        <Card className="border-rose-200 bg-rose-50/70 p-5 dark:border-rose-500/30 dark:bg-rose-500/10">
+        <Card className="border-rose-500/25 bg-rose-500/10 p-5">
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
               无法加载系统总览：{overview.error.message}
@@ -135,19 +136,21 @@ export function DashboardPage({ username }: { username: string }) {
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {/* KPI 1: Domains & DNS */}
-          <Card className="border-t-2 border-t-sky-500 p-4.5">
+          <Card className="group p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">托管域名 / DNS 合规</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-50 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400">
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                托管域名 / DNS 合规
+              </span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-indigo-500/20 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
                 <Globe className="h-4 w-4" />
               </span>
             </div>
-            <div className="mt-2.5 flex items-baseline justify-between gap-2">
+            <div className="mt-3 flex items-baseline justify-between gap-2">
               <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-white">
+                <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                   {dnsTotal}
                 </span>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">
                   {data?.domains.enabled ?? 0} 启用
                 </span>
               </div>
@@ -155,33 +158,39 @@ export function DashboardPage({ username }: { username: string }) {
                 DNS {dnsScore}%
               </Badge>
             </div>
-            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800">
-              <span className="text-slate-500 dark:text-slate-400">
+            <div className="mt-3.5 flex items-center justify-between border-t border-zinc-100 pt-2.5 text-[11px] dark:border-white/[0.06]">
+              <span className="text-zinc-500 dark:text-zinc-400">
                 正常 {dnsOk} · 待处理 {data?.domains.dnsAttention ?? 0}
               </span>
-              <Link to="/domains" className="font-semibold text-sky-600 hover:underline dark:text-sky-400">
-                域名池 →
+              <Link
+                to="/domains"
+                className="inline-flex items-center gap-0.5 font-medium text-indigo-600 transition-colors hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+              >
+                域名池
+                <ArrowUpRight className="h-3 w-3" />
               </Link>
             </div>
           </Card>
 
           {/* KPI 2: Mailboxes & Quota Storage */}
-          <Card className="border-t-2 border-t-indigo-500 p-4.5">
+          <Card className="group p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">邮箱账号 / 别名</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                邮箱账号 / 别名
+              </span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400">
                 <Users className="h-4 w-4" />
               </span>
             </div>
-            <div className="mt-2.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-white">
+            <div className="mt-3 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                 {data?.mailboxes.total ?? 0}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
+              <span className="text-xs text-zinc-500 dark:text-zinc-400">
                 + {data?.mailboxes.aliases ?? 0} 隐私别名
               </span>
             </div>
-            <div className="mt-2.5">
+            <div className="mt-3">
               <QuotaBar
                 usedBytes={data?.storage?.usedBytes ?? 0}
                 quotaBytes={data?.storage?.quotaBytes ?? 0}
@@ -191,52 +200,64 @@ export function DashboardPage({ username }: { username: string }) {
           </Card>
 
           {/* KPI 3: Indexed Messages & 24h Traffic */}
-          <Card className="border-t-2 border-t-emerald-500 p-4.5">
+          <Card className="group p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">入站已索引邮件</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                入站已索引邮件
+              </span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
                 <Mail className="h-4 w-4" />
               </span>
             </div>
-            <div className="mt-2.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-white">
+            <div className="mt-3 flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                 {(data?.messages.total ?? 0).toLocaleString()}
               </span>
               <Badge variant={(data?.messages.last24h ?? 0) > 0 ? 'success' : 'neutral'}>
                 24h +{data?.messages.last24h ?? 0}
               </Badge>
             </div>
-            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800">
-              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+            <div className="mt-3.5 flex items-center justify-between border-t border-zinc-100 pt-2.5 text-[11px] dark:border-white/[0.06]">
+              <span className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
                 <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
                 {data?.messages.starred ?? 0} 星标 · {data?.messages.unread ?? 0} 未读
               </span>
-              <Link to="/mail" className="font-semibold text-emerald-600 hover:underline dark:text-emerald-400">
-                收件箱 →
+              <Link
+                to="/mail"
+                className="inline-flex items-center gap-0.5 font-medium text-emerald-600 transition-colors hover:text-emerald-500 dark:text-emerald-400 dark:hover:text-emerald-300"
+              >
+                收件箱
+                <ArrowUpRight className="h-3 w-3" />
               </Link>
             </div>
           </Card>
 
           {/* KPI 4: Quarantine & Protection */}
-          <Card className="border-t-2 border-t-amber-500 p-4.5">
+          <Card className="group p-4.5 hover:border-zinc-300/90 dark:hover:border-white/[0.14]">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">隔离区与自动规则</span>
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                隔离区与自动规则
+              </span>
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-500/20 bg-amber-500/10 text-amber-600 dark:text-amber-400">
                 <ShieldAlert className="h-4 w-4" />
               </span>
             </div>
-            <div className="mt-2.5 flex items-baseline gap-2">
-              <span className="text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-white">
+            <div className="mt-3 flex items-baseline gap-2">
+              <span className="text-2xl font-bold tracking-tight text-zinc-950 tabular-nums dark:text-white">
                 {data?.messages.junk ?? 0}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">封隔离待审</span>
+              <span className="text-xs text-zinc-500 dark:text-zinc-400">封隔离待审</span>
             </div>
-            <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] dark:border-slate-800">
-              <span className="text-slate-500 dark:text-slate-400">
+            <div className="mt-3.5 flex items-center justify-between border-t border-zinc-100 pt-2.5 text-[11px] dark:border-white/[0.06]">
+              <span className="text-zinc-500 dark:text-zinc-400">
                 已启用 {data?.ops?.rulesEnabled ?? 0} 条分拣规则
               </span>
-              <Link to="/quarantine" className="font-semibold text-amber-600 hover:underline dark:text-amber-400">
-                审核释放 →
+              <Link
+                to="/quarantine"
+                className="inline-flex items-center gap-0.5 font-medium text-amber-600 transition-colors hover:text-amber-500 dark:text-amber-400 dark:hover:text-amber-300"
+              >
+                审核释放
+                <ArrowUpRight className="h-3 w-3" />
               </Link>
             </div>
           </Card>
@@ -260,7 +281,9 @@ export function DashboardPage({ username }: { username: string }) {
             {dailyVolume.length > 0 ? (
               <TrafficChart data={dailyVolume} />
             ) : (
-              <div className="py-10 text-center text-xs text-slate-400">正在加载流量趋势…</div>
+              <div className="py-12 text-center text-xs text-zinc-400 dark:text-zinc-500">
+                正在加载流量趋势…
+              </div>
             )}
           </CardContent>
         </Card>
@@ -269,10 +292,10 @@ export function DashboardPage({ username }: { username: string }) {
           <CardHeader>
             <div>
               <CardTitle>邮局模块运行态势</CardTitle>
-              <CardDescription>Mailcow / Poste.io 风格全链路控台快速总览</CardDescription>
+              <CardDescription>核心分拣、中继与开放集成实时状态入口</CardDescription>
             </div>
-            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              <HardDrive className="h-3.5 w-3.5" />
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200/80 bg-zinc-50 px-2 py-0.5 font-mono text-[11px] text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-400">
+              <HardDrive className="h-3 w-3 text-zinc-400" />
               DB {formatBytes(data?.storage?.dbBytes ?? 0)}
             </span>
           </CardHeader>
@@ -282,28 +305,28 @@ export function DashboardPage({ username }: { username: string }) {
                 label: '入站分拣规则',
                 value: `${data?.ops?.rulesEnabled ?? 0} 条启用`,
                 icon: Filter,
-                tone: 'text-sky-600 bg-sky-50 dark:bg-sky-500/15 dark:text-sky-400',
+                tone: 'border-indigo-500/20 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
                 to: '/rules',
               },
               {
                 label: '发信中继 [Beta]',
                 value: `${data?.ops?.relaysEnabled ?? 0} 条通道`,
                 icon: Send,
-                tone: 'text-violet-600 bg-violet-50 dark:bg-violet-500/15 dark:text-violet-400',
+                tone: 'border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400',
                 to: '/relays',
               },
               {
                 label: 'API 密钥',
                 value: `${data?.ops?.apiKeysActive ?? 0} 个有效`,
                 icon: KeyRound,
-                tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-500/15 dark:text-emerald-400',
+                tone: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
                 to: '/integrations',
               },
               {
                 label: 'Webhook 订阅',
                 value: `${data?.ops?.webhooksActive ?? 0} 个推送`,
                 icon: Webhook,
-                tone: 'text-amber-600 bg-amber-50 dark:bg-amber-500/15 dark:text-amber-400',
+                tone: 'border-amber-500/20 bg-amber-500/10 text-amber-600 dark:text-amber-400',
                 to: '/integrations',
               },
             ].map((tile) => {
@@ -313,19 +336,25 @@ export function DashboardPage({ username }: { username: string }) {
                   key={tile.label}
                   type="button"
                   onClick={() => navigate(tile.to)}
-                  className="flex items-center gap-3 rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 text-left transition-colors hover:border-slate-300 hover:bg-white dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-slate-700 dark:hover:bg-slate-800/60 cursor-pointer"
+                  className="group flex items-center gap-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 text-left transition-all hover:border-zinc-300 hover:bg-white hover:shadow-[0_2px_10px_rgba(0,0,0,0.04)] dark:border-white/[0.07] dark:bg-white/[0.02] dark:hover:border-white/[0.15] dark:hover:bg-white/[0.045] cursor-pointer"
                 >
-                  <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', tile.tone)}>
+                  <span
+                    className={cn(
+                      'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border',
+                      tile.tone,
+                    )}
+                  >
                     <Icon className="h-4 w-4" />
                   </span>
-                  <div className="min-w-0">
-                    <p className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                       {tile.label}
                     </p>
-                    <p className="mt-0.5 truncate text-xs font-bold text-slate-900 dark:text-slate-100">
+                    <p className="mt-0.5 truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                       {tile.value}
                     </p>
                   </div>
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-zinc-300 transition-all group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-zinc-500 dark:text-zinc-700 dark:group-hover:text-zinc-400" />
                 </button>
               )
             })}
@@ -346,7 +375,7 @@ export function DashboardPage({ username }: { username: string }) {
               <ArrowRight className="h-3 w-3" />
             </Button>
           </CardHeader>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+          <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
             {overview.isPending ? (
               <div className="space-y-3 p-5">
                 {[0, 1, 2].map((i) => (
@@ -376,7 +405,7 @@ export function DashboardPage({ username }: { username: string }) {
                         `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=all`,
                       )
                     }
-                    className="flex w-full items-start gap-3.5 px-5 py-3.5 text-left transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-800/50 cursor-pointer"
+                    className="group flex w-full items-start gap-3.5 px-5 py-3.5 text-left transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.025] cursor-pointer"
                   >
                     <div
                       className={cn(
@@ -390,44 +419,46 @@ export function DashboardPage({ username }: { username: string }) {
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
                           {msg.unread && (
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-sky-500" />
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-500 shadow-[0_0_6px_rgba(99,102,241,0.65)]" />
                           )}
                           <span
                             className={cn(
                               'truncate text-xs',
                               msg.unread
-                                ? 'font-semibold text-slate-900 dark:text-white'
-                                : 'font-medium text-slate-700 dark:text-slate-300',
+                                ? 'font-semibold text-zinc-950 dark:text-white'
+                                : 'font-medium text-zinc-700 dark:text-zinc-300',
                             )}
                           >
                             {sender.name}
                           </span>
-                          <span className="hidden truncate font-mono text-[11px] text-slate-400 sm:inline">
+                          <span className="hidden truncate font-mono text-[11px] text-zinc-400 dark:text-zinc-500 sm:inline">
                             {sender.email}
                           </span>
                         </div>
-                        <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
+                        <span className="shrink-0 font-mono text-[11px] text-zinc-400 tabular-nums dark:text-zinc-500">
                           {formatRelativeTime(msg.receivedAt)}
                         </span>
                       </div>
                       <p
                         className={cn(
-                          'mt-0.5 truncate text-sm',
+                          'mt-0.5 truncate text-[13.5px]',
                           msg.unread
-                            ? 'font-semibold text-slate-900 dark:text-white'
-                            : 'text-slate-700 dark:text-slate-200',
+                            ? 'font-semibold text-zinc-950 dark:text-white'
+                            : 'text-zinc-700 dark:text-zinc-200',
                         )}
                       >
                         {msg.subject || '（无主题）'}
                       </p>
-                      <div className="mt-1 flex items-center gap-2">
-                        <span className="inline-flex items-center rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <span className="inline-flex items-center rounded-md border border-zinc-200/80 bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-600 dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-zinc-300">
                           {msg.address}
                         </span>
                         {msg.hasAttachments && (
-                          <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
+                          <Paperclip className="h-3 w-3 shrink-0 text-zinc-400" />
                         )}
-                        <span className="truncate text-xs text-slate-400">{msg.snippet}</span>
+                        <span className="truncate text-xs text-zinc-400 dark:text-zinc-500">
+                          {msg.snippet}
+                        </span>
                       </div>
                     </div>
                   </button>
@@ -466,15 +497,17 @@ export function DashboardPage({ username }: { username: string }) {
                 return (
                   <div
                     key={key}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/50"
+                    className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/75 bg-zinc-50/75 px-3.5 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.02]"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <Icon className="h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400" />
+                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200/80 bg-white text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-zinc-400">
+                        <Icon className="h-3.5 w-3.5" />
+                      </span>
                       <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        <p className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                           {title}
                         </p>
-                        <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
                           {desc}
                         </p>
                       </div>
@@ -513,14 +546,15 @@ export function DashboardPage({ username }: { username: string }) {
               </div>
               <Link
                 to="/domains"
-                className="text-xs font-semibold text-sky-600 hover:underline dark:text-sky-400"
+                className="inline-flex items-center gap-0.5 text-xs font-medium text-indigo-600 transition-colors hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
               >
-                全部 →
+                全部
+                <ArrowUpRight className="h-3 w-3" />
               </Link>
             </CardHeader>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {domains.length === 0 ? (
-                <div className="p-5 text-center text-xs text-slate-500 dark:text-slate-400">
+                <div className="p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
                   尚未接入域名
                 </div>
               ) : (
@@ -529,13 +563,13 @@ export function DashboardPage({ username }: { username: string }) {
                     key={domain.id}
                     type="button"
                     onClick={() => navigate(`/domains?selected=${encodeURIComponent(domain.id)}`)}
-                    className="flex w-full items-center justify-between gap-2 px-5 py-3 text-left transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer"
+                    className="flex w-full items-center justify-between gap-2 px-5 py-3 text-left transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.025] cursor-pointer"
                   >
                     <div className="min-w-0">
-                      <p className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      <p className="truncate font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                         {domain.name}
                       </p>
-                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      <p className="mt-0.5 text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
                         {domain.mailboxCount ?? 0} 邮箱 · DKIM {domain.dkimCount}
                       </p>
                     </div>

@@ -1,6 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
-  <rect width="36" height="36" rx="9" fill="#1D4ED8"/>
-  <rect x="1" y="1" width="34" height="34" rx="8" stroke="white" stroke-opacity="0.16" stroke-width="1.5"/>
-  <path d="M8.5 12.25A2.25 2.25 0 0 1 10.75 10h14.5a2.25 2.25 0 0 1 2.25 2.25v11.5A2.25 2.25 0 0 1 25.25 26h-14.5a2.25 2.25 0 0 1-2.25-2.25v-11.5Z" stroke="white" stroke-width="2"/>
-  <path d="m9.5 12 8.5 6.5L26.5 12" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="mcms-bg" x1="2" y1="2" x2="34" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="55%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+    <linearGradient id="mcms-rim" x1="18" y1="0" x2="18" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="10" fill="url(#mcms-bg)"/>
+  <rect x="0.75" y="0.75" width="34.5" height="34.5" rx="9.25" stroke="url(#mcms-rim)" stroke-width="1.5"/>
+  <path d="M8.5 12.5A2.25 2.25 0 0 1 10.75 10.25h14.5a2.25 2.25 0 0 1 2.25 2.25v11A2.25 2.25 0 0 1 25.25 25.75h-14.5A2.25 2.25 0 0 1 8.5 23.5v-11Z" stroke="white" stroke-width="1.9"/>
+  <path d="m9.5 12.25 8.5 6.4 8.5-6.4" stroke="white" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

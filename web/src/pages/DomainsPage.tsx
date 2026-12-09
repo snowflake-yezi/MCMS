@@ -1,3 +1,4 @@
+import { candidateZones, needsZoneConfirmation, guessRootZone, toRelativeHost, parseMXValue, formatZoneRecords, type DNSHostMode } from '../lib/dnsZone'
 import { useMemo, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -34,12 +35,12 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../co
 import { CopyButton } from '../components/ui/CopyButton'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog, Modal } from '../components/ui/Modal'
+import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
 import { copyToClipboard, formatFullDateTime } from '../lib/format'
 
 type DomainTab = 'dns' | 'mailboxes' | 'settings'
-
 function recordPurpose(record: DNSRecord): { label: string; variant: 'info' | 'violet' | 'success' | 'neutral' } {
   if (record.name.includes('._domainkey.')) return { label: 'DKIM', variant: 'violet' }
   if (record.name.startsWith('_dmarc.')) return { label: 'DMARC', variant: 'info' }
@@ -132,7 +133,7 @@ function ConnectDomainModal({
         <div>
           <label
             htmlFor="connect-domain-input"
-            className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+            className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300"
           >
             域名（无需前缀）
           </label>
@@ -147,9 +148,9 @@ function ConnectDomainModal({
             placeholder="example.com"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-sm text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
-          <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+          <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
             接入后立即可创建邮箱账号，并在右侧 DNS 面板一键复制 MX / SPF / DKIM / DMARC 记录。
           </p>
         </div>
@@ -226,7 +227,7 @@ function DomainRegistrationModal({
             placeholder="输入想查询的域名，例如 acme.dev"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            className="h-9 flex-1 rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 flex-1 rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
           <Button type="submit" size="sm" loading={lookup.isFetching}>
             <Search className="h-3.5 w-3.5" />
@@ -241,9 +242,9 @@ function DomainRegistrationModal({
         )}
 
         {lookup.data && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 dark:border-slate-800 dark:bg-slate-900/60">
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/80 p-4 dark:border-white/[0.08] dark:bg-white/[0.025]">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-sm font-bold text-slate-900 dark:text-white">
+              <span className="font-mono text-sm font-bold text-zinc-900 dark:text-white">
                 {lookup.data.name}
               </span>
               <Badge
@@ -262,7 +263,7 @@ function DomainRegistrationModal({
                     : '状态未知'}
               </Badge>
             </div>
-            <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300">
+            <p className="mt-1.5 text-xs text-zinc-600 dark:text-zinc-300">
               {desc[lookup.data.status]}
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -280,7 +281,7 @@ function DomainRegistrationModal({
                   href={registrar}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-200 dark:hover:bg-zinc-700"
                 >
                   前往注册商 <ExternalLink className="h-3 w-3" />
                 </a>
@@ -290,7 +291,7 @@ function DomainRegistrationModal({
                   href={registry}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-200 dark:hover:bg-zinc-700"
                 >
                   注册局信息 <ExternalLink className="h-3 w-3" />
                 </a>
@@ -299,13 +300,13 @@ function DomainRegistrationModal({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-3 border-t border-zinc-100 pt-3 text-xs text-zinc-500 dark:border-white/[0.08] dark:text-zinc-400">
           <span>常用注册商：</span>
           <a
             href="https://wanwang.aliyun.com/domain/"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline dark:text-blue-400"
+            className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
           >
             阿里云万网 <ExternalLink className="h-3 w-3" />
           </a>
@@ -313,7 +314,7 @@ function DomainRegistrationModal({
             href="https://buy.cloud.tencent.com/domain"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline dark:text-blue-400"
+            className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
           >
             腾讯云域名 <ExternalLink className="h-3 w-3" />
           </a>
@@ -328,6 +329,14 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
   const toast = useToast()
   const dns = useDomainDNS(username, domain.id)
   const [rotateConfirm, setRotateConfirm] = useState(false)
+  const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
+  const guessedZone = useMemo(() => guessRootZone(domain.name), [domain.name])
+  const [zoneRoot, setZoneRoot] = useState(guessedZone)
+  const effectiveZone = zoneRoot.trim().toLowerCase().replace(/\.$/, '') || guessedZone
+  const candidates = candidateZones(domain.name)
+  const [confirmedZone, setConfirmedZone] = useState('')
+  const needsConfirmation = needsZoneConfirmation(domain.name, hostMode)
+  const copyBlocked = needsConfirmation && effectiveZone !== confirmedZone
 
   const check = useMutation({
     mutationFn: () => api<DNSView>(`${domainPath(domain.id)}/dns/check`, 'POST', {}),
@@ -364,10 +373,14 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
   const records = dns.data?.records ?? []
   const checks = dns.data?.checks ?? []
 
+  const inside = records.filter(r => !toRelativeHost(r.name, effectiveZone).external)
+  const outside = records.filter(r => toRelativeHost(r.name, effectiveZone).external)
+
   async function copyAll() {
-    const text = records.map((r) => `${r.name}\t${r.type}\t${r.value}`).join('\n')
+    if (copyBlocked) return
+    const text = formatZoneRecords(inside, outside, hostMode, effectiveZone)
     const ok = await copyToClipboard(text)
-    if (ok) toast.success('已复制全部 DNS 记录')
+    if (ok) toast.success(hostMode === 'relative' ? '已复制主机记录格式（适配阿里云/腾讯云/CF）' : '已复制完整 FQDN 记录')
     else toast.error('复制失败')
   }
 
@@ -375,14 +388,40 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
     <div className="space-y-5">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="text-xs text-slate-500 dark:text-slate-400">
+        <div className="text-xs text-zinc-500 dark:text-zinc-400">
           {dns.data?.checkedAt
             ? `最近公网检测：${formatFullDateTime(dns.data.checkedAt)}`
             : '将下表推荐记录添加到你的 DNS 服务商后，点击右侧按钮进行公网验证。'}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-zinc-200/90 bg-zinc-100/80 p-0.5 text-[11px] dark:border-white/[0.09] dark:bg-white/[0.04]">
+            <button
+              type="button"
+              onClick={() => setHostMode('relative')}
+              className={cn(
+                'rounded-md px-2.5 py-1 font-medium transition-all cursor-pointer',
+                hostMode === 'relative'
+                  ? 'bg-white text-zinc-950 shadow-2xs dark:bg-white/[0.12] dark:text-white'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200',
+              )}
+            >
+              主机记录（阿里云/CF）
+            </button>
+            <button
+              type="button"
+              onClick={() => setHostMode('fqdn')}
+              className={cn(
+                'rounded-md px-2.5 py-1 font-medium transition-all cursor-pointer',
+                hostMode === 'fqdn'
+                  ? 'bg-white text-zinc-950 shadow-2xs dark:bg-white/[0.12] dark:text-white'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200',
+              )}
+            >
+              完整域名 (FQDN)
+            </button>
+          </div>
           {records.length > 0 && (
-            <Button variant="outline" size="xs" onClick={() => void copyAll()}>
+            <Button variant="outline" size="xs" disabled={copyBlocked} onClick={() => void copyAll()}>
               <Copy className="h-3.5 w-3.5" />
               复制全部
             </Button>
@@ -398,6 +437,37 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
           </Button>
         </div>
       </div>
+
+      {/* DNS Provider Hint Bar */}
+      {records.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2.5 text-[11.5px] text-indigo-900 dark:border-indigo-400/20 dark:bg-indigo-500/[0.1] dark:text-indigo-200">
+          {hostMode === 'relative' && <p className="leading-relaxed">
+            已按根域 <code className="rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono font-semibold">{effectiveZone}</code> 自动去除末尾后缀，直接点击复制粘贴到阿里云 / 腾讯云 / Cloudflare 的「主机记录」即可（避免重复拼接域名）。
+          </p>}
+          {needsConfirmation && <label><input type="checkbox" checked={!copyBlocked} onChange={e => setConfirmedZone(e.target.checked ? effectiveZone : '')} /> 已确认 DNS 控制台托管根域为 {effectiveZone}</label>}
+          <label>权威 DNS 区域 <input value={zoneRoot} onChange={e => setZoneRoot(e.target.value)} className="rounded border px-2 py-1" /></label>
+          {candidates.length > 1 && (
+            <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
+              <span className="opacity-75">托管根域：</span>
+              {candidates.map((z) => (
+                <button
+                  key={z}
+                  type="button"
+                  onClick={() => setZoneRoot(z)}
+                  className={cn(
+                    'rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors cursor-pointer',
+                    effectiveZone === z
+                      ? 'border-indigo-500/60 bg-indigo-600 text-white dark:bg-indigo-500'
+                      : 'border-indigo-500/25 bg-white/70 text-indigo-700 hover:bg-white dark:bg-white/[0.06] dark:text-indigo-200',
+                  )}
+                >
+                  {z}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* DNS Table */}
       {dns.isPending ? (
@@ -417,19 +487,21 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
           description="内核尚未返回此域名的 DNS 推荐记录，可尝试在左上角同步内核目录。"
         />
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-          <table className="w-full min-w-[700px] text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+        <div className="overflow-x-auto rounded-xl border border-zinc-200 dark:border-white/[0.08]">
+          <table className="w-full min-w-[720px] text-left text-xs">
+            <thead className="border-b border-zinc-200 bg-zinc-50/80 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-zinc-400">
               <tr>
                 <th className="w-20 px-3.5 py-2.5">用途</th>
                 <th className="w-16 px-3 py-2.5">类型</th>
-                <th className="w-56 px-3 py-2.5">主机名 (Host)</th>
+                <th className="w-60 px-3 py-2.5">
+                  {hostMode === 'relative' ? '主机记录 (RR)' : '完整主机名 (FQDN)'}
+                </th>
                 <th className="px-3 py-2.5">推荐记录值 (Value)</th>
                 <th className="w-28 px-3.5 py-2.5 text-right">公网状态</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {records.map((row) => {
+            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
+              {[...inside, ...outside].map((row) => {
                 const purpose = recordPurpose(row)
                 const result = checks.find(
                   (c) => c.type === row.type && c.name === row.name && c.value === row.value,
@@ -439,32 +511,58 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
                   : result?.actual
                 const stateMeta = result ? checkStateMeta[result.status] : null
                 const hasIssue = result && result.status !== 'ok'
+                const rel = toRelativeHost(row.name, effectiveZone)
+                const displayHost = hostMode === 'relative' ? rel.host : row.name
+                const mx = hostMode === 'relative' && row.type === 'MX' ? parseMXValue(row.value) : null
+                const copyValue = mx ? mx.target : row.value
 
                 return (
                   <tr
                     key={`${row.type}:${row.name}:${row.value}`}
-                    className="align-top transition-colors hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
+                    className="align-top transition-colors hover:bg-zinc-50/60 dark:hover:bg-white/[0.03]"
                   >
                     <td className="px-3.5 py-3">
                       <Badge variant={purpose.variant}>{purpose.label}</Badge>
+                      {rel.external && <p>外部域记录（需在对应根域中配置）</p>}
                     </td>
-                    <td className="px-3 py-3 font-mono text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    <td className="px-3 py-3 font-mono text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
                       {row.type}
                     </td>
                     <td className="px-3 py-3">
                       <div className="flex items-start gap-1">
-                        <code className="break-all font-mono text-[11px] text-slate-900 dark:text-slate-100">
-                          {row.name}
+                        <code className="break-all rounded bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[11.5px] font-semibold text-zinc-950 dark:bg-white/[0.06] dark:text-zinc-100">
+                          {displayHost}
                         </code>
-                        <CopyButton value={row.name} toastLabel="主机名" iconOnly className="h-5 w-5 shrink-0" />
+                        <CopyButton
+                          value={displayHost}
+                          disabledReason={copyBlocked ? '请先确认上方托管根域' : undefined}
+                          toastLabel={hostMode === 'relative' ? '主机记录' : '完整主机名'}
+                          iconOnly
+                          className="h-5 w-5 shrink-0"
+                        />
                       </div>
+                      {hostMode === 'relative' && (
+                        <p className="mt-1 break-all font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+                          {rel.external ? `外部域名：${row.name}` : `生效域名：${row.name}`}
+                        </p>
+                      )}
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex items-start gap-1.5">
-                        <code className="max-w-md break-all rounded bg-slate-100/80 px-2 py-1 font-mono text-[11px] leading-relaxed text-slate-800 dark:bg-slate-900 dark:text-slate-200">
-                          {row.value}
+                      <div className="flex flex-wrap items-start gap-1.5">
+                        <code className="max-w-md break-all rounded bg-zinc-100/80 px-2 py-1 font-mono text-[11px] leading-relaxed text-zinc-800 dark:bg-[#101219] dark:text-zinc-200">
+                          {copyValue}
                         </code>
-                        <CopyButton value={row.value} toastLabel="记录值" iconOnly className="mt-0.5 h-6 w-6 shrink-0" />
+                        <CopyButton
+                          value={copyValue}
+                          toastLabel={mx ? 'MX 记录值' : '记录值'}
+                          iconOnly
+                          className="mt-0.5 h-6 w-6 shrink-0"
+                        />
+                        {mx && (
+                          <Badge variant="info" className="mt-0.5 font-mono text-[10.5px]">
+                            优先级 {mx.priority}
+                          </Badge>
+                        )}
                       </div>
                       {hasIssue && (result.detail || actual) && (
                         <div className="mt-2 rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
@@ -495,16 +593,16 @@ function DomainDNSTab({ domain, username }: { domain: Domain; username: string }
       )}
 
       {/* DKIM Key Rotation */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200/90 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/50">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200/90 bg-zinc-50/70 p-4 dark:border-white/[0.08] dark:bg-white/[0.025]">
         <div className="flex items-start gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
             <KeyRound className="h-4 w-4" />
           </div>
           <div>
-            <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+            <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
               DKIM 签名密钥轮换（当前 {domain.dkimCount} 把密钥）
             </h4>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
               两阶段平滑轮换：首次执行生成待发布的新选择器，原签名保持生效；将新 TXT 发布到 DNS 后再次点击即可无缝切换激活。
             </p>
           </div>
@@ -540,8 +638,8 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          该域名下共有 <strong className="text-slate-900 dark:text-white">{list.length}</strong> 个纳管邮箱
+        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          该域名下共有 <strong className="text-zinc-900 dark:text-white">{list.length}</strong> 个纳管邮箱
         </p>
         {domain.enabled && (
           <Button
@@ -563,9 +661,9 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
           description="创建邮箱后即可立即接收外网来信并在聚合收件箱中查看。"
         />
       ) : (
-        <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
+        <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-white/[0.08]">
           <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+            <thead className="border-b border-zinc-200 bg-zinc-50/80 text-[11px] font-semibold text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.025] dark:text-zinc-400">
               <tr>
                 <th className="px-4 py-2.5">邮箱地址</th>
                 <th className="px-4 py-2.5 text-right">邮件数</th>
@@ -573,27 +671,27 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
                 <th className="px-4 py-2.5 text-right">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {list.map((box) => {
                 const st = statsByAddr.get(box.address)
                 return (
-                  <tr key={box.address} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                  <tr key={box.address} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.06]/30">
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                        <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
                           {box.address}
                         </span>
                         <CopyButton value={box.address} toastLabel="邮箱地址" iconOnly className="h-6 w-6" />
                       </div>
                     </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-300">
                       {st?.messageCount ?? 0}
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums">
                       {(st?.unreadCount ?? 0) > 0 ? (
                         <Badge variant="info">{st?.unreadCount}</Badge>
                       ) : (
-                        <span className="text-slate-400">0</span>
+                        <span className="text-zinc-400">0</span>
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right">
@@ -645,11 +743,11 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
   return (
     <div className="space-y-5">
       {/* Catch-all Card */}
-      <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-        <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+      <div className="rounded-xl border border-zinc-200 p-4 dark:border-white/[0.08]">
+        <h4 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
           Catch-all 泛收件路由
         </h4>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
           将发往 <code className="font-mono">*@{domain.name}</code> 未单独创建邮箱的地址自动归集到指定接收邮箱，非常适合项目注册与掩码地址管理。
         </p>
         <form
@@ -663,7 +761,7 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
             value={target}
             disabled={!allBoxes.data || update.isPending}
             onChange={(e) => setTarget(e.target.value)}
-            className="h-9 min-w-[240px] flex-1 rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 min-w-[240px] flex-1 rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           >
             <option value="">关闭 Catch-all 泛收件</option>
             {(allBoxes.data?.mailboxes ?? []).map((b) => (
@@ -688,21 +786,21 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
         className={cn(
           'rounded-xl border p-4',
           domain.enabled
-            ? 'border-slate-200 dark:border-slate-800'
+            ? 'border-zinc-200 dark:border-white/[0.08]'
             : 'border-amber-200 bg-amber-50/60 dark:border-amber-500/30 dark:bg-amber-500/10',
         )}
       >
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
-              <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <h4 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 域名收信状态
               </h4>
               <Badge variant={domain.enabled ? 'success' : 'warning'} dot>
                 {domain.enabled ? '运行中' : '已暂停'}
               </Badge>
             </div>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
               {domain.enabled
                 ? '域名当前正常接收公网 SMTP 来信，并允许创建新邮箱账号。'
                 : '域名已暂停：SMTP 对新来信返回 451 临时延后重试，且暂不可新建邮箱，已有历史邮件完整保留。'}
@@ -784,48 +882,43 @@ export function DomainsPage({ username }: { username: string }) {
   }
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              域名池管理
-            </h1>
-            <Badge variant="neutral" className="tabular-nums">
-              {list.length} 个域名
-            </Badge>
-          </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            1 步接入托管域名，统一检查 MX / SPF / DKIM / DMARC 生效状态与泛收件路由。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
-            <Search className="h-3.5 w-3.5" />
-            查域名注册
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            loading={reconcile.isPending}
-            onClick={() => reconcile.mutate()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            同步内核
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => {
-              setPrefillDomain('')
-              setConnectOpen(true)
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            接入域名
-          </Button>
-        </div>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="域名池管理"
+        badge={
+          <Badge variant="neutral" className="tabular-nums">
+            {list.length} 个域名
+          </Badge>
+        }
+        description="1 步接入托管域名，统一检查 MX / SPF / DKIM / DMARC 生效状态与泛收件路由。"
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
+              <Search className="h-3.5 w-3.5" />
+              查域名注册
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={reconcile.isPending}
+              onClick={() => reconcile.mutate()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              同步内核
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                setPrefillDomain('')
+                setConnectOpen(true)
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              接入域名
+            </Button>
+          </>
+        }
+      />
 
       {/* Master-Detail Split */}
       {domainsQuery.isPending ? (
@@ -862,19 +955,19 @@ export function DomainsPage({ username }: { username: string }) {
         <div className="grid items-start gap-5 lg:grid-cols-[288px_minmax(0,1fr)]">
           {/* Left Master List */}
           <Card className="overflow-hidden">
-            <div className="border-b border-slate-100 p-3 dark:border-slate-800">
+            <div className="border-b border-zinc-100 p-3 dark:border-white/[0.08]">
               <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
                 <input
                   type="search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="搜索已接入域名…"
-                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2.5 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="h-8 w-full rounded-lg border border-zinc-200 bg-zinc-50 pr-2.5 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
                 />
               </div>
             </div>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <div className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {filteredList.map((d) => {
                 const isSelected = d.id === active?.id
                 return (
@@ -885,12 +978,12 @@ export function DomainsPage({ username }: { username: string }) {
                     className={cn(
                       'flex w-full flex-col gap-1.5 px-4 py-3 text-left transition-colors cursor-pointer',
                       isSelected
-                        ? 'bg-blue-50/75 shadow-[inset_3px_0_0_#2563eb] dark:bg-blue-500/10'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/40',
+                        ? 'bg-indigo-500/[0.08] shadow-[inset_3px_0_0_#6366f1] dark:bg-indigo-500/[0.13] dark:shadow-[inset_3px_0_0_#818cf8]'
+                        : 'hover:bg-zinc-50 dark:hover:bg-white/[0.035]',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-xs font-bold text-slate-900 dark:text-slate-100">
+                      <span className="truncate font-mono text-xs font-bold text-zinc-900 dark:text-zinc-100">
                         {d.name}
                       </span>
                       {d.health === 'ok' ? (
@@ -898,10 +991,10 @@ export function DomainsPage({ username }: { username: string }) {
                       ) : d.health === 'attention' ? (
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                       ) : (
-                        <span className="h-2 w-2 shrink-0 rounded-full bg-slate-300 dark:bg-slate-600" />
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-600" />
                       )}
                     </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
                       <span className="tabular-nums">
                         {d.mailboxCount ?? 0} 邮箱 · DKIM {d.dkimCount}
                       </span>
@@ -918,10 +1011,10 @@ export function DomainsPage({ username }: { username: string }) {
           {/* Right Detail Workspace */}
           {active && (
             <Card key={active.id} className="overflow-hidden">
-              <CardHeader className="bg-slate-50/40 dark:bg-slate-900/30">
+              <CardHeader className="bg-zinc-50/40 dark:bg-white/[0.02]">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <h2 className="truncate font-mono text-base font-bold text-slate-900 dark:text-white">
+                    <h2 className="truncate font-mono text-base font-bold text-zinc-900 dark:text-white">
                       {active.name}
                     </h2>
                     <Badge variant={active.enabled ? 'success' : 'warning'} dot>
@@ -964,7 +1057,7 @@ export function DomainsPage({ username }: { username: string }) {
               </CardHeader>
 
               {/* Underline Tabs */}
-              <div className="flex gap-1 border-b border-slate-200 px-5 dark:border-slate-800">
+              <div className="flex gap-1 border-b border-zinc-200 px-5 dark:border-white/[0.08]">
                 {(
                   [
                     ['dns', 'DNS & DKIM 体检', ShieldCheck],
@@ -979,8 +1072,8 @@ export function DomainsPage({ username }: { username: string }) {
                     className={cn(
                       'relative inline-flex items-center gap-1.5 px-3 py-3 text-xs font-semibold transition-colors cursor-pointer',
                       tab === id
-                        ? 'text-blue-600 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-blue-600 dark:text-blue-400 dark:after:bg-blue-400'
-                        : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
+                        ? 'text-indigo-600 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-indigo-600 dark:text-indigo-400 dark:after:bg-indigo-400'
+                        : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200',
                     )}
                   >
                     <Icon className="h-3.5 w-3.5" />
@@ -990,7 +1083,7 @@ export function DomainsPage({ username }: { username: string }) {
               </div>
 
               <CardContent>
-                {tab === 'dns' && <DomainDNSTab domain={active} username={username} />}
+                {tab === 'dns' && <DomainDNSTab key={active.id} domain={active} username={username} />}
                 {tab === 'mailboxes' && <DomainMailboxesTab domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab

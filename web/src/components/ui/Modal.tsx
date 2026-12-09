@@ -34,7 +34,7 @@ export function Modal({ open, onClose, title, description, size = 'md', children
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
-        className="fixed inset-0 bg-slate-950/50 backdrop-blur-[2px] transition-opacity"
+        className="fixed inset-0 bg-zinc-950/55 backdrop-blur-xs transition-opacity"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -43,18 +43,18 @@ export function Modal({ open, onClose, title, description, size = 'md', children
         aria-modal="true"
         aria-labelledby="mcms-modal-title"
         className={cn(
-          'relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl',
-          'dark:border-slate-800 dark:bg-[#111827]',
+          'animate-mcms-scale-in relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-200/90 bg-white shadow-[0_24px_70px_-15px_rgba(0,0,0,0.22)]',
+          'dark:border-white/[0.1] dark:bg-[#101219] dark:shadow-[0_24px_80px_-15px_rgba(0,0,0,0.8),inset_0_1px_0_rgba(255,255,255,0.05)]',
           sizes[size],
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-5 py-4 dark:border-slate-800">
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-100 px-5 py-4 dark:border-white/[0.07]">
           <div className="min-w-0">
-            <h3 id="mcms-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h3 id="mcms-modal-title" className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
               {title}
             </h3>
             {description && (
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{description}</p>
+              <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">{description}</p>
             )}
           </div>
           <Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭弹窗" className="-mr-1.5 -mt-1">
@@ -63,7 +63,7 @@ export function Modal({ open, onClose, title, description, size = 'md', children
         </div>
         <div className="overflow-y-auto px-5 py-4">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-3 dark:border-slate-800 dark:bg-slate-900/50">
+          <div className="flex items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/75 px-5 py-3 dark:border-white/[0.07] dark:bg-white/[0.02]">
             {footer}
           </div>
         )}
@@ -115,7 +115,7 @@ export function ConfirmDialog({
         </>
       }
     >
-      <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-300">{description}</p>
+      <p className="text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">{description}</p>
     </Modal>
   )
 }

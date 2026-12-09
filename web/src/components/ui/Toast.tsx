@@ -55,17 +55,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div
             key={item.id}
             className={cn(
-              'pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-3 shadow-lg backdrop-blur-sm transition-all',
-              'bg-white/95 border-slate-200 text-slate-900 dark:bg-slate-900/95 dark:border-slate-700 dark:text-slate-100',
+              'animate-mcms-scale-in pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-3 shadow-[0_12px_36px_-10px_rgba(0,0,0,0.2)] backdrop-blur-xl transition-all',
+              'border-zinc-200/90 bg-white/92 text-zinc-900 dark:border-white/[0.1] dark:bg-[#12141c]/92 dark:text-zinc-100',
             )}
           >
             {item.kind === 'success' && <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />}
             {item.kind === 'error' && <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />}
-            {item.kind === 'info' && <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-500" />}
+            {item.kind === 'info' && <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />}
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold leading-5">{item.title}</p>
               {item.description && (
-                <p className="mt-0.5 text-xs leading-4 text-slate-500 dark:text-slate-400">
+                <p className="mt-0.5 text-xs leading-4 text-zinc-500 dark:text-zinc-400">
                   {item.description}
                 </p>
               )}
@@ -73,7 +73,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => dismiss(item.id)}
-              className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+              className="rounded-md p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-white/[0.07] dark:hover:text-zinc-200 cursor-pointer"
               aria-label="关闭通知"
             >
               <X className="h-3.5 w-3.5" />

@@ -9,10 +9,11 @@ interface CopyButtonProps {
   label?: string
   toastLabel?: string
   className?: string
+  disabledReason?: string
   iconOnly?: boolean
 }
 
-export function CopyButton({ value, label = '复制', toastLabel, className, iconOnly }: CopyButtonProps) {
+export function CopyButton({ value, label = '复制', toastLabel, className, iconOnly, disabledReason }: CopyButtonProps) {
   const [copied, setCopied] = useState(false)
   const toast = useToast()
 
@@ -34,13 +35,14 @@ export function CopyButton({ value, label = '复制', toastLabel, className, ico
         e.stopPropagation()
         void handleCopy()
       }}
-      title={copied ? '已复制' : label}
-      aria-label={label}
+      disabled={!!disabledReason}
+      title={disabledReason || (copied ? '已复制' : label)}
+      aria-label={disabledReason || label}
       className={cn(
-        'inline-flex items-center gap-1 rounded-md border border-transparent text-xs font-medium transition-colors cursor-pointer',
+        'inline-flex items-center gap-1 rounded-md border border-transparent text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50',
         iconOnly
-          ? 'h-7 w-7 justify-center text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
-          : 'h-7 px-2 text-slate-500 hover:border-slate-200 hover:bg-slate-50 hover:text-slate-800 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-100',
+          ? 'h-7 w-7 justify-center text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-white/[0.07] dark:hover:text-zinc-200'
+          : 'h-7 px-2 text-zinc-500 hover:border-zinc-200 hover:bg-zinc-50 hover:text-zinc-900 dark:text-zinc-400 dark:hover:border-white/[0.1] dark:hover:bg-white/[0.06] dark:hover:text-zinc-100',
         copied && 'text-emerald-600 dark:text-emerald-400',
         className,
       )}

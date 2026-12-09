@@ -4,12 +4,18 @@
 
 @layer base {
   :root {
-    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
-    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, "SFMono-Regular", monospace;
+    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --mcms-surface: #ffffff;
+    --mcms-canvas: #fafafa;
+    --mcms-border: rgba(24, 24, 27, 0.09);
     color-scheme: light;
   }
 
   .dark {
+    --mcms-surface: #0d0f14;
+    --mcms-canvas: #06070a;
+    --mcms-border: rgba(255, 255, 255, 0.08);
     color-scheme: dark;
   }
 
@@ -22,12 +28,18 @@
   body {
     font-family: var(--font-sans);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
   }
 
   code,
   pre,
   .font-mono {
     font-family: var(--font-mono);
+  }
+
+  .dark select option {
+    background-color: #101219;
+    color: #f4f4f5;
   }
 }
 
@@ -42,18 +54,136 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(113, 113, 122, 0.25);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: rgba(113, 113, 122, 0.45);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(71, 85, 105, 0.45);
+  background: rgba(161, 161, 170, 0.18);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.7);
+  background: rgba(161, 161, 170, 0.34);
+}
+
+/* Ambient architectural textures & micro-animations */
+@keyframes mcms-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mcms-scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes mcms-aurora-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -18px, 0) scale(1.06);
+  }
+}
+
+@keyframes mcms-aurora-drift-alt {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-22px, 16px, 0) scale(1.05);
+  }
+}
+
+@keyframes mcms-beam-flow {
+  from {
+    stroke-dashoffset: 320;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes mcms-beam-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 320;
+  }
+}
+
+.animate-mcms-fade-up {
+  animation: mcms-fade-up 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-mcms-scale-in {
+  animation: mcms-scale-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-mcms-aurora {
+  animation: mcms-aurora-drift 16s ease-in-out infinite;
+}
+
+.animate-mcms-aurora-alt {
+  animation: mcms-aurora-drift-alt 20s ease-in-out infinite;
+}
+
+.animate-mcms-beam {
+  stroke-dasharray: 28 292;
+  animation: mcms-beam-flow 5.5s linear infinite;
+}
+
+.animate-mcms-beam-slow {
+  stroke-dasharray: 22 298;
+  animation: mcms-beam-flow 7.5s linear infinite;
+}
+
+.animate-mcms-beam-reverse {
+  stroke-dasharray: 26 294;
+  animation: mcms-beam-flow-reverse 6.5s linear infinite;
+}
+
+.mcms-grid-lines {
+  background-image:
+    linear-gradient(to right, rgba(24, 24, 27, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 27, 0.05) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.dark .mcms-grid-lines {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mcms-fade-up,
+  .animate-mcms-scale-in,
+  .animate-mcms-aurora,
+  .animate-mcms-aurora-alt,
+  .animate-mcms-beam,
+  .animate-mcms-beam-slow,
+  .animate-mcms-beam-reverse {
+    animation: none;
+  }
 }

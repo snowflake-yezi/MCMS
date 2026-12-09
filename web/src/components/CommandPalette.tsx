@@ -65,6 +65,11 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
           { id: 'nav-mail', group: '导航页面', title: '聚合收件箱工作台', subtitle: '阅读与全文搜索邮件', to: '/mail', icon: Inbox, keywords: 'mail inbox 收件箱' },
         ]
 
+    pages.unshift({
+      id: 'compose', group: '快捷操作', title: '撰写并发送新邮件',
+      to: '/mail?compose=1', icon: Send, keywords: 'compose write send mail 写信 发邮件 发送',
+    })
+
     const domItems: CommandItem[] = isAdmin
       ? domains.map((d) => ({
           id: `dom-${d.id}`,
@@ -142,19 +147,19 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-[12vh]" role="dialog" aria-modal="true" aria-label="快捷命令面板">
-      <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]" onClick={onClose} aria-hidden="true" />
-      <div className="relative z-10 w-full max-w-xl overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700/90 dark:bg-slate-900">
-        <div className="flex items-center gap-2.5 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+      <div className="fixed inset-0 bg-zinc-950/60 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
+      <div className="animate-mcms-scale-in relative z-10 w-full max-w-xl overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/95 shadow-[0_28px_80px_-16px_rgba(0,0,0,0.28)] backdrop-blur-2xl dark:border-white/[0.11] dark:bg-[#101219]/95 dark:shadow-[0_32px_90px_-16px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.06)]">
+        <div className="flex items-center gap-3 border-b border-zinc-100 px-4 py-3.5 dark:border-white/[0.07]">
+          <Search className="h-4 w-4 shrink-0 text-indigo-500" />
           <input
             type="text"
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="输入模块名、域名、邮箱地址，或直接搜索邮件内容…"
-            className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+            className="w-full bg-transparent text-sm text-zinc-950 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
-          <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
+          <kbd className="rounded-md border border-zinc-200 bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
             ESC
           </kbd>
         </div>
@@ -173,18 +178,18 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
                   onClose()
                 }}
                 className={cn(
-                  'flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors cursor-pointer',
+                  'flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer',
                   active
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800',
+                    ? 'bg-indigo-600 text-white shadow-[0_2px_10px_rgba(79,70,229,0.28)] dark:bg-indigo-500'
+                    : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
                 )}
               >
                 <span
                   className={cn(
-                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-md',
+                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg',
                     active
                       ? 'bg-white/20 text-white'
-                      : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400',
+                      : 'bg-zinc-100 text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400',
                   )}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -195,7 +200,7 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
                     <p
                       className={cn(
                         'truncate text-[11px]',
-                        active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400',
+                        active ? 'text-indigo-100' : 'text-zinc-500 dark:text-zinc-400',
                       )}
                     >
                       {item.subtitle}
@@ -205,7 +210,7 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
                 <span
                   className={cn(
                     'shrink-0 text-[10px] font-medium',
-                    active ? 'text-blue-100' : 'text-slate-400',
+                    active ? 'text-indigo-100' : 'text-zinc-400 dark:text-zinc-500',
                   )}
                 >
                   {item.group}
@@ -216,9 +221,9 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
           })}
         </div>
 
-        <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/80 px-4 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+        <div className="flex items-center justify-between border-t border-zinc-100 bg-zinc-50/75 px-4 py-2 text-[11px] text-zinc-500 dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-zinc-500">
           <span>↑↓ 切换 · Enter 确认跳转</span>
-          <span>MCMS v4 快捷命令面板</span>
+          <span className="font-mono text-[10.5px]">MCMS v4 Command</span>
         </div>
       </div>
     </div>

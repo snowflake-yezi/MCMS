@@ -1,3 +1,4 @@
+import { useNavigate } from 'react-router-dom'
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -22,6 +23,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../co
 import { Drawer } from '../components/ui/Drawer'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog } from '../components/ui/Modal'
+import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
 import { formatRelativeTime } from '../lib/format'
@@ -169,7 +171,7 @@ function RelayEditorDrawer({
     >
       <form id="relay-form" onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             通道类型模板
           </label>
           <div className="grid grid-cols-2 gap-1.5">
@@ -182,7 +184,7 @@ function RelayEditorDrawer({
                   'rounded-lg border px-2.5 py-2 text-left text-[11px] font-medium transition-colors cursor-pointer',
                   provider === k
                     ? 'border-violet-500 bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300',
+                    : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-300',
                 )}
               >
                 {p.label}
@@ -190,14 +192,14 @@ function RelayEditorDrawer({
             ))}
           </div>
           {PROVIDER_PRESETS[provider] && (
-            <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
               {PROVIDER_PRESETS[provider].hint}
             </p>
           )}
         </div>
 
         <div>
-          <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             通道显示名称
           </label>
           <input
@@ -206,13 +208,13 @@ function RelayEditorDrawer({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="例如：Resend 主发信通道 / 海外 25 端口直连"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
         <div className="grid grid-cols-3 gap-2.5">
           <div className="col-span-2">
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               SMTP 主机
             </label>
             <input
@@ -221,11 +223,11 @@ function RelayEditorDrawer({
               value={host}
               onChange={(e) => setHost(e.target.value)}
               placeholder="smtp.example.com"
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               端口
             </label>
             <input
@@ -235,20 +237,20 @@ function RelayEditorDrawer({
               max={65535}
               value={port}
               onChange={(e) => setPort(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               加密协议
             </label>
             <select
               value={security}
               onChange={(e) => setSecurity(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="tls">SMTPS / 隐式 TLS (465)</option>
               <option value="starttls">STARTTLS 升级 (587/25)</option>
@@ -256,7 +258,7 @@ function RelayEditorDrawer({
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               日发信上限（0=不限）
             </label>
             <input
@@ -264,14 +266,14 @@ function RelayEditorDrawer({
               min={0}
               value={dailyLimit}
               onChange={(e) => setDailyLimit(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               SMTP 用户名（可选）
             </label>
             <input
@@ -279,11 +281,11 @@ function RelayEditorDrawer({
               value={usernameField}
               onChange={(e) => setUsernameField(e.target.value)}
               placeholder="resend / SMTP 账号"
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               SMTP 密码 / Key
             </label>
             <input
@@ -291,28 +293,28 @@ function RelayEditorDrawer({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder={editing?.hasPassword ? '留空表示保持原密码' : '输入认证密码'}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
 
-        <div className="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+        <div className="flex flex-col gap-2 rounded-lg border border-zinc-200 p-3 text-xs dark:border-white/[0.08]">
           <label className="flex items-center justify-between cursor-pointer">
-            <span className="font-medium text-slate-700 dark:text-slate-200">设为全站默认发信通道</span>
+            <span className="font-medium text-zinc-700 dark:text-zinc-200">设为全站默认发信通道</span>
             <input
               type="checkbox"
               checked={isDefault}
               onChange={(e) => setIsDefault(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              className="h-4 w-4 rounded border-zinc-300 text-indigo-600"
             />
           </label>
           <label className="flex items-center justify-between cursor-pointer">
-            <span className="font-medium text-slate-700 dark:text-slate-200">启用此通道</span>
+            <span className="font-medium text-zinc-700 dark:text-zinc-200">启用此通道</span>
             <input
               type="checkbox"
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              className="h-4 w-4 rounded border-zinc-300 text-indigo-600"
             />
           </label>
         </div>
@@ -328,6 +330,7 @@ function RelayEditorDrawer({
 }
 
 export function RelaysPage({ username }: { username: string }) {
+  const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
   const relaysQuery = useRelays(username, true)
@@ -396,50 +399,46 @@ export function RelaysPage({ username }: { username: string }) {
   })
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              发信中继路由控制面
-            </h1>
-            <Badge variant="info">Beta</Badge>
-          </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            参考 Mailcow Sender-Dependent Relayhosts：集中配置多通道外部 SMTP 中继与 25 端口直连节点，并按发件域名独立绑定出站路由。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            loading={relaysQuery.isFetching}
-            onClick={() => void relaysQuery.refetch()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => {
-              setEditing(null)
-              setDrawerOpen(true)
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新增中继通道
-          </Button>
-        </div>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="发信中继路由控制面"
+        glow="violet"
+        badge={<Badge variant="violet">Beta</Badge>}
+        description="集中配置多通道外部 SMTP 中继与 25 端口直连节点，并按发件域名独立绑定出站路由。"
+        actions={
+          <>
+            <Button variant="outline" size="sm" onClick={() => navigate('/mail?compose=1')}>
+              <Send className="h-3.5 w-3.5" /> 写信测试
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={relaysQuery.isFetching}
+              onClick={() => void relaysQuery.refetch()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditing(null)
+                setDrawerOpen(true)
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新增中继通道
+            </Button>
+          </>
+        }
+      />
 
       {/* Beta Callout */}
       <div className="flex items-start gap-3 rounded-xl border border-violet-200/80 bg-violet-50/70 px-4 py-3 text-xs text-violet-900 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-200">
         <FlaskConical className="mt-0.5 h-4 w-4 shrink-0 text-violet-600 dark:text-violet-400" />
         <div className="leading-relaxed">
           <span className="font-semibold">Beta 阶段说明：</span>
-          当前支持预先配置多套 SMTP 中继（如阿里云邮件推送、Resend、SES、海外 25 直连机）并执行{' '}
-          <strong className="font-semibold">真实 TCP / STARTTLS / SSL / AUTH 握手探针测试</strong>。
-          待具备 25 端口直连能力的主机或中继凭证到位后，即可无缝开启全站对外投递。
+          已启用的 SMTP 中继和域名路由将用于实际投递。在「聚合收件箱 → 写邮件」发送测试邮件，即可在「已发送」查看投递结果。
         </div>
       </div>
 
@@ -480,13 +479,13 @@ export function RelaysPage({ username }: { username: string }) {
               {relays.map((r) => (
                 <div
                   key={r.id}
-                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-900/50"
+                  className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-zinc-50/50 p-4 dark:border-white/[0.08] dark:bg-white/[0.025]"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-sm font-bold text-slate-900 dark:text-slate-100">
+                          <span className="truncate text-sm font-bold text-zinc-900 dark:text-zinc-100">
                             {r.name}
                           </span>
                           {r.isDefault && (
@@ -499,7 +498,7 @@ export function RelaysPage({ username }: { username: string }) {
                             {r.enabled ? '启用' : '停用'}
                           </Badge>
                         </div>
-                        <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+                        <p className="mt-1 font-mono text-xs text-zinc-500 dark:text-zinc-400">
                           {r.host}:{r.port} · {r.security.toUpperCase()}
                           {r.username ? ` · ${r.username}` : ''}
                         </p>
@@ -519,7 +518,7 @@ export function RelaysPage({ username }: { username: string }) {
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                          className="text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
                           onClick={() => setDeleteTarget(r)}
                           title="删除通道"
                         >
@@ -554,8 +553,8 @@ export function RelaysPage({ username }: { username: string }) {
                     )}
                   </div>
 
-                  <div className="mt-3.5 flex items-center justify-between border-t border-slate-200/70 pt-3 dark:border-slate-800">
-                    <span className="text-[11px] text-slate-400">
+                  <div className="mt-3.5 flex items-center justify-between border-t border-zinc-200/70 pt-3 dark:border-white/[0.08]">
+                    <span className="text-[11px] text-zinc-400">
                       {r.dailyLimit > 0 ? `日上限 ${r.dailyLimit} 封` : '无日发信限制'}
                     </span>
                     <Button
@@ -585,17 +584,17 @@ export function RelaysPage({ username }: { username: string }) {
         </CardHeader>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[640px] text-left text-xs">
-            <thead className="border-b border-slate-200/80 bg-slate-50/50 text-[11px] font-semibold text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+            <thead className="border-b border-zinc-200/80 bg-zinc-50/50 text-[11px] font-semibold text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
               <tr>
                 <th className="px-5 py-2.5">托管域名</th>
                 <th className="px-4 py-2.5">当前路由策略</th>
                 <th className="px-5 py-2.5 text-right">绑定目标通道</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {domains.length === 0 ? (
                 <tr>
-                  <td colSpan={3} className="px-5 py-8 text-center text-slate-400">
+                  <td colSpan={3} className="px-5 py-8 text-center text-zinc-400">
                     暂无托管域名
                   </td>
                 </tr>
@@ -608,11 +607,11 @@ export function RelaysPage({ username }: { username: string }) {
                       ? '__direct__'
                       : bound.relayId || '__default__'
                   return (
-                    <tr key={d.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <tr key={d.id} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.035]">
                       <td className="px-5 py-3">
                         <div className="flex items-center gap-2">
                           <Globe className="h-3.5 w-3.5 text-sky-500" />
-                          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
                             {d.name}
                           </span>
                         </div>
@@ -633,7 +632,7 @@ export function RelaysPage({ username }: { username: string }) {
                           onChange={(e) =>
                             bindMutation.mutate({ domain: d.name, value: e.target.value })
                           }
-                          className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          className="h-8 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
                         >
                           <option value="__default__">跟随全局默认通道</option>
                           <option value="__direct__">强制 25 端口直连 (Direct MX)</option>

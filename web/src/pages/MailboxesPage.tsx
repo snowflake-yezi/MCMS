@@ -29,6 +29,7 @@ import { CopyButton } from '../components/ui/CopyButton'
 import { Drawer } from '../components/ui/Drawer'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog, Modal } from '../components/ui/Modal'
+import { PageHeader } from '../components/ui/PageHeader'
 import { QuotaBar } from '../components/ui/QuotaBar'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
@@ -186,7 +187,7 @@ function CreateMailboxDrawer({
           <div>
             <label
               htmlFor="mb-domain"
-              className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+              className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300"
             >
               所属域名
             </label>
@@ -194,7 +195,7 @@ function CreateMailboxDrawer({
               id="mb-domain"
               value={effectiveDomainId}
               onChange={(e) => setDomainId(e.target.value)}
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               {activeDomains.map((d) => (
                 <option key={d.id} value={d.id}>
@@ -207,11 +208,11 @@ function CreateMailboxDrawer({
           <div>
             <label
               htmlFor="mb-local"
-              className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+              className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300"
             >
               邮箱前缀
             </label>
-            <div className="flex overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex overflow-hidden rounded-lg border border-zinc-200 bg-white focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219]">
               <input
                 id="mb-local"
                 type="text"
@@ -223,13 +224,13 @@ function CreateMailboxDrawer({
                 placeholder="例如 support / billing"
                 value={localPart}
                 onChange={(e) => setLocalPart(e.target.value)}
-                className="h-9 min-w-0 flex-1 bg-transparent px-3 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                className="h-9 min-w-0 flex-1 bg-transparent px-3 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100"
               />
-              <span className="flex items-center border-l border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400">
+              <span className="flex items-center border-l border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-500 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
                 @{selectedDomain?.name}
               </span>
             </div>
-            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
               支持字母、数字及 <code className="font-mono">. _ + -</code>，创建后即自动开启实时入站同步。
             </p>
           </div>
@@ -238,14 +239,14 @@ function CreateMailboxDrawer({
             <div className="mb-1.5 flex items-center justify-between">
               <label
                 htmlFor="mb-password"
-                className="text-xs font-semibold text-slate-700 dark:text-slate-300"
+                className="text-xs font-semibold text-zinc-700 dark:text-zinc-300"
               >
                 独立邮箱密码（12–128 位）
               </label>
               <button
                 type="button"
                 onClick={handleGenerate}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
               >
                 <Sparkles className="h-3 w-3" />
                 生成高强度密码
@@ -262,7 +263,7 @@ function CreateMailboxDrawer({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="输入至少 12 位密码或点击右上角生成"
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white pr-18 pl-3 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="h-9 w-full rounded-lg border border-zinc-200 bg-white pr-18 pl-3 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               />
               <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5">
                 {password && <CopyButton value={password} toastLabel="邮箱密码" iconOnly />}
@@ -270,7 +271,7 @@ function CreateMailboxDrawer({
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
                   aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                  className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-white/[0.06] dark:hover:text-zinc-200 cursor-pointer"
                 >
                   {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
@@ -285,22 +286,22 @@ function CreateMailboxDrawer({
                       'h-1 rounded-full transition-colors',
                       strength.score >= seg
                         ? strength.colorClass
-                        : 'bg-slate-200 dark:bg-slate-800',
+                        : 'bg-zinc-200 dark:bg-white/[0.06]',
                     )}
                   />
                 ))}
               </div>
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                 {strength.label}
               </span>
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
-            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+          <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.025]">
+            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
               即将创建的完整邮箱地址
             </p>
-            <p className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-white break-all">
+            <p className="mt-1 font-mono text-sm font-semibold text-zinc-900 dark:text-white break-all">
               {fullAddress || `…@${selectedDomain?.name}`}
             </p>
           </div>
@@ -442,24 +443,24 @@ function AliasesDrawer({
         {/* Add Alias Form */}
         <form
           onSubmit={addAlias}
-          className="space-y-3 rounded-xl border border-slate-200/90 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/50"
+          className="space-y-3 rounded-xl border border-zinc-200/90 bg-zinc-50/70 p-4 dark:border-white/[0.08] dark:bg-white/[0.025]"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
               新增别名地址
             </span>
             <button
               type="button"
               disabled={save.isPending || !activeDomain}
               onClick={generateMasked}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400 cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer disabled:opacity-50"
             >
               <Shield className="h-3 w-3" />
               一键生成随机掩码邮箱
             </button>
           </div>
           <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
-            <div className="flex overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-blue-500 dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex overflow-hidden rounded-lg border border-zinc-200 bg-white focus-within:border-indigo-500 dark:border-white/[0.1] dark:bg-[#101219]">
               <input
                 type="text"
                 required
@@ -468,12 +469,12 @@ function AliasesDrawer({
                 placeholder="例如 sales / github"
                 value={localPart}
                 onChange={(e) => setLocalPart(e.target.value)}
-                className="h-8.5 min-w-0 flex-1 bg-transparent px-2.5 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+                className="h-8.5 min-w-0 flex-1 bg-transparent px-2.5 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100"
               />
               <select
                 value={activeDomain?.id || ''}
                 onChange={(e) => setDomainId(e.target.value)}
-                className="border-l border-slate-200 bg-slate-50 px-2 font-mono text-[11px] text-slate-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                className="border-l border-zinc-200 bg-zinc-50 px-2 font-mono text-[11px] text-zinc-600 focus:outline-none dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-300"
               >
                 {domains.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -493,17 +494,17 @@ function AliasesDrawer({
             placeholder="备注（可选，例如：GitHub 账号注册专用）"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </form>
 
         {/* Aliases List */}
         <div>
           <div className="mb-2 flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-900 dark:text-slate-100">
+            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
               已配置别名（{items.length}）
             </span>
-            <span className="text-[11px] text-slate-400">可单条随时暂停拦截垃圾来信</span>
+            <span className="text-[11px] text-zinc-400">可单条随时暂停拦截垃圾来信</span>
           </div>
           {items.length === 0 ? (
             <EmptyState
@@ -512,11 +513,11 @@ function AliasesDrawer({
               description="通过别名可对外分发独立收件地址（支持跨托管域名），且不占用额外账号。"
             />
           ) : (
-            <div className="divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+            <div className="divide-y divide-zinc-100 overflow-hidden rounded-xl border border-zinc-200 dark:divide-white/[0.06] dark:border-white/[0.08]">
               {items.map((item) => (
                 <div
                   key={item.address}
-                  className="flex items-center justify-between gap-3 bg-white px-3.5 py-2.5 dark:bg-slate-900/50"
+                  className="flex items-center justify-between gap-3 bg-white px-3.5 py-2.5 dark:bg-white/[0.025]"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -524,8 +525,8 @@ function AliasesDrawer({
                         className={cn(
                           'truncate font-mono text-xs font-semibold',
                           item.enabled
-                            ? 'text-slate-900 dark:text-slate-100'
-                            : 'text-slate-400 line-through',
+                            ? 'text-zinc-900 dark:text-zinc-100'
+                            : 'text-zinc-400 line-through',
                         )}
                       >
                         {item.address}
@@ -533,7 +534,7 @@ function AliasesDrawer({
                       <CopyButton value={item.address} toastLabel="别名地址" iconOnly className="h-6 w-6" />
                     </div>
                     {item.description && (
-                      <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      <p className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
                         {item.description}
                       </p>
                     )}
@@ -553,7 +554,7 @@ function AliasesDrawer({
                       disabled={save.isPending}
                       onClick={() => removeItem(item.address)}
                       aria-label="删除别名"
-                      className="text-slate-400 hover:text-rose-600"
+                      className="text-zinc-400 hover:text-rose-600"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
@@ -619,7 +620,7 @@ function ResetPasswordModal({
     >
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             新密码（12–128 位）
           </label>
           <button
@@ -628,7 +629,7 @@ function ResetPasswordModal({
               setPassword(generateSecurePassword(24))
               setShow(true)
             }}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
           >
             <Sparkles className="h-3 w-3" />
             随机生成
@@ -641,14 +642,14 @@ function ResetPasswordModal({
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="输入新密码或点击随机生成"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white pr-18 pl-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white pr-18 pl-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
           <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5">
             {password && <CopyButton value={password} toastLabel="新密码" iconOnly />}
             <button
               type="button"
               onClick={() => setShow((v) => !v)}
-              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 cursor-pointer"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-white/[0.06] cursor-pointer"
             >
               {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
@@ -661,12 +662,12 @@ function ResetPasswordModal({
                 key={seg}
                 className={cn(
                   'h-1 rounded-full',
-                  strength.score >= seg ? strength.colorClass : 'bg-slate-200 dark:bg-slate-800',
+                  strength.score >= seg ? strength.colorClass : 'bg-zinc-200 dark:bg-white/[0.06]',
                 )}
               />
             ))}
           </div>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">{strength.label}</span>
+          <span className="text-[11px] text-zinc-500 dark:text-zinc-400">{strength.label}</span>
         </div>
       </div>
     </Modal>
@@ -703,38 +704,38 @@ function ClientConfigModal({
       }
     >
       <div className="space-y-4">
-        <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+        <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-white/[0.025]">
           <div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">登录用户名（完整邮箱地址）</p>
-            <p className="font-mono text-xs font-semibold text-slate-900 dark:text-white">
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">登录用户名（完整邮箱地址）</p>
+            <p className="font-mono text-xs font-semibold text-zinc-900 dark:text-white">
               {mailbox.address}
             </p>
           </div>
           <CopyButton value={mailbox.address} toastLabel="邮箱地址" />
         </div>
 
-        <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+        <div className="overflow-hidden rounded-lg border border-zinc-200 dark:border-white/[0.08]">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] font-semibold text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+            <thead className="bg-zinc-50 text-[11px] font-semibold text-zinc-500 dark:bg-[#101219] dark:text-zinc-400">
               <tr>
                 <th className="px-3.5 py-2.5">协议</th>
                 <th className="px-3.5 py-2.5">服务器地址</th>
                 <th className="px-3.5 py-2.5">端口 / 加密</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {protocols.map((p) => (
                 <tr key={p.name}>
-                  <td className="px-3.5 py-2.5 font-medium text-slate-800 dark:text-slate-200">
+                  <td className="px-3.5 py-2.5 font-medium text-zinc-800 dark:text-zinc-200">
                     {p.name}
                   </td>
                   <td className="px-3.5 py-2.5">
-                    <div className="flex items-center gap-1 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                    <div className="flex items-center gap-1 font-mono text-[11px] text-zinc-700 dark:text-zinc-300">
                       <span className="truncate">{p.host}</span>
                       <CopyButton value={p.host} toastLabel="服务器地址" iconOnly className="h-6 w-6" />
                     </div>
                   </td>
-                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
                     {p.port} · {p.security}
                   </td>
                 </tr>
@@ -821,7 +822,7 @@ function MailboxSettingsModal({
     >
       <form id="mb-settings-form" onSubmit={handleSave} className="space-y-4">
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             磁盘空间配额（MB，0 为不限额）
           </label>
           <div className="mb-2 flex flex-wrap gap-1.5">
@@ -836,8 +837,8 @@ function MailboxSettingsModal({
                   className={cn(
                     'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
                     active
-                      ? 'bg-blue-600 text-white'
-                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700',
+                      ? 'bg-indigo-600 text-white'
+                      : 'border border-zinc-200 bg-zinc-50 text-zinc-700 hover:bg-zinc-100 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-300 dark:hover:bg-zinc-700',
                   )}
                 >
                   {p.label}
@@ -851,12 +852,12 @@ function MailboxSettingsModal({
             step={64}
             value={quotaMB}
             onChange={(e) => setQuotaMB(e.target.value)}
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
         <div>
-          <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
             账号备注 / 显示说明
           </label>
           <input
@@ -865,7 +866,7 @@ function MailboxSettingsModal({
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="例如：客服工单专用、财务发票归集、测试接收号"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
 
@@ -975,12 +976,12 @@ function VacationDrawer({
         </div>
       ) : (
         <form id="vacation-form" onSubmit={handleSave} className="space-y-4">
-          <label className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/60 cursor-pointer">
+          <label className="flex items-center justify-between rounded-xl border border-zinc-200 bg-zinc-50/80 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.025] cursor-pointer">
             <div>
-              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                 启用自动回复（Out-of-Office）
               </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                 收到新邮件时由 Stalwart 内核按设定时间自动回信
               </p>
             </div>
@@ -988,37 +989,37 @@ function VacationDrawer({
               type="checkbox"
               checked={isEnabled}
               onChange={(e) => setIsEnabled(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              className="h-4 w-4 rounded border-zinc-300 text-indigo-600 focus:ring-indigo-500"
             />
           </label>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
                 生效起始日（可选）
               </label>
               <input
                 type="date"
                 value={fromDate}
                 onChange={(e) => setFromDate(e.target.value)}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
                 结束日期（可选）
               </label>
               <input
                 type="date"
                 value={toDate}
                 onChange={(e) => setToDate(e.target.value)}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               自动回复主题
             </label>
             <input
@@ -1026,12 +1027,12 @@ function VacationDrawer({
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="例如：自动回复：当前休假中，将于节后处理"
-              className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
               自动回复正文
             </label>
             <textarea
@@ -1039,7 +1040,7 @@ function VacationDrawer({
               value={textBody}
               onChange={(e) => setTextBody(e.target.value)}
               placeholder="您好，您的来信已收到。目前我不在办公室，返回后将尽快回复您。"
-              className="w-full rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="w-full rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
 
@@ -1135,51 +1136,46 @@ export function MailboxesPage({ username }: { username: string }) {
   }, [allBoxes, domainFilter, search])
 
   return (
-    <div className="space-y-5">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              邮箱账号管理
-            </h1>
-            <Badge variant="neutral" className="tabular-nums">
-              {allBoxes.length} 个账号
-            </Badge>
-          </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            统一管理全站所有域名下的邮箱账号、别名/掩码地址、存储空间与客户端密码；也可通过开放 API 远程批量创建。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            loading={boxesQuery.isFetching}
-            onClick={() => void boxesQuery.refetch()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
-          </Button>
-          <Button size="sm" onClick={() => openCreate()}>
-            <Plus className="h-3.5 w-3.5" />
-            创建邮箱
-          </Button>
-        </div>
-      </div>
+    <div className="animate-mcms-fade-up space-y-5">
+      <PageHeader
+        title="邮箱账号管理"
+        badge={
+          <Badge variant="neutral" className="tabular-nums">
+            {allBoxes.length} 个账号
+          </Badge>
+        }
+        description="统一管理全站所有域名下的邮箱账号、别名/掩码地址、存储空间与客户端密码；也可通过开放 API 远程批量创建。"
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={boxesQuery.isFetching}
+              onClick={() => void boxesQuery.refetch()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </Button>
+            <Button size="sm" onClick={() => openCreate()}>
+              <Plus className="h-3.5 w-3.5" />
+              创建邮箱
+            </Button>
+          </>
+        }
+      />
 
       {/* Filter Bar + Table Card */}
       <Card className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/60 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/40">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/60 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setDomainFilter('')}
               className={cn(
-                'h-7 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer',
+                'h-7 rounded-lg px-2.5 text-xs font-medium transition-all cursor-pointer',
                 domainFilter === ''
-                  ? 'bg-slate-900 text-white dark:bg-blue-600'
-                  : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700 dark:hover:bg-slate-800',
+                  ? 'bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500'
+                  : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 dark:bg-white/[0.04] dark:text-zinc-300 dark:ring-white/[0.1] dark:hover:bg-white/[0.08]',
               )}
             >
               全部域名 ({allBoxes.length})
@@ -1194,26 +1190,26 @@ export function MailboxesPage({ username }: { username: string }) {
                   type="button"
                   onClick={() => setDomainFilter(name)}
                   className={cn(
-                    'h-7 rounded-md px-2.5 font-mono text-[11px] font-medium transition-colors cursor-pointer',
+                    'h-7 rounded-lg px-2.5 font-mono text-[11px] font-medium transition-all cursor-pointer',
                     domainFilter === name
-                      ? 'bg-slate-900 text-white dark:bg-blue-600'
-                      : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700 dark:hover:bg-slate-800',
+                      ? 'bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500'
+                      : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 dark:bg-white/[0.04] dark:text-zinc-300 dark:ring-white/[0.1] dark:hover:bg-white/[0.08]',
                   )}
                 >
-                  {name} <span className="opacity-60">({count})</span>
+                  {name} <span className="opacity-70">({count})</span>
                 </button>
               )
             })}
           </div>
 
           <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="过滤邮箱或别名地址…"
-              className="h-8 w-full rounded-lg border border-slate-200 bg-white pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
@@ -1250,7 +1246,7 @@ export function MailboxesPage({ username }: { username: string }) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] text-left text-xs">
-              <thead className="border-b border-slate-200/80 bg-slate-50/40 text-[11px] font-semibold tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/30 dark:text-slate-400">
+              <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                 <tr className="whitespace-nowrap">
                   <th className="px-5 py-3">邮箱地址与别名</th>
                   <th className="px-3.5 py-3">状态</th>
@@ -1260,7 +1256,7 @@ export function MailboxesPage({ username }: { username: string }) {
                   <th className="px-5 py-3 text-right">管理操作</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                 {filtered.map((box) => {
                   const domName = box.domain || box.address.split('@').at(-1) || ''
                   const dom = domainMap.get(domName)
@@ -1269,7 +1265,7 @@ export function MailboxesPage({ username }: { username: string }) {
                   return (
                     <tr
                       key={box.id}
-                      className="group transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                      className="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.035]"
                     >
                       <td className="px-5 py-3">
                         <div className="flex items-center gap-3">
@@ -1283,7 +1279,7 @@ export function MailboxesPage({ username }: { username: string }) {
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <span className="truncate font-mono text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+                              <span className="truncate font-mono text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
                                 {box.address}
                               </span>
                               {box.description && (
@@ -1304,17 +1300,17 @@ export function MailboxesPage({ username }: { username: string }) {
                                   <span
                                     key={al.address}
                                     className={cn(
-                                      'rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-slate-800',
+                                      'rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/[0.06]',
                                       al.enabled
-                                        ? 'text-slate-600 dark:text-slate-300'
-                                        : 'text-slate-400 line-through',
+                                        ? 'text-zinc-600 dark:text-zinc-300'
+                                        : 'text-zinc-400 line-through',
                                     )}
                                   >
                                     {al.address}
                                   </span>
                                 ))}
                                 {aliases.length > 3 && (
-                                  <span className="text-[10px] text-slate-400">
+                                  <span className="text-[10px] text-zinc-400">
                                     +{aliases.length - 3}
                                   </span>
                                 )}
@@ -1329,11 +1325,11 @@ export function MailboxesPage({ username }: { username: string }) {
                             {dom.enabled ? '收信中' : '域暂停'}
                           </Badge>
                         ) : (
-                          <span className="font-mono text-slate-500">{domName}</span>
+                          <span className="font-mono text-zinc-500">{domName}</span>
                         )}
                       </td>
                       <td className="px-3.5 py-3 text-right font-mono tabular-nums">
-                        <span className="font-medium text-slate-800 dark:text-slate-200">
+                        <span className="font-medium text-zinc-800 dark:text-zinc-200">
                           {(box.messageCount ?? 0).toLocaleString()}
                         </span>
                         {(box.unreadCount ?? 0) > 0 && (
@@ -1356,7 +1352,7 @@ export function MailboxesPage({ username }: { username: string }) {
                           />
                         </button>
                       </td>
-                      <td className="px-3.5 py-3 text-slate-500 tabular-nums dark:text-slate-400">
+                      <td className="px-3.5 py-3 text-zinc-500 tabular-nums dark:text-zinc-400">
                         {formatRelativeTime(box.lastReceivedAt)}
                       </td>
                       <td className="px-5 py-3 text-right">
@@ -1420,7 +1416,7 @@ export function MailboxesPage({ username }: { username: string }) {
                             onClick={() => setDeleteTarget(box)}
                             title="删除邮箱账号"
                             aria-label="删除邮箱账号"
-                            className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                            className="text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>
