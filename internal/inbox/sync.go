@@ -14,6 +14,7 @@ import (
 )
 
 const syncPageSize = 32
+const publishSeqLockID int64 = 50478162703901
 
 type Source interface {
 	Folders(context.Context) ([]stalwart.Folder, error)
@@ -82,7 +83,13 @@ func folderRoles(ctx context.Context, source Source) (folders, error) {
 }
 
 func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, epoch int64, roles map[string]string, changed, destroyed []string, createdSet map[string]bool) ([]NewMessageEvent, error) {
-	batch := &pgx.Batch{}
+	// Fetch all JMAP message payloads before acquiring the short commit-order
+	// publish lock so no network I/O runs while holding the advisory lock.
+	destroyedSet := make(map[string]bool, len(destroyed))
+	for _, id := range destroyed {
+		destroyedSet[id] = true
+	}
+	var fetched []stalwart.Message
 	var createdEvents []NewMessageEvent
 	for start := 0; start < len(changed); start += syncPageSize {
 		ids := changed[start:min(start+syncPageSize, len(changed))]
@@ -99,18 +106,27 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 				return nil, errors.New("unexpected email in JMAP index response")
 			}
 			delete(remaining, message.ID)
-			queueMessage(batch, mailboxID, epoch, message, roles)
-			if createdSet[message.ID] {
+			fetched = append(fetched, message)
+			if createdSet[message.ID] && !destroyedSet[message.ID] {
 				item := Summarize(mailboxID, message)
 				for _, fid := range message.FolderIDs {
 					if r := roles[fid]; r != "" {
 						item.FolderRoles = append(item.FolderRoles, r)
 					}
 				}
+				atts := make([]stalwart.Attachment, 0, len(message.Attachments))
+				for _, a := range message.Attachments {
+					atts = append(atts, stalwart.Attachment{
+						BlobID: clean(a.BlobID, 512),
+						Name:   clean(a.Name, 512),
+						Type:   clean(a.Type, 256),
+						Size:   a.Size,
+					})
+				}
 				createdEvents = append(createdEvents, NewMessageEvent{
 					Item:        item,
 					BodyText:    clean(message.Text, 64<<10),
-					Attachments: message.Attachments,
+					Attachments: atts,
 				})
 			}
 		}
@@ -120,27 +136,60 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 			}
 			delete(remaining, id)
 			destroyed = append(destroyed, id)
+			destroyedSet[id] = true
 		}
 		if len(remaining) != 0 {
 			return nil, errors.New("incomplete JMAP index response")
 		}
 	}
+	if len(fetched) == 0 && len(destroyed) == 0 {
+		return nil, nil
+	}
+	if len(fetched) > 0 {
+		// Serialize sync_seq assignment with transaction commit order so concurrent
+		// mailbox syncs can never publish out-of-order cursors to pull consumers.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, publishSeqLockID); err != nil {
+			return nil, err
+		}
+	}
+	batch := &pgx.Batch{}
+	for _, message := range fetched {
+		queueMessage(batch, mailboxID, epoch, message, roles)
+	}
 	if len(destroyed) > 0 {
 		batch.Queue(`DELETE FROM mcms_inbox_message WHERE mailbox_id = $1 AND email_id = ANY($2::text[])`, mailboxID, destroyed)
 	}
-	if batch.Len() == 0 {
-		return nil, nil
-	}
-	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return nil, err
-	}
-	for i := range createdEvents {
+	results := tx.SendBatch(ctx, batch)
+	seqs := make(map[string]int64, len(fetched))
+	for range fetched {
+		var emailID string
 		var seq int64
-		if err := tx.QueryRow(ctx, `SELECT sync_seq FROM mcms_inbox_message WHERE mailbox_id=$1 AND email_id=$2`, mailboxID, createdEvents[i].Item.ID).Scan(&seq); err == nil {
-			createdEvents[i].Item.SyncSeq = seq
+		if err := results.QueryRow().Scan(&emailID, &seq); err != nil {
+			_ = results.Close()
+			return nil, err
+		}
+		seqs[emailID] = seq
+	}
+	if len(destroyed) > 0 {
+		if _, err := results.Exec(); err != nil {
+			_ = results.Close()
+			return nil, err
 		}
 	}
-	return createdEvents, nil
+	if err := results.Close(); err != nil {
+		return nil, err
+	}
+	filtered := createdEvents[:0]
+	for _, evt := range createdEvents {
+		if destroyedSet[evt.Item.ID] {
+			continue
+		}
+		if seq, ok := seqs[evt.Item.ID]; ok {
+			evt.Item.SyncSeq = seq
+			filtered = append(filtered, evt)
+		}
+	}
+	return filtered, nil
 }
 
 func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string) (bool, error) {
@@ -238,7 +287,15 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 			if err != nil || state == previous {
 				return err
 			}
-			return state.save(pageCtx, tx, mailboxID)
+			if err := state.save(pageCtx, tx, mailboxID); err != nil {
+				return err
+			}
+			if len(newEvents) > 0 && store.OnNewMessageTx != nil {
+				if err := store.OnNewMessageTx(pageCtx, tx, newEvents); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 		cancel()
 		if err == nil && store.OnNewMessage != nil && len(newEvents) > 0 {

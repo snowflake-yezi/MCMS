@@ -102,7 +102,7 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		in.RetryOf = root
 	}
 	_, domain, _ := strings.Cut(in.FromAddress, "@")
-	relay, password, err := resolveRelay(ctx, tx, domain, in.RelayID)
+	relay, password, err := s.resolveRelay(ctx, tx, domain, in.RelayID)
 	if err != nil {
 		return empty, err
 	}

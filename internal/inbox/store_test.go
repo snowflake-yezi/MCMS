@@ -168,3 +168,125 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 		t.Fatalf("expired state left stale messages: %+v", items)
 	}
 }
+
+func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
+	dsn := os.Getenv("MCMS_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set MCMS_TEST_POSTGRES to an isolated PostgreSQL 17 test database")
+	}
+	ctx := t.Context()
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := pgx.ConnectConfig(ctx, config.ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close(context.Background())
+	name := pgx.Identifier{"mcms_syncseq_test_" + rand.Text()}.Sanitize()
+	if _, err := connection.Exec(ctx, "CREATE SCHEMA "+name); err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
+	if _, err := connection.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"); err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = name + ",public"
+	config.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE test_outbox (mailbox_id text, email_id text, sync_seq bigint)`); err != nil {
+		t.Fatal(err)
+	}
+
+	boxA := "a@example.test"
+	boxB := "b@example.test"
+	srcA := &fixtureMail{messages: map[string]stalwart.Message{}, state: "s0"}
+	srcB := &fixtureMail{messages: map[string]stalwart.Message{}, state: "s0"}
+	if err := store.Sync(ctx, boxA, srcA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Sync(ctx, boxB, srcB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Failing OnNewMessageTx must roll back both inbox rows and checkpoint.
+	msgFail := stalwart.Message{ID: "fail1", Subject: "fail", ReceivedAt: time.Now().UTC(), FolderIDs: []string{"one"}}
+	srcA.messages["fail1"] = msgFail
+	srcA.state = "s1"
+	srcA.change = stalwart.Delta{Created: []string{"fail1"}, Changed: []string{"fail1"}, State: "s1"}
+	store.OnNewMessageTx = func(_ context.Context, _ pgx.Tx, _ []NewMessageEvent) error {
+		return errors.New("outbox boom")
+	}
+	if err := store.Sync(ctx, boxA, srcA); err == nil {
+		t.Fatal("expected Sync to fail when OnNewMessageTx fails")
+	}
+	page, err := store.SyncAfter(ctx, []string{boxA, boxB}, 0, 10)
+	if err != nil || len(page.Items) != 0 {
+		t.Fatalf("expected 0 items after outbox rollback, got %+v (%v)", page, err)
+	}
+
+	// 2. Concurrent syncs: mailbox A holds the tx briefly inside OnNewMessageTx while
+	// mailbox B tries to commit; publishSeqLockID ensures B cannot commit ahead of A.
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	store.OnNewMessageTx = func(cbCtx context.Context, tx pgx.Tx, events []NewMessageEvent) error {
+		for _, ev := range events {
+			if _, err := tx.Exec(cbCtx, `INSERT INTO test_outbox VALUES ($1,$2,$3)`, ev.Item.MailboxID, ev.Item.ID, ev.Item.SyncSeq); err != nil {
+				return err
+			}
+			if ev.Item.MailboxID == boxA {
+				close(enteredA)
+				<-releaseA
+			}
+		}
+		return nil
+	}
+
+	msgB := stalwart.Message{ID: "b1", Subject: "from B", ReceivedAt: time.Now().UTC(), FolderIDs: []string{"one"}}
+	srcB.messages["b1"] = msgB
+	srcB.state = "s1"
+	srcB.change = stalwart.Delta{Created: []string{"b1"}, Changed: []string{"b1"}, State: "s1"}
+
+	errA := make(chan error, 1)
+	go func() { errA <- store.Sync(ctx, boxA, srcA) }()
+	<-enteredA
+
+	errB := make(chan error, 1)
+	go func() { errB <- store.Sync(ctx, boxB, srcB) }()
+
+	// While A is uncommitted, B must NOT be visible ahead of A!
+	time.Sleep(150 * time.Millisecond)
+	midPage, err := store.SyncAfter(ctx, []string{boxA, boxB}, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(midPage.Items) != 0 {
+		t.Fatalf("mailbox B committed ahead of lower sync_seq mailbox A: %+v", midPage.Items)
+	}
+
+	close(releaseA)
+	if err := <-errA; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errB; err != nil {
+		t.Fatal(err)
+	}
+
+	finalPage, err := store.SyncAfter(ctx, []string{boxA, boxB}, 0, 10)
+	if err != nil || len(finalPage.Items) != 2 {
+		t.Fatalf("expected 2 commit-ordered items, got %+v (%v)", finalPage, err)
+	}
+	if finalPage.Items[0].MailboxID != boxA || finalPage.Items[1].MailboxID != boxB || finalPage.Items[0].SyncSeq >= finalPage.Items[1].SyncSeq {
+		t.Fatalf("unexpected sync_seq order: %+v", finalPage.Items)
+	}
+}

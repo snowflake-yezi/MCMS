@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mcms/internal/secretbox"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ var opsSchema string
 var ErrNotFound = errors.New("找不到目标记录")
 
 type Store struct {
+	box       *secretbox.Box
 	pool      *pgxpool.Pool
 	startedAt time.Time
 }
@@ -148,4 +150,46 @@ func (s *Store) ListAudit(ctx context.Context, actorType, actionFilter, query st
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SetSecretBox(box *secretbox.Box) { s.box = box }
+func (s *Store) EncryptLegacySecrets(ctx context.Context) error {
+	if s.box == nil {
+		var hasEncrypted bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcms_outbound_relay WHERE password LIKE 'enc:v1:%')`).Scan(&hasEncrypted); err != nil {
+			return err
+		}
+		if hasEncrypted {
+			return errors.New("mcms_outbound_relay contains encrypted credentials, but MCMS_SECRETS_KEY is not configured")
+		}
+		return nil
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id,password FROM mcms_outbound_relay WHERE password<>'' ORDER BY id FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		type credential struct{ ID, Stored string }
+		creds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[credential])
+		if err != nil {
+			return err
+		}
+		for _, c := range creds {
+			plain, rotate, err := s.box.Decrypt(c.Stored)
+			if err != nil {
+				return err
+			}
+			if !rotate {
+				continue
+			}
+			sealed, err := s.box.Encrypt(plain)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE mcms_outbound_relay SET password=$2 WHERE id=$1`, c.ID, sealed); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

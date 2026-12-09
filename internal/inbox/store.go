@@ -29,8 +29,9 @@ type NewMessageEvent struct {
 }
 
 type Store struct {
-	pool         *pgxpool.Pool
-	OnNewMessage func(context.Context, NewMessageEvent)
+	pool           *pgxpool.Pool
+	OnNewMessageTx func(context.Context, pgx.Tx, []NewMessageEvent) error
+	OnNewMessage   func(context.Context, NewMessageEvent)
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
@@ -455,7 +456,8 @@ const upsertMessage = `INSERT INTO mcms_inbox_message
 	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch)
 	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14)
 	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch) =
-	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles, EXCLUDED.search_text, EXCLUDED.search_vector, EXCLUDED.scan_epoch)`
+	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles, EXCLUDED.search_text, EXCLUDED.search_vector, EXCLUDED.scan_epoch)
+	RETURNING email_id, sync_seq`
 
 func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalwart.Message, roles map[string]string) {
 	item := Summarize(mailboxID, message)

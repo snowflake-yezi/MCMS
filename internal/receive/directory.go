@@ -158,6 +158,7 @@ func (api *API) registerAdmin(router chi.Router) {
 	router.Post("/webhooks", api.adminCreateWebhook)
 	router.Patch("/webhooks/{id}", api.adminUpdateWebhook)
 	router.Delete("/webhooks/{id}", api.adminDeleteWebhook)
+	router.Post("/webhooks/{id}/rotate-secret", api.adminRotateWebhookSecret)
 	router.Post("/webhooks/{id}/test", api.adminTestWebhook)
 	router.Get("/webhook-deliveries", api.adminListWebhookDeliveries)
 	router.Post("/webhook-deliveries/{id}/replay", api.adminReplayWebhookDelivery)
@@ -286,6 +287,12 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 
 func directoryError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, domain.ErrAliasRollback):
+		fail(w, 502, domain.ErrAliasRollback.Error())
+	case errors.Is(err, domain.ErrForbiddenDomain):
+		fail(w, 403, err.Error())
+	case errors.Is(err, domain.ErrInvalidAlias):
+		fail(w, 400, err.Error())
 	case errors.Is(err, domaincore.ErrNotFound):
 		fail(w, 404, "找不到所选域名或邮箱，请刷新域名池")
 	case errors.Is(err, domaincore.ErrDKIMPending):
@@ -646,6 +653,24 @@ func (api *API) adminListWebhookDeliveries(w http.ResponseWriter, r *http.Reques
 	answer(w, 200, map[string]any{"deliveries": list})
 }
 
+func (api *API) adminRotateWebhookSecret(w http.ResponseWriter, r *http.Request) {
+	if !api.requireIntegrations(w) {
+		return
+	}
+	id := routeParam(r, "id")
+	updated, err := api.Integrations.RotateWebhookSecret(r.Context(), id)
+	if errors.Is(err, integration.ErrNotFound) {
+		fail(w, 404, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "轮换 Webhook 签名密钥失败")
+		return
+	}
+	api.audit(r, "", "admin", "webhook.secret.rotate", "webhook", updated.ID, "轮换 Webhook 签名密钥: "+updated.Name, "ok", nil)
+	answer(w, 200, map[string]any{"webhook": updated})
+}
+
 func (api *API) adminReplayWebhookDelivery(w http.ResponseWriter, r *http.Request) {
 	if !api.requireIntegrations(w) {
 		return
@@ -653,6 +678,10 @@ func (api *API) adminReplayWebhookDelivery(w http.ResponseWriter, r *http.Reques
 	delivery, err := api.Integrations.ReplayDelivery(r.Context(), routeParam(r, "id"))
 	if errors.Is(err, integration.ErrNotFound) {
 		fail(w, 404, err.Error())
+		return
+	}
+	if errors.Is(err, integration.ErrDeliveryInProgress) {
+		fail(w, 409, err.Error())
 		return
 	}
 	if err != nil {

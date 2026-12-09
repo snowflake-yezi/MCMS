@@ -334,7 +334,7 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		password = generateRandomPassword(24)
 		generated = true
 	}
-	address, err := api.Directory.CreateMailbox(r.Context(), target.ID, input.LocalPart, password)
+	address, aliases, err := api.Directory.CreateMailboxScoped(r.Context(), target.ID, input.LocalPart, password, input.Aliases, key.AllowsDomain)
 	if errors.Is(err, domaincore.ErrConflict) {
 		fail(w, 409, "该邮箱地址已存在")
 		return
@@ -342,12 +342,6 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		directoryError(w, err)
 		return
-	}
-	aliases := []domain.MailboxAlias{}
-	if len(input.Aliases) > 0 {
-		if saved, aliasErr := api.Directory.UpdateMailboxAliases(r.Context(), address, input.Aliases); aliasErr == nil {
-			aliases = saved
-		}
 	}
 	mxHost := api.Directory.MXHost()
 	respBody := map[string]any{
@@ -366,11 +360,15 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if generated {
-		respBody["password"] = password
+		respBody["passwordOnlyReturnedOnce"] = true
 	}
 	raw, _ := json.Marshal(respBody)
 	if idemKey != "" {
 		_ = api.Integrations.SaveIdempotency(r.Context(), key.ID, idemKey, r.Method, r.URL.Path, 201, raw)
+	}
+	if generated {
+		respBody["password"] = password
+		raw, _ = json.Marshal(respBody)
 	}
 	api.audit(r, key.Name+" ("+key.KeyPrefix+")", "open_api", "open.mailbox.create", "mailbox", address, "Open API 远程创建邮箱: "+address, "ok", map[string]any{"domain": target.Name, "aliases": len(aliases)})
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -455,7 +453,7 @@ func (api *API) openUpdateMailboxAliases(w http.ResponseWriter, r *http.Request)
 	if !readJSON(w, r, &input) {
 		return
 	}
-	saved, err := api.Directory.UpdateMailboxAliases(r.Context(), address, input.Aliases)
+	saved, err := api.Directory.UpdateMailboxAliasesScoped(r.Context(), address, input.Aliases, api.openKey(r).AllowsDomain)
 	if err != nil {
 		directoryError(w, err)
 		return

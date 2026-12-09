@@ -153,13 +153,18 @@ func (s *Store) CreateRelay(ctx context.Context, in RelayInput) (OutboundRelay, 
 	if err := validateRelayInput(&in); err != nil {
 		return OutboundRelay{}, err
 	}
+	password, err := s.box.Encrypt(in.Password)
+	if err != nil {
+		return OutboundRelay{}, err
+	}
+	in.Password = password
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
 	id := randomID("rly_", 8)
 	var out OutboundRelay
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if in.IsDefault {
 			if _, err := tx.Exec(ctx, `UPDATE mcms_outbound_relay SET is_default = false WHERE is_default = true`); err != nil {
 				return err
@@ -182,12 +187,17 @@ func (s *Store) UpdateRelay(ctx context.Context, id string, in RelayInput) (Outb
 	if err := validateRelayInput(&in); err != nil {
 		return OutboundRelay{}, err
 	}
+	password, err := s.box.Encrypt(in.Password)
+	if err != nil {
+		return OutboundRelay{}, err
+	}
+	in.Password = password
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
 	var out OutboundRelay
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if in.IsDefault {
 			if _, err := tx.Exec(ctx, `UPDATE mcms_outbound_relay SET is_default = false WHERE is_default = true AND id <> $1`, id); err != nil {
 				return err
@@ -241,6 +251,10 @@ func (s *Store) TestRelay(ctx context.Context, id string) (RelayTestResult, erro
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RelayTestResult{}, ErrNotFound
 	}
+	if err != nil {
+		return RelayTestResult{}, err
+	}
+	password, _, err = s.box.Decrypt(password)
 	if err != nil {
 		return RelayTestResult{}, err
 	}

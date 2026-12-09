@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,6 +31,9 @@ func Migrate(ctx context.Context, db interface {
 	return err
 }
 
+var ErrForbiddenDomain = errors.New("此 API 密钥未授权操作该别名域名")
+var ErrAliasRollback = errors.New("别名配置失败且邮箱回滚失败，请从内核同步并检查邮箱")
+var ErrInvalidAlias = errors.New("别名地址无效、冲突或重复")
 var ErrMailbox = errors.New("邮箱名前缀可使用字母、数字和 . _ + -，不能以点开头、结尾或包含连续的点")
 var ErrPassword = errors.New("请设置 12 到 128 个字符的独立邮箱密码")
 var ErrTarget = errors.New("请选择一个已经开通的收件邮箱")
@@ -46,6 +51,8 @@ type MailboxAlias struct {
 }
 
 type AliasInput struct {
+	Address     string `json:"address,omitempty"`
+	DomainName  string `json:"domainName,omitempty"`
 	LocalPart   string `json:"localPart"`
 	DomainID    string `json:"domainId,omitempty"`
 	Domain      string `json:"domain,omitempty"`
@@ -328,43 +335,80 @@ func (directory *Directory) Update(ctx context.Context, id string, enabled *bool
 }
 
 func (directory *Directory) CreateMailbox(ctx context.Context, id, local, password string) (string, error) {
+	address, _, err := directory.CreateMailboxScoped(ctx, id, local, password, nil, nil)
+	return address, err
+}
+
+func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, password string, inputs []AliasInput, allow func(string) bool) (string, []MailboxAlias, error) {
 	local = strings.ToLower(strings.TrimSpace(local))
 	if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
-		return "", ErrMailbox
+		return "", nil, ErrMailbox
 	}
 	length := utf8.RuneCountInString(password)
 	if length < 12 || length > 128 || strings.ContainsAny(password, "\r\n\x00") {
-		return "", ErrPassword
+		return "", nil, ErrPassword
 	}
 	directory.write.Lock()
 	defer directory.write.Unlock()
 	item, err := directory.entry(ctx, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !item.Enabled {
-		return "", ErrDisabled
+		return "", nil, ErrDisabled
 	}
 	address := local + "@" + item.Name
 	if directory.excluded[address] {
-		return "", domaincore.ErrConflict
+		return "", nil, domaincore.ErrConflict
+	}
+	if allow != nil && !allow(item.Name) {
+		return "", nil, ErrForbiddenDomain
+	}
+	aliases, err := directory.validateAliases(ctx, address, id, inputs, nil, allow)
+	if err != nil {
+		return "", nil, err
+	}
+	encoded, err := json.Marshal(aliases)
+	if err != nil {
+		return "", nil, err
 	}
 	accountID, err := directory.core.CreateMailbox(ctx, id, local, password)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	err = pgx.BeginFunc(ctx, directory.pool, func(tx pgx.Tx) error {
-		if err := clearIndex(ctx, tx, []string{address}); err != nil {
+	if len(aliases) > 0 {
+		err = directory.setAliases(ctx, accountID, aliases)
+		if err != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
+				return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
+			}
+			return "", nil, fmt.Errorf("assign mailbox aliases: %w", err)
+		}
+	}
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelSave()
+	err = pgx.BeginFunc(saveCtx, directory.pool, func(tx pgx.Tx) error {
+		if err := clearIndex(saveCtx, tx, []string{address}); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,'[]'::jsonb)
-			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases='[]'::jsonb,description='',used_bytes=0,quota_bytes=0`, address, id, accountID)
+		_, err := tx.Exec(saveCtx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,$4::jsonb)
+			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases=excluded.aliases,description='',used_bytes=0,quota_bytes=0`, address, id, accountID, encoded)
 		return err
 	})
 	if err != nil {
-		return "", err
+		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelCleanup()
+		if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
+			return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
+		}
+		return "", nil, err
 	}
-	return address, directory.notify(ctx)
+	if notifyErr := directory.notify(saveCtx); notifyErr != nil {
+		slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
+	}
+	return address, aliases, nil
 }
 
 func (directory *Directory) FindDomainByName(ctx context.Context, name string) (Entry, error) {
@@ -495,17 +539,141 @@ func (directory *Directory) ResetMailboxPassword(ctx context.Context, address, p
 }
 
 func (directory *Directory) UpdateMailboxAliases(ctx context.Context, address string, inputs []AliasInput) ([]MailboxAlias, error) {
+	return directory.UpdateMailboxAliasesScoped(ctx, address, inputs, nil)
+}
+func (directory *Directory) UpdateMailboxAliasesScoped(ctx context.Context, address string, inputs []AliasInput, allow func(string) bool) ([]MailboxAlias, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
-	if len(inputs) > 50 {
-		return nil, errors.New("单个邮箱最多配置 50 个别名")
+	if allow != nil {
+		_, primaryDom, ok := strings.Cut(address, "@")
+		if !ok || !allow(primaryDom) {
+			return nil, ErrForbiddenDomain
+		}
 	}
 	directory.write.Lock()
 	defer directory.write.Unlock()
-	defaultDomainID, accountID, err := directory.resolveManagedAccount(ctx, address)
+	if directory.excluded[address] {
+		return nil, domaincore.ErrNotFound
+	}
+	// Phase 1: load current row and resolve account_id before validating proposed aliases.
+	var domainID, accountID string
+	var existingRaw []byte
+	err := directory.pool.QueryRow(ctx, `SELECT domain_id, account_id, aliases FROM mcms_managed_mailbox WHERE address = $1`, address).Scan(&domainID, &accountID, &existingRaw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domaincore.ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	allDomains, err := directory.List(ctx)
+	var existing []MailboxAlias
+	if len(existingRaw) > 0 {
+		if err := json.Unmarshal(existingRaw, &existing); err != nil {
+			return nil, err
+		}
+	}
+	if accountID == "" {
+		accounts, err := directory.core.ListAccounts(ctx, domainID)
+		if err != nil {
+			return nil, err
+		}
+		var liveAliases []domaincore.AliasInfo
+		for _, a := range accounts {
+			if strings.EqualFold(a.EmailAddress, address) {
+				accountID = a.ID
+				liveAliases = a.Aliases
+				break
+			}
+		}
+		if accountID == "" {
+			return nil, domaincore.ErrNotFound
+		}
+		// Merge any unreconciled live Stalwart aliases before scope validation so out-of-scope
+		// live aliases cannot be wiped on first touch.
+		if len(liveAliases) > 0 && len(existing) == 0 {
+			rows, qErr := directory.pool.Query(ctx, entrySelect)
+			if qErr != nil {
+				return nil, qErr
+			}
+			allDomains, qErr := pgx.CollectRows(rows, pgx.RowToStructByPos[Entry])
+			if qErr != nil {
+				return nil, qErr
+			}
+			byID := make(map[string]Entry, len(allDomains))
+			for _, d := range allDomains {
+				byID[d.ID] = d
+			}
+			for _, la := range liveAliases {
+				dom := byID[la.DomainID]
+				domName := dom.Name
+				full := strings.ToLower(strings.TrimSpace(la.Name))
+				if domName != "" {
+					full = full + "@" + domName
+				}
+				existing = append(existing, MailboxAlias{
+					Address:     full,
+					LocalPart:   strings.ToLower(strings.TrimSpace(la.Name)),
+					DomainID:    la.DomainID,
+					DomainName:  domName,
+					Enabled:     la.Enable,
+					Description: la.Description,
+				})
+			}
+		}
+		tag, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET account_id = $2 WHERE address = $1 AND account_id = ''`, address, accountID)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() != 1 {
+			return nil, ErrChanged
+		}
+	}
+	saved, err := directory.validateAliases(ctx, address, domainID, inputs, existing, allow)
+	if err != nil {
+		return nil, err
+	}
+	// Phase 2: apply alias list to Stalwart outside any DB transaction.
+	if err := directory.setAliases(ctx, accountID, saved); err != nil {
+		return nil, err
+	}
+	// Phase 3: persist with CAS on both account_id and prior aliases so concurrent edits cannot be silently clobbered.
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelSave()
+	if len(existingRaw) == 0 {
+		existingRaw = []byte("[]")
+	}
+	tag, err := directory.pool.Exec(saveCtx, `UPDATE mcms_managed_mailbox SET aliases = $2::jsonb WHERE address = $1 AND account_id = $3 AND aliases = $4::jsonb`, address, saved, accountID, existingRaw)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrChanged
+	}
+	return saved, nil
+}
+func (directory *Directory) setAliases(ctx context.Context, accountID string, aliases []MailboxAlias) error {
+	core := make([]domaincore.AliasInfo, 0, len(aliases))
+	for _, a := range aliases {
+		core = append(core, domaincore.AliasInfo{Name: a.LocalPart, DomainID: a.DomainID, Enable: a.Enabled, Description: a.Description})
+	}
+	return directory.core.SetMailboxAliases(ctx, accountID, core)
+}
+func (directory *Directory) validateAliases(ctx context.Context, address, defaultDomainID string, inputs []AliasInput, existing []MailboxAlias, allow func(string) bool) ([]MailboxAlias, error) {
+	return directory.validateAliasesWith(ctx, directory.pool, address, defaultDomainID, inputs, existing, allow)
+}
+func (directory *Directory) validateAliasesWith(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, address, defaultDomainID string, inputs []AliasInput, existing []MailboxAlias, allow func(string) bool) ([]MailboxAlias, error) {
+	if len(inputs) > 50 {
+		return nil, ErrInvalidAlias
+	}
+	if len(inputs) == 0 && len(existing) == 0 && allow == nil {
+		return []MailboxAlias{}, nil
+	}
+	rows, err := db.Query(ctx, entrySelect)
+	if err != nil {
+		return nil, err
+	}
+	allDomains, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Entry])
 	if err != nil {
 		return nil, err
 	}
@@ -516,36 +684,57 @@ func (directory *Directory) UpdateMailboxAliases(ctx context.Context, address st
 		byName[d.Name] = d
 	}
 	seen := make(map[string]bool, len(inputs))
-	coreAliases := make([]domaincore.AliasInfo, 0, len(inputs))
+	addresses := make([]string, 0, len(inputs))
 	resolved := make([]MailboxAlias, 0, len(inputs))
 	for _, in := range inputs {
 		local := strings.ToLower(strings.TrimSpace(in.LocalPart))
+		names := []string{in.Domain, in.DomainName}
+		if in.Address != "" {
+			a, d, ok := strings.Cut(strings.ToLower(strings.TrimSpace(in.Address)), "@")
+			if !ok || d == "" || local != "" && local != a {
+				return nil, ErrInvalidAlias
+			}
+			local = a
+			names = append(names, d)
+		}
 		if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
 			return nil, ErrMailbox
 		}
-		var targetDomain Entry
-		switch {
-		case in.DomainID != "":
-			var ok bool
-			targetDomain, ok = byID[in.DomainID]
-			if !ok {
+		targetDomain := byID[defaultDomainID]
+		specified := false
+		if in.DomainID != "" {
+			targetDomain = byID[in.DomainID]
+			if targetDomain.ID == "" {
 				return nil, domaincore.ErrNotFound
 			}
-		case in.Domain != "":
-			var ok bool
-			targetDomain, ok = byName[strings.ToLower(strings.TrimSpace(in.Domain))]
-			if !ok {
+			specified = true
+		}
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			d := byName[strings.ToLower(strings.TrimSpace(name))]
+			if d.ID == "" {
 				return nil, domaincore.ErrNotFound
 			}
-		default:
-			targetDomain = byID[defaultDomainID]
+			if specified && d.ID != targetDomain.ID {
+				return nil, ErrInvalidAlias
+			}
+			targetDomain = d
+			specified = true
+		}
+		if targetDomain.ID == "" {
+			return nil, domaincore.ErrNotFound
 		}
 		full := local + "@" + targetDomain.Name
 		if full == address {
-			return nil, errors.New("别名不能与主邮箱地址相同")
+			return nil, ErrInvalidAlias
+		}
+		if directory.excluded[full] {
+			return nil, domaincore.ErrConflict
 		}
 		if seen[full] {
-			continue
+			return nil, ErrInvalidAlias
 		}
 		seen[full] = true
 		enabled := true
@@ -556,12 +745,7 @@ func (directory *Directory) UpdateMailboxAliases(ctx context.Context, address st
 		if utf8.RuneCountInString(desc) > 120 {
 			desc = string([]rune(desc)[:120])
 		}
-		coreAliases = append(coreAliases, domaincore.AliasInfo{
-			Name:        local,
-			DomainID:    targetDomain.ID,
-			Enable:      enabled,
-			Description: desc,
-		})
+		addresses = append(addresses, full)
 		resolved = append(resolved, MailboxAlias{
 			Address:     full,
 			LocalPart:   local,
@@ -571,19 +755,30 @@ func (directory *Directory) UpdateMailboxAliases(ctx context.Context, address st
 			Description: desc,
 		})
 	}
-	if err := directory.core.SetMailboxAliases(ctx, accountID, coreAliases); err != nil {
+	if allow != nil {
+		if !allow(byID[defaultDomainID].Name) {
+			return nil, ErrForbiddenDomain
+		}
+		for _, a := range existing {
+			d := byID[a.DomainID]
+			if d.ID == "" || !allow(d.Name) || !allow(a.DomainName) {
+				if !slices.Contains(resolved, a) {
+					return nil, ErrForbiddenDomain
+				}
+			}
+		}
+		for _, a := range resolved {
+			if !allow(a.DomainName) && !slices.Contains(existing, a) {
+				return nil, ErrForbiddenDomain
+			}
+		}
+	}
+	var conflict bool
+	if err := db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcms_managed_mailbox m WHERE m.address=ANY($1::text[]) OR (m.address<>$2 AND EXISTS(SELECT FROM jsonb_array_elements(m.aliases) a WHERE a->>'address'=ANY($1::text[]))))`, addresses, address).Scan(&conflict); err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(resolved)
-	if err != nil {
-		return nil, err
-	}
-	tag, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET aliases=$2::jsonb WHERE address=$1 AND account_id=$3`, address, encoded, accountID)
-	if err != nil {
-		return nil, err
-	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrChanged
+	if conflict {
+		return nil, domaincore.ErrConflict
 	}
 	return resolved, nil
 }

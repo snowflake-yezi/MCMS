@@ -195,9 +195,9 @@ const directRelayName = "25 端口直连 (Direct MX)"
 const enabledRelaySelect = `SELECT id,name,provider,host,port,security,username,password,from_rewrite,daily_limit,enabled,is_default,last_test_ok,last_test_message,last_test_at,created_at,updated_at FROM mcms_outbound_relay WHERE enabled`
 
 func (s *Store) ResolveRelay(ctx context.Context, domainName, overrideRelayID string) (OutboundRelay, string, error) {
-	return resolveRelay(ctx, s.pool, domainName, overrideRelayID)
+	return s.resolveRelay(ctx, s.pool, domainName, overrideRelayID)
 }
-func resolveRelay(ctx context.Context, db interface {
+func (s *Store) resolveRelay(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, domainName, overrideRelayID string) (OutboundRelay, string, error) {
 	mode, id := "", overrideRelayID
@@ -224,6 +224,9 @@ func resolveRelay(ctx context.Context, db interface {
 			return OutboundRelay{ID: "direct", Name: directRelayName, Provider: "direct", Host: "direct-mx", Port: 25, Security: "starttls", Enabled: true}, "", nil
 		}
 		return OutboundRelay{}, "", ErrRelayUnavailable
+	}
+	if err == nil {
+		pass, _, err = s.box.Decrypt(pass)
 	}
 	return relay, pass, err
 }

@@ -22,6 +22,7 @@ import (
 	"mcms/internal/ops"
 	"mcms/internal/receive"
 	"mcms/internal/receiveconfig"
+	"mcms/internal/secretbox"
 	"mcms/internal/stalwart"
 	"mcms/web"
 )
@@ -83,10 +84,26 @@ func run() error {
 		if err := opsStore.Migrate(ctx); err != nil {
 			return err
 		}
+		box, err := secretbox.LoadFromEnvOrFile("MCMS_SECRETS_KEY", "MCMS_SECRETS_KEY_PREVIOUS", "")
+		if err != nil {
+			return err
+		}
+		if box == nil {
+			slog.Warn("no secrets key configured; relay and webhook credentials stored as plaintext")
+		}
+		opsStore.SetSecretBox(box)
+		integrations.SetSecretBox(box)
+		if err := opsStore.EncryptLegacySecrets(ctx); err != nil {
+			return err
+		}
+		if err := integrations.EncryptLegacySecrets(ctx); err != nil {
+			return err
+		}
 		receiver.Ops = opsStore
+		receiver.Store.OnNewMessageTx = integrations.EnqueueNewMessagesTx
 		receiver.Store.OnNewMessage = func(eventCtx context.Context, ev inbox.NewMessageEvent) {
 			receiver.ApplyInboundRules(eventCtx, ev)
-			integrations.HandleNewMessage(eventCtx, ev)
+			integrations.NotifyDispatcher()
 		}
 		go integrations.Run(ctx)
 	}

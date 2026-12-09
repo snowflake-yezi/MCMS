@@ -14,15 +14,17 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/secretbox"
 )
 
 //go:embed schema.sql
 var schema string
 
 var (
-	ErrNotFound     = errors.New("未找到指定的集成配置")
-	ErrInvalidInput = errors.New("参数无效")
-	ErrUnauthorized = errors.New("API 密钥无效或已停用")
+	ErrNotFound           = errors.New("未找到指定的集成配置")
+	ErrInvalidInput       = errors.New("参数无效")
+	ErrUnauthorized       = errors.New("API 密钥无效或已停用")
+	ErrDeliveryInProgress = errors.New("该 Webhook 推送正在投递中，请稍后再试")
 )
 
 var AllScopes = []string{
@@ -85,22 +87,68 @@ func (key APIKey) AllowsAddress(address string) bool {
 }
 
 type Store struct {
-	pool       *pgxpool.Pool
-	httpClient *http.Client
-	wake       chan struct{}
+	box               *secretbox.Box
+	pool              *pgxpool.Pool
+	httpClient        *http.Client
+	privateHTTPClient *http.Client
+	wake              chan struct{}
 }
 
 func New(pool *pgxpool.Pool) *Store {
 	return &Store{
-		pool: pool,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		wake: make(chan struct{}, 1),
+		pool:              pool,
+		httpClient:        newWebhookHTTPClient(false),
+		privateHTTPClient: newWebhookHTTPClient(true),
+		wake:              make(chan struct{}, 1),
 	}
+}
+
+func (store *Store) SetSecretBox(box *secretbox.Box) {
+	store.box = box
+}
+
+func (store *Store) EncryptLegacySecrets(ctx context.Context) error {
+	if store.box == nil {
+		var hasEncrypted bool
+		if err := store.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcms_webhook_subscription WHERE secret LIKE 'enc:v1:%')`).Scan(&hasEncrypted); err != nil {
+			return err
+		}
+		if hasEncrypted {
+			return errors.New("mcms_webhook_subscription contains encrypted secrets, but MCMS_SECRETS_KEY is not configured")
+		}
+		return nil
+	}
+	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, secret FROM mcms_webhook_subscription WHERE secret <> '' ORDER BY id FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		type item struct {
+			ID     string
+			Stored string
+		}
+		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[item])
+		if err != nil {
+			return err
+		}
+		for _, it := range items {
+			plain, rotate, err := store.box.Decrypt(it.Stored)
+			if err != nil {
+				return err
+			}
+			if !rotate {
+				continue
+			}
+			sealed, err := store.box.Encrypt(plain)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE mcms_webhook_subscription SET secret = $2 WHERE id = $1`, it.ID, sealed); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (store *Store) Migrate(ctx context.Context) error {
@@ -280,9 +328,17 @@ func (store *Store) SaveIdempotency(ctx context.Context, keyID, idemKey, method,
 		return nil
 	}
 	_, err := store.pool.Exec(ctx, `
-		INSERT INTO mcms_idempotency (key_id, idem_key, method, path, status_code, response_body)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-		ON CONFLICT (key_id, idem_key) DO NOTHING`,
+		INSERT INTO mcms_idempotency (key_id, idem_key, method, path, status_code, response_body, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())
+		ON CONFLICT (key_id, idem_key) DO UPDATE
+		SET method = excluded.method, path = excluded.path, status_code = excluded.status_code,
+		    response_body = excluded.response_body, created_at = excluded.created_at
+		WHERE mcms_idempotency.created_at <= now() - interval '24 hours'`,
 		keyID, idemKey, method, path, status, string(body))
+	return err
+}
+
+func (store *Store) PruneExpiredIdempotency(ctx context.Context) error {
+	_, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE created_at <= now() - interval '24 hours'`)
 	return err
 }

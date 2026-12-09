@@ -40,8 +40,9 @@ const scopeMeta: Record<string, { label: string; desc: string }> = {
   'webhooks:manage': { label: '管理 Webhook', desc: '预留用于外部自动化管理订阅' },
 }
 
-const deliveryBadge: Record<string, { label: string; variant: 'success' | 'warning' | 'danger' | 'neutral' }> = {
+const deliveryBadge: Record<string, { label: string; variant: 'success' | 'warning' | 'danger' | 'neutral' | 'info' }> = {
   succeeded: { label: '投递成功', variant: 'success' },
+  delivering: { label: '投递中', variant: 'info' },
   retrying: { label: '退避重试中', variant: 'warning' },
   pending: { label: '等待推送', variant: 'neutral' },
   failed: { label: '投递失败', variant: 'danger' },
@@ -223,23 +224,26 @@ function WebhookDrawer({
   domains,
   username,
   onClose,
+  onSecretRevealed,
 }: {
   open: boolean
   editing: WebhookSubscription | null
   domains: string[]
   username: string
   onClose: () => void
+  onSecretRevealed: (sub: WebhookSubscription) => void
 }) {
   const client = useQueryClient()
   const toast = useToast()
   const [name, setName] = useState(editing?.name || '')
   const [targetUrl, setTargetUrl] = useState(editing?.targetUrl || '')
-  const [secret, setSecret] = useState(editing?.secret || '')
+  const [secret, setSecret] = useState('')
   const [filterDomains, setFilterDomains] = useState(editing?.filterDomains.join(', ') || '')
   const [filterMailboxes, setFilterMailboxes] = useState(editing?.filterMailboxes.join(', ') || '')
   const [filterSender, setFilterSender] = useState(editing?.filterSender || '')
   const [filterSubject, setFilterSubject] = useState(editing?.filterSubject || '')
   const [includeBody, setIncludeBody] = useState(editing ? editing.includeBody : true)
+  const [allowPrivate, setAllowPrivate] = useState(editing ? !!editing.allowPrivate : false)
   const [error, setError] = useState('')
 
   const save = useMutation({
@@ -260,6 +264,7 @@ function WebhookDrawer({
         filterSender: filterSender.trim(),
         filterSubject: filterSubject.trim(),
         includeBody,
+        allowPrivate,
       }
       if (editing) {
         return api<{ webhook: WebhookSubscription }>(
@@ -270,9 +275,12 @@ function WebhookDrawer({
       }
       return api<{ webhook: WebhookSubscription }>('/api/v1/admin/webhooks', 'POST', payload)
     },
-    onSuccess: async () => {
+    onSuccess: async (res) => {
       await client.invalidateQueries({ queryKey: ['integrations', username, 'webhooks'] })
       toast.success(editing ? 'Webhook 订阅已更新' : 'Webhook 订阅已创建')
+      if (res.webhook.secret) {
+        onSecretRevealed(res.webhook)
+      }
       onClose()
     },
     onError: (err) => setError(err instanceof Error ? err.message : '保存失败'),
@@ -342,13 +350,19 @@ function WebhookDrawer({
 
         <div>
           <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-            签名密钥（HMAC-SHA256 Secret，留空自动生成）
+            {editing
+              ? '更新签名密钥（留空保持当前加密密钥不变）'
+              : '签名密钥（HMAC-SHA256 Secret，留空自动生成）'}
           </label>
           <input
             type="text"
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
-            placeholder="留空则自动生成 whsec_..."
+            placeholder={
+              editing
+                ? `当前密钥：${editing.secretPreview || '已加密保存'}（留空不修改）`
+                : '留空则自动生成 whsec_...'
+            }
             className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
           />
         </div>
@@ -416,6 +430,18 @@ function WebhookDrawer({
               className="rounded border-zinc-300 text-indigo-600"
             />
             <span>载荷中包含纯文本正文（<code className="font-mono">data.text_body</code>，最大 64 KB）</span>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-2 pt-1 text-xs text-zinc-700 dark:text-zinc-300">
+            <input
+              type="checkbox"
+              checked={allowPrivate}
+              onChange={(e) => setAllowPrivate(e.target.checked)}
+              className="mt-0.5 rounded border-zinc-300 text-indigo-600"
+            />
+            <span>
+              允许推送至内网/本地地址（默认拒绝私有网络、回环及云元数据 IP 以防 SSRF，仅受信任内网启用）
+            </span>
           </label>
         </div>
 
@@ -629,6 +655,7 @@ export function IntegrationsPage({ username }: { username: string }) {
 
   const [webhookDrawerOpen, setWebhookDrawerOpen] = useState(false)
   const [editingWebhook, setEditingWebhook] = useState<WebhookSubscription | null>(null)
+  const [revealedWebhookSecret, setRevealedWebhookSecret] = useState<WebhookSubscription | null>(null)
   const [deleteWebhookTarget, setDeleteWebhookTarget] = useState<WebhookSubscription | null>(null)
 
   const keysQuery = useAPIKeys(username, true)
@@ -668,6 +695,7 @@ export function IntegrationsPage({ username }: { username: string }) {
       await client.invalidateQueries({ queryKey: ['integrations', username, 'webhooks'] })
       toast.success('Webhook 状态已更新')
     },
+    onError: (err) => toast.error('更新状态失败', err instanceof Error ? err.message : '请稍后重试'),
   })
 
   const deleteWebhook = useMutation({
@@ -680,6 +708,21 @@ export function IntegrationsPage({ username }: { username: string }) {
       ])
       toast.success('Webhook 订阅已删除')
     },
+  })
+
+  const rotateWebhookSecret = useMutation({
+    mutationFn: (id: string) =>
+      api<{ webhook: WebhookSubscription }>(
+        `/api/v1/admin/webhooks/${encodeURIComponent(id)}/rotate-secret`,
+        'POST',
+        {},
+      ),
+    onSuccess: async (res) => {
+      await client.invalidateQueries({ queryKey: ['integrations', username, 'webhooks'] })
+      setRevealedWebhookSecret(res.webhook)
+      toast.success('Webhook 签名密钥已轮换', '请及时更新接收端的验签密钥')
+    },
+    onError: (err) => toast.error('轮换密钥失败', err instanceof Error ? err.message : '请稍后重试'),
   })
 
   const testWebhook = useMutation({
@@ -715,6 +758,7 @@ export function IntegrationsPage({ username }: { username: string }) {
         toast.error('重放仍未成功', `HTTP ${res.delivery.lastHttpStatus || '连接错误'}`)
       }
     },
+    onError: (err) => toast.error('重放请求失败', err instanceof Error ? err.message : '请稍后重试'),
   })
 
   return (
@@ -927,6 +971,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                           {wh.enabled ? '运行中' : '已暂停'}
                         </Badge>
                         {wh.includeBody && <Badge variant="violet">含纯文本正文</Badge>}
+                        {wh.allowPrivate && <Badge variant="warning">允许内网目标</Badge>}
                       </div>
                       <p className="truncate font-mono text-xs text-indigo-600 dark:text-indigo-400">
                         {wh.targetUrl}
@@ -934,8 +979,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                       <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span className="inline-flex items-center gap-1">
                           <ShieldCheck className="h-3 w-3 text-emerald-500" />
-                          Secret: <code className="font-mono">{wh.secret.slice(0, 12)}••••</code>
-                          <CopyButton value={wh.secret} toastLabel="Webhook 签名密钥" iconOnly className="h-5 w-5" />
+                          Secret: <code className="font-mono">{wh.secretPreview || 'whsec_••••'}</code>
                         </span>
                         {wh.filterDomains.length > 0 && (
                           <span>域名: {wh.filterDomains.join(', ')}</span>
@@ -956,6 +1000,15 @@ export function IntegrationsPage({ username }: { username: string }) {
                       >
                         <Send className="h-3 w-3" />
                         测试推送
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        loading={rotateWebhookSecret.isPending}
+                        onClick={() => rotateWebhookSecret.mutate(wh.id)}
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        轮换密钥
                       </Button>
                       <Button
                         variant="outline"
@@ -1146,11 +1199,43 @@ export function IntegrationsPage({ username }: { username: string }) {
         editing={editingWebhook}
         domains={domainNames}
         username={username}
+        onSecretRevealed={(sub) => setRevealedWebhookSecret(sub)}
         onClose={() => {
           setWebhookDrawerOpen(false)
           setEditingWebhook(null)
         }}
       />
+
+      <Modal
+        open={!!revealedWebhookSecret}
+        onClose={() => setRevealedWebhookSecret(null)}
+        title="Webhook 签名密钥（仅展示这一次）"
+        size="md"
+        footer={
+          <Button size="sm" onClick={() => setRevealedWebhookSecret(null)}>
+            我已保存密钥
+          </Button>
+        }
+      >
+        {revealedWebhookSecret?.secret && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                密钥已使用 AES-256-GCM 加密存储，列表页仅展示脱敏预览。关闭窗口后如需重置请点击「轮换密钥」。
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-zinc-950 px-3.5 py-3 text-emerald-400 dark:border-white/[0.1]">
+              <code className="break-all font-mono text-xs">{revealedWebhookSecret.secret}</code>
+              <CopyButton
+                value={revealedWebhookSecret.secret}
+                toastLabel="Webhook 签名密钥"
+                className="shrink-0 bg-zinc-800 text-white hover:bg-zinc-700"
+              />
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <ConfirmDialog
         open={!!deleteKeyTarget}

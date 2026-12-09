@@ -290,13 +290,16 @@ export interface WebhookSubscription {
   id: string
   name: string
   targetUrl: string
-  secret: string
+  secret?: string
+  secretPreview?: string
+  hasSecret?: boolean
   events: string[]
   filterDomains: string[]
   filterMailboxes: string[]
   filterSender: string
   filterSubject: string
   includeBody: boolean
+  allowPrivate?: boolean
   enabled: boolean
   createdAt: string
   updatedAt: string
@@ -310,7 +313,7 @@ export interface WebhookDelivery {
   eventType: string
   mailboxId: string
   emailId: string
-  status: 'pending' | 'succeeded' | 'retrying' | 'failed' | string
+  status: 'pending' | 'delivering' | 'succeeded' | 'retrying' | 'failed' | string
   attempts: number
   maxAttempts: number
   nextRetryAt: string
