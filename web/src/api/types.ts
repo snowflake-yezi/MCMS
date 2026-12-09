@@ -490,3 +490,17 @@ export interface DeliveryEntry {
   errorMessage?: string
   hasAttachments: boolean
 }
+
+export interface IngressSettings {
+  mxHost: string
+  envMxHost: string
+  effectiveMxHost: string
+  ipMode: 'auto' | 'manual'
+  manualAddresses: string
+  envAddresses: string
+  detectedAddresses: string
+  detectedAt: string | null
+  effectiveAddresses: string
+  ipSource: 'manual' | 'detected' | 'env' | 'none'
+  updatedAt: string
+}

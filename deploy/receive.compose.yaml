@@ -55,6 +55,7 @@ services:
       MCMS_SECURE_COOKIES: 'true'
       MCMS_RECEIVE_CONFIG: /run/config/receive.json
       MCMS_DIRECTORY_CONFIG: /run/config/directory.json
+      MCMS_AUTO_DETECT_PUBLIC_IP: ${MCMS_AUTO_DETECT_PUBLIC_IP:-true}
       MCMS_DIRECTORY_JMAP_URL: https://${MCMS_MX_HOST:?required}/jmap/
       MCMS_MX_HOST: ${MCMS_MX_HOST:?required}
       MCMS_MX_ADDRESSES: ${MCMS_MX_ADDRESSES:-}

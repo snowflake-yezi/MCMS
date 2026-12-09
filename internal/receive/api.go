@@ -169,7 +169,7 @@ func (api *API) Register(router chi.Router) {
 				}
 				switch r.Method {
 				case "POST", "PUT", "PATCH", "DELETE":
-					if keys := r.Header.Values("X-MCMS-Session-Key"); keys != nil && (!ok || len(keys) != 1 || keys[0] != active.publicKey()) {
+					if keys := r.Header.Values("X-MCMS-Session-Key"); keys != nil && !isIngressMutation(r) && (!ok || len(keys) != 1 || keys[0] != active.publicKey()) {
 						answer(w, http.StatusConflict, map[string]string{"code": "session_changed", "error": "登录会话已变更，请重新确认当前账号"})
 						return
 					}

@@ -19,11 +19,13 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react'
+import { IngressModal } from './IngressModal'
 import { api } from '../api/client'
 import {
   domainEndpoint,
   domainPath,
   useDomainDNS,
+  useIngressSettings,
   useDomainMailboxes,
   useDomains,
   useMailboxes,
@@ -327,6 +329,7 @@ function DomainRegistrationModal({
 function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; username: string; superAdmin: boolean }) {
   const client = useQueryClient()
   const toast = useToast()
+  const ingress = useIngressSettings(username).data
   const dns = useDomainDNS(username, domain.id)
   const [rotateConfirm, setRotateConfirm] = useState(false)
   const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
@@ -386,6 +389,7 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
 
   return (
     <div className="space-y-5">
+      {ingress && <Badge variant="info">当前入口：{ingress.effectiveMxHost} → {ingress.effectiveAddresses || '未设置 IP'}（{({ detected: '自动探测', manual: '手动指定', env: '启动配置', none: '无地址' })[ingress.ipSource]}）</Badge>}
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -512,6 +516,7 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
                 const stateMeta = result ? checkStateMeta[result.status] : null
                 const hasIssue = result && result.status !== 'ok'
                 const rel = toRelativeHost(row.name, effectiveZone)
+                const shared = rel.external && (row.type === 'A' || row.type === 'AAAA')
                 const displayHost = hostMode === 'relative' ? rel.host : row.name
                 const mx = hostMode === 'relative' && row.type === 'MX' ? parseMXValue(row.value) : null
                 const copyValue = mx ? mx.target : row.value
@@ -522,8 +527,8 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
                     className="align-top transition-colors hover:bg-zinc-50/60 dark:hover:bg-white/[0.03]"
                   >
                     <td className="px-3.5 py-3">
-                      <Badge variant={purpose.variant}>{purpose.label}</Badge>
-                      {rel.external && <p>外部域记录（需在对应根域中配置）</p>}
+                      <Badge variant={purpose.variant}>{shared ? '邮局共享入口' : purpose.label}</Badge>
+                      {rel.external && !shared && <p>外部域记录（需在对应根域中配置）</p>}
                     </td>
                     <td className="px-3 py-3 font-mono text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
                       {row.type}
@@ -564,6 +569,9 @@ function DomainDNSTab({ domain, username, superAdmin }: { domain: Domain; userna
                           </Badge>
                         )}
                       </div>
+                      {shared && <p className="mt-2 text-xs text-zinc-500">{result?.status === 'ok'
+                        ? '共享入口已生效 · 所有新域名共用此服务器 IP，在对应根域配置一次即可，无需在当前域名重复添加'
+                        : '所有新域名共用的邮局服务器入口（需在对应根域配置一次）；' + (superAdmin ? '如需切换服务器 IP 可点击右上角「邮局入口设置」' : '如需切换服务器 IP，请联系超级管理员')}</p>}
                       {hasIssue && (result.detail || actual) && (
                         <div className="mt-2 rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
                           {result.detail && <p>{result.detail}</p>}
@@ -849,6 +857,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
   const [search, setSearch] = useState('')
   const [connectOpen, setConnectOpen] = useState(searchParams.has('add'))
   const [prefillDomain, setPrefillDomain] = useState('')
+  const [ingressOpen, setIngressOpen] = useState(false)
   const [regModalOpen, setRegModalOpen] = useState(false)
 
   const list = domainsQuery.data?.domains ?? []
@@ -919,6 +928,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                 删除域名
               </Button>
             )}
+            <Button variant="outline" size="sm" onClick={() => setIngressOpen(true)}><Settings className="h-3.5 w-3.5" />邮局入口设置</Button>
             <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
               <Search className="h-3.5 w-3.5" />
               查域名注册
@@ -1126,6 +1136,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
 
       <ConfirmDialog open={!!deleteTarget && superAdmin} title="删除域名" description={`确认删除空域名 ${deleteTarget?.name ?? ''}？`} onClose={() => setDeleteTarget(null)} onConfirm={() => deleteTarget && removeDomain.mutate(deleteTarget.id)} danger loading={removeDomain.isPending} />
       {/* Modals */}
+      {superAdmin && ingressOpen && <IngressModal username={username} onClose={() => setIngressOpen(false)} />}
       <ConnectDomainModal
         key={`${connectOpen}-${prefillDomain}`}
         open={superAdmin && connectOpen}

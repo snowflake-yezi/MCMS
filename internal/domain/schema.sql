@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS mcms_managed_domain (
     health text NOT NULL DEFAULT 'unchecked',
     checked_at timestamptz
 );
+ALTER TABLE mcms_managed_domain ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS mcms_managed_mailbox (
     address text PRIMARY KEY,
     domain_id text NOT NULL REFERENCES mcms_managed_domain(id) ON DELETE CASCADE,
@@ -81,3 +82,14 @@ BEGIN
     RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER mcms_static_draft_cleanup AFTER DELETE OR UPDATE OF mailbox_uid ON mcms_static_mailbox FOR EACH ROW EXECUTE FUNCTION mcms_clear_static_drafts();
+
+CREATE TABLE IF NOT EXISTS mcms_ingress_settings (
+    id integer PRIMARY KEY CHECK (id = 1),
+    mx_host text NOT NULL DEFAULT '',
+    ip_mode text NOT NULL DEFAULT 'auto' CHECK (ip_mode IN ('auto', 'manual')),
+    manual_addresses text NOT NULL DEFAULT '',
+    detected_addresses text NOT NULL DEFAULT '',
+    detected_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO mcms_ingress_settings (id) VALUES (1) ON CONFLICT DO NOTHING;

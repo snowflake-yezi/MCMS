@@ -92,6 +92,8 @@ certbot renew --cert-name mcms-receive --dry-run
 
 `stalwart-admin.json` 和 `web-login.txt` 仅供主机管理员读取。`receive.json` 供 MCMS 以 UID 65532 读取，其中 `users[].mailboxes` 列出成员可访问的邮箱。调整授权后，重启 `mcms` 服务重新加载配置。
 
+单机 receive Compose 默认设置 `MCMS_AUTO_DETECT_PUBLIC_IP=true`，在自动模式下启动时探测并保存本机公网 IP。多副本或应用与 SMTP 分离部署应在 `runtime.env` 设置 `MCMS_AUTO_DETECT_PUBLIC_IP=false`，并配置实际 SMTP 入口地址。
+
 「邮箱账号」和「域名池」使用 `directory.json` 中独立的 Stalwart 服务身份，文件属主为 UID 65532，权限为 `0400`。新建邮箱的独立密码交由 Stalwart 处理。MCMS 通过 Stalwart 的 `impersonate` 权限读取受管邮箱，这项权限可以代管其他账号，应按高权限服务凭据保护。目录中的邮箱与域名可通过「同步域名和邮箱」恢复。更改部署主机时同步调整 `MCMS_MX_HOST`、`MCMS_MX_ADDRESSES`、内部 JMAP 地址和 TLS 域名。
 
 域名暂停通过 Stalwart 的 SMTP 收件人检查生效。先等待 `up -d --wait` 成功，再运行 `provision-pause.py`。内置 `mcms healthcheck` 在迁移和重加密完成后访问 `/api/v1/status`，PostgreSQL 与 Stalwart 就绪时返回 HTTP 200。安装脚本为 Stalwart 配置独立的只读数据库身份并热加载规则。此后每个收件地址都会读取当前的域名状态。暂停的域名返回 `451`，让发送方稍后重试，已有邮件继续保留。点「启用域名」后，下一次投递即可恢复。若 Stalwart 暂时连不上 PostgreSQL，受管域名的来信也会暂缓，等待发送方重试。

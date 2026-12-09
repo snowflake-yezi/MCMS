@@ -8,6 +8,7 @@ import type {
   AuditEntry,
   DNSView,
   DiagnosticsReport,
+  IngressSettings,
   Domain,
   DomainRelayRoute,
   MailRule,
@@ -60,6 +61,15 @@ export function useOverview(username: string, enabled = true) {
     retry: false,
     refetchInterval: 15_000,
     queryFn: ({ signal }) => api<OverviewData>('/api/v1/admin/overview', 'GET', undefined, signal),
+  })
+}
+
+export const ingressEndpoint = '/api/v1/admin/ingress'
+
+export function useIngressSettings(username: string, enabled = true) {
+  return useQuery({
+    queryKey: ['ingress', username], enabled, retry: false,
+    queryFn: ({ signal }) => api<IngressSettings>(ingressEndpoint, 'GET', undefined, signal),
   })
 }
 

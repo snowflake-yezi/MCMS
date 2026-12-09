@@ -319,6 +319,9 @@ func (api *API) registerAdmin(root chi.Router) {
 	}
 	router := super.With(directoryReady)
 	scoped := root.With(api.requireDomainOrSuperAdmin, directoryReady)
+	scoped.Get("/ingress", api.getIngressSettings)
+	router.Put("/ingress", api.mutateIngress)
+	router.Post("/ingress/detect", api.mutateIngress)
 	scoped.Get("/overview", api.overview)
 	scoped.Get("/domains", api.domains)
 	router.Post("/domains", api.domains)
@@ -352,9 +355,78 @@ func (api *API) registerAdmin(root chi.Router) {
 	api.registerOpsAdmin(router, scoped)
 }
 
+func (api *API) getIngressSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := api.Directory.IngressSettings(r.Context())
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	if adminSession(r).role() == auth.DomainAdmin {
+		answer(w, 200, map[string]any{"effectiveMxHost": settings.EffectiveMXHost, "effectiveAddresses": settings.EffectiveAddresses, "ipSource": settings.IPSource, "updatedAt": settings.UpdatedAt})
+		return
+	}
+	answer(w, 200, settings)
+}
+
+// These routes enforce a mandatory session key inside the audited handler.
+func isIngressMutation(r *http.Request) bool {
+	return r.Method == http.MethodPut && r.URL.Path == "/api/v1/admin/ingress" || r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/ingress/detect"
+}
+func (api *API) mutateIngress(w http.ResponseWriter, r *http.Request) {
+	action, summary := "ingress.update", "更新邮局入口设置"
+	if r.Method == http.MethodPost {
+		action, summary = "ingress.detect_ip", "重新探测服务器公网 IP"
+	}
+	status, reason, host := "error", "invalid_request", ""
+	defer func() {
+		var metadata map[string]any
+		if status == "error" {
+			metadata = map[string]any{"reason": reason}
+		}
+		auditCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+		defer cancel()
+		api.audit(r.WithContext(auditCtx), "", "admin", action, "ingress", host, summary, status, metadata)
+	}()
+	keys := r.Header.Values("X-MCMS-Session-Key")
+	if len(keys) != 1 || keys[0] == "" || keys[0] != adminSession(r).publicKey() {
+		reason = "session_changed"
+		answer(w, 409, map[string]string{"error": "登录会话已变更，请刷新后重试", "code": reason})
+		return
+	}
+	var settings domain.IngressSettings
+	var err error
+	if r.Method == http.MethodPut {
+		var input domain.UpdateIngressInput
+		if !readJSON(w, r, &input) {
+			return
+		}
+		settings, err = api.Directory.UpdateIngressSettings(r.Context(), input)
+	} else {
+		if r.ContentLength != 0 && !readJSON(w, r, &struct{}{}) {
+			return
+		}
+		settings, err = api.Directory.RefreshDetectedIPs(r.Context())
+	}
+	if err != nil {
+		code, msg := directoryFailure(err)
+		switch {
+		case errors.Is(err, domain.ErrDetection):
+			reason = "detection_failed"
+		case code == 409:
+			reason = "settings_changed"
+		case code != 400:
+			code, msg, reason = 500, "无法读写邮局入口设置", "database_error"
+		}
+		fail(w, code, msg)
+		return
+	}
+	status, host = "ok", settings.EffectiveMXHost
+	answer(w, 200, settings)
+}
+
 func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	domainList, err := api.Directory.List(ctx)
+	domainList, settings, err := api.Directory.OverviewSnapshot(ctx)
 	if err != nil {
 		directoryError(w, err)
 		return
@@ -444,7 +516,7 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	answer(w, 200, map[string]any{
-		"mxHost":     api.Directory.MXHost(),
+		"mxHost": settings.EffectiveMXHost, "mxAddresses": settings.EffectiveAddresses,
 		"serverTime": time.Now().UTC(),
 		"domains": map[string]int{
 			"total":        len(domainList),
@@ -492,7 +564,9 @@ func directoryFailure(err error) (int, string) {
 		return 502, domain.ErrAliasRollback.Error()
 	case errors.Is(err, domain.ErrForbiddenDomain):
 		return 403, err.Error()
-	case errors.Is(err, domain.ErrInvalidAlias):
+	case errors.Is(err, domain.ErrDetection):
+		return 502, domain.ErrDetection.Error()
+	case errors.Is(err, domain.ErrIPMode), errors.Is(err, domain.ErrAddress), errors.Is(err, domain.ErrInvalidAlias):
 		return 400, err.Error()
 	case errors.Is(err, domaincore.ErrNotFound):
 		return 404, "找不到所选域名或邮箱，请刷新域名池"

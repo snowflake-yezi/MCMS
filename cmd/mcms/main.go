@@ -186,6 +186,19 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		if os.Getenv("MCMS_AUTO_DETECT_PUBLIC_IP") == "true" {
+			go func() {
+				bg, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				settings, err := receiver.Directory.IngressSettings(bg)
+				if err == nil && settings.IPMode == "auto" {
+					_, err = receiver.Directory.RefreshDetectedIPs(bg)
+				}
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("could not refresh public ingress IPs", "error", err)
+				}
+			}()
+		}
 		receiver.Registry = domain.NewRegistry()
 		go func() {
 			if err := receiver.Directory.Reconcile(ctx); err != nil && ctx.Err() == nil {

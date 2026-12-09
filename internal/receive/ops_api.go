@@ -603,11 +603,16 @@ func (api *API) adminDiagnostics(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	mxHost := ""
+	mxHost, addresses := "", api.MXAddresses
 	if api.Directory != nil {
-		mxHost = api.Directory.MXHost()
+		settings, err := api.Directory.IngressSettings(r.Context())
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
+		mxHost, addresses = settings.EffectiveMXHost, settings.EffectiveAddresses
 	}
-	report := ops.RunDiagnostics(r.Context(), mxHost, api.MXAddresses, api.StalwartHost, api.PGHost, pgSize, totalUsed, totalQuota, api.Ops.StartedAt())
+	report := ops.RunDiagnostics(r.Context(), mxHost, addresses, api.StalwartHost, api.PGHost, pgSize, totalUsed, totalQuota, api.Ops.StartedAt())
 	if r.Method == http.MethodPost {
 		api.audit(r, "", "admin", "diagnostics.run", "server", mxHost, "执行邮局 DNSBL / TLS / 端口全面体检", "ok", nil)
 	}

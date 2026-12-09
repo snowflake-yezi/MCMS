@@ -25,6 +25,7 @@ services:
     build:
       context: ..
     environment:
+      MCMS_AUTO_DETECT_PUBLIC_IP: ${MCMS_AUTO_DETECT_PUBLIC_IP:-false}
       MCMS_TRUSTED_PROXIES: ${MCMS_TRUSTED_PROXIES:-caddy}
       MCMS_ALLOW_LEGACY_SENT_SCRUB: ${MCMS_ALLOW_LEGACY_SENT_SCRUB:-false}
       MCMS_PUBLIC_IMAP_HOST: ${MCMS_PUBLIC_IMAP_HOST:-}

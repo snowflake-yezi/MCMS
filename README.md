@@ -90,6 +90,7 @@ go run ./cmd/mcms
 | `MCMS_SECRETS_KEY_FILE` | 未提供主密钥时读取此文件，否则回退到 `MCMS_RECEIVE_CONFIG` 同目录的 `secrets.key`。文件缺失时会尝试创建，需可写的持久目录。无密钥、无文件路径且无收件配置时，旧明文库只记录告警，已加密库会拒绝启动。 |
 | `MCMS_RECEIVE_CONFIG`、`MCMS_DIRECTORY_CONFIG` | 分别指定收件账号 JSON 和 Stalwart 目录服务身份 JSON。目录服务需要已启用收件配置。 |
 | `MCMS_DIRECTORY_JMAP_URL`、`MCMS_JMAP_SESSION_URL` | 分别指定目录管理 JMAP 端点和邮箱 JMAP 会话发现地址。 |
+| `MCMS_AUTO_DETECT_PUBLIC_IP` | 设为 `true` 时，自动模式会在启动时探测公网 IP 并写入共享入口设置。单机 receive Compose 默认开启，独立运行默认关闭。多副本或 SMTP 分离部署请设为 `false`。 |
 | `MCMS_MX_HOST`、`MCMS_MX_ADDRESSES` | MX 主机名，以及用于推荐 A/AAAA 记录的逗号分隔 IP 地址。 |
 | `MCMS_STALWART_HEALTH_URL` | 状态检查请求的 Stalwart 健康端点。 |
 

@@ -1,17 +1,20 @@
 package receive
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"mcms/internal/auth"
+	"mcms/internal/domain"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
 )
@@ -37,10 +40,13 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 		return r
 	}
 	router := restart()
-	request := func(cookie *http.Cookie, method, path, body string, status int) *httptest.ResponseRecorder {
+	request := func(cookie *http.Cookie, method, path, body string, status int, keys ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		for _, key := range keys {
+			req.Header.Add("X-MCMS-Session-Key", key)
+		}
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}
@@ -102,6 +108,71 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 	adminID := create(`{"username":"scoped","password":"domain-password","role":"domain_admin","domainGrants":["allowed.test"]}`)
 	admin := login("scoped", "domain-password")
 	router = restart()
+	t.Run("dynamic ingress", func(t *testing.T) {
+		const path = "/admin/ingress"
+		var scoped map[string]any
+		if err := json.Unmarshal(request(admin, "GET", path, "", 200).Body.Bytes(), &scoped); err != nil || len(scoped) != 4 {
+			t.Fatal(scoped, err)
+		}
+		for _, field := range []string{"effectiveMxHost", "effectiveAddresses", "ipSource", "updatedAt"} {
+			if _, ok := scoped[field]; !ok {
+				t.Fatal(field, scoped)
+			}
+		}
+		key := auth.TokenHash("session:" + auth.TokenHash(super.Value))
+		for method, endpoint := range map[string]string{"PUT": path, "POST": path + "/detect"} {
+			for _, keys := range [][]string{nil, {"wrong"}} {
+				w := request(super, method, endpoint, "{}", 409, keys...)
+				if !strings.Contains(w.Body.String(), `"code":"session_changed"`) {
+					t.Fatal(w.Body.String())
+				}
+			}
+		}
+		request(super, "GET", path, "", 200)
+		request(admin, "PUT", path, "{}", 403)
+		request(admin, "POST", path+"/detect", "{}", 403)
+		for _, body := range []string{`{"ipMode":"manual","manualAddresses":"8.8.8.8,bad"}`, `{"ipMode":"manual","manualAddresses":"fe80::1%eth0"}`, `{"mxHost":"not/valid","ipMode":"auto"}`, `{"ipMode":"invalid"}`, `{"unknown":1,"ipMode":"auto"}`} {
+			request(super, "PUT", path, body, 400, key)
+		}
+		for _, address := range []string{"", ", ,", "0.0.0.0", "::", "224.0.0.1", "255.255.255.255", "127.0.0.1", "fe80::1%eth0"} {
+			request(super, "PUT", path, `{"ipMode":"manual","manualAddresses":"`+address+`"}`, 400, key)
+		}
+		request(super, "PUT", path, `{"ipMode":"manual","mxHost":"mx.ingress.test","manualAddresses":"8.8.8.8"}`, 200, key)
+		request(super, "PUT", path, `{"ipMode":"auto","expectedUpdatedAt":"2000-01-01T00:00:00Z"}`, 409, key)
+		dir.IPDetector = func(context.Context) domain.IPProbe { return domain.IPProbe{} }
+		request(super, "POST", path+"/detect", "{}", 502, key)
+		dir.IPDetector = func(context.Context) domain.IPProbe {
+			return domain.IPProbe{Addresses: []netip.Addr{netip.MustParseAddr("9.9.9.9")}}
+		}
+		request(super, "POST", path+"/detect", "{}", 200, key)
+		for _, id := range []string{"dom_allowed", "dom_forbidden"} {
+			w := request(super, "GET", "/admin/domains/"+id+"/dns", "", 200)
+			if !strings.Contains(w.Body.String(), `"value":"8.8.8.8"`) || !strings.Contains(w.Body.String(), `"value":"10 mx.ingress.test."`) {
+				t.Fatal(w.Body.String())
+			}
+		}
+		// Make only the ingress store unavailable, leaving the audit store writable.
+		if _, err := pool.Exec(ctx, `ALTER TABLE mcms_ingress_settings RENAME TO unavailable_ingress`); err != nil {
+			t.Fatal(err)
+		}
+		request(super, "PUT", path, `{"ipMode":"auto"}`, 500, key)
+		request(super, "POST", path+"/detect", "{}", 500, key)
+		if _, err := pool.Exec(ctx, `ALTER TABLE unavailable_ingress RENAME TO mcms_ingress_settings`); err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range [][2]string{{"ingress.update", "database_error"}, {"ingress.detect_ip", "database_error"}, {"ingress.update", "invalid_request"}, {"ingress.detect_ip", "detection_failed"}, {"ingress.update", "settings_changed"}, {"ingress.update", "session_changed"}, {"ingress.detect_ip", "session_changed"}} {
+			var count int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_audit_log WHERE action=$1 AND actor='bootstrap' AND ip_address='192.0.2.1' AND status='error' AND metadata->>'reason'=$2`, check[0], check[1]).Scan(&count); err != nil || count == 0 || check[1] == "session_changed" && count != 2 {
+				t.Fatal(check, count, err)
+			}
+		}
+		for _, action := range []string{"ingress.update", "ingress.detect_ip"} {
+			var ok bool
+			if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mcms_audit_log WHERE action=$1 AND resource_id='mx.ingress.test')`, action).Scan(&ok); err != nil || !ok {
+				t.Fatal(action, err)
+			}
+		}
+	})
 	info := request(admin, "GET", "/session", "", 200)
 	if !strings.Contains(info.Body.String(), `"admin":false`) || !strings.Contains(info.Body.String(), `"domainAdmin":true`) {
 		t.Fatal(info.Body.String())

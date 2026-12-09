@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
 	"time"
 	"unicode/utf8"
 
@@ -104,6 +105,9 @@ type Directory struct {
 	pool          *pgxpool.Pool
 	core          *domaincore.Client
 	mx, addresses string
+	IPDetector    IPDetector
+	cacheMu       sync.Mutex
+	effective     IngressSettings
 	excluded      map[string]bool
 	changed       func(map[string]MailboxRecord)
 	write         sync.Mutex
@@ -113,14 +117,17 @@ func NewDirectory(ctx context.Context, pool *pgxpool.Pool, core *domaincore.Clie
 	if err := Migrate(ctx, pool); err != nil {
 		return nil, err
 	}
-	directory := &Directory{pool: pool, core: core, mx: mx, addresses: addresses, excluded: map[string]bool{strings.ToLower(serviceUser): true}, changed: changed}
+	directory := &Directory{pool: pool, core: core, IPDetector: DetectPublicIPs, mx: mx, addresses: addresses, excluded: map[string]bool{strings.ToLower(serviceUser): true}, changed: changed}
 	for _, mailbox := range excluded {
 		directory.excluded[strings.ToLower(mailbox)] = true
+	}
+	if _, err := directory.changeIngress(ctx, nil); err != nil {
+		return nil, err
 	}
 	return directory, directory.notify(ctx)
 }
 
-func (directory *Directory) persist(ctx context.Context, tx pgx.Tx, item domaincore.Domain) error {
+func (directory *Directory) persist(ctx context.Context, tx pgx.Tx, item domaincore.Domain, startedAt *time.Time) error {
 	keys := make([]Record, 0, len(item.Records))
 	for _, record := range item.Records {
 		if strings.EqualFold(record.Type, "TXT") && strings.Contains(strings.ToLower(record.Name), "._domainkey") {
@@ -128,21 +135,30 @@ func (directory *Directory) persist(ctx context.Context, tx pgx.Tx, item domainc
 		}
 	}
 	slices.SortFunc(keys, func(first, second Record) int { return strings.Compare(first.Name, second.Name) })
-	records, err := json.Marshal(Recommend(item.Name, directory.mx, directory.addresses, keys))
+	settings, err := directory.readIngress(ctx, tx, "FOR SHARE")
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO mcms_managed_domain AS old (id,name,enabled,catch_all,dkim_count,records) VALUES ($1,$2,$3,$4,$5,$6::jsonb)
-	ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,catch_all=excluded.catch_all,dkim_count=excluded.dkim_count,records=excluded.records,
+	records, err := json.Marshal(Recommend(item.Name, settings.EffectiveMXHost, settings.EffectiveAddresses, keys))
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO mcms_managed_domain AS old (id,name,enabled,catch_all,dkim_count,records,updated_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,clock_timestamp())
+	ON CONFLICT(id) DO UPDATE SET updated_at=clock_timestamp(),name=excluded.name,enabled=excluded.enabled,catch_all=excluded.catch_all,dkim_count=excluded.dkim_count,records=excluded.records,
 	checks=CASE WHEN old.records=excluded.records THEN old.checks ELSE '[]'::jsonb END,
 	health=CASE WHEN old.records=excluded.records THEN old.health ELSE 'unchecked' END,
-	checked_at=CASE WHEN old.records=excluded.records THEN old.checked_at END`, item.ID, item.Name, item.Enabled, item.CatchAll, len(keys), records)
+	checked_at=CASE WHEN old.records=excluded.records THEN old.checked_at END
+ WHERE $7::timestamptz IS NULL OR old.updated_at < $7`, item.ID, item.Name, item.Enabled, item.CatchAll, len(keys), records, startedAt)
 	return err
 }
 
 func (directory *Directory) Reconcile(ctx context.Context) error {
 	directory.write.Lock()
 	defer directory.write.Unlock()
+	var startedAt time.Time
+	if err := directory.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&startedAt); err != nil {
+		return err
+	}
 	domains, err := directory.core.List(ctx)
 	if err != nil {
 		return err
@@ -170,6 +186,10 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 		}
 	}
 	err = pgx.BeginFunc(ctx, directory.pool, func(tx pgx.Tx) error {
+		// Acquire the ingress lock before deleting or locking any domain rows.
+		if _, err := directory.readIngress(ctx, tx, "FOR SHARE"); err != nil {
+			return err
+		}
 		// Keep the comparison and the subsequent upserts atomic across directory instances.
 		if _, err := tx.Exec(ctx, `LOCK TABLE mcms_managed_mailbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return err
@@ -185,11 +205,11 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 		if err := ClearMailboxIndex(ctx, tx, obsolete); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM mcms_managed_domain WHERE NOT (id=ANY($1::text[]))`, ids); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM mcms_managed_domain WHERE updated_at < $2 AND NOT (id=ANY($1::text[]))`, ids, startedAt); err != nil {
 			return err
 		}
 		for _, item := range domains {
-			if err := directory.persist(ctx, tx, item); err != nil {
+			if err := directory.persist(ctx, tx, item, &startedAt); err != nil {
 				return err
 			}
 			addresses := make([]string, 0, len(accounts[item.ID]))
@@ -258,7 +278,14 @@ func (directory *Directory) notify(ctx context.Context) error {
 }
 
 func (directory *Directory) MXHost() string {
-	return directory.mx
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if settings, err := directory.IngressSettings(ctx); err == nil {
+		return settings.EffectiveMXHost
+	}
+	directory.cacheMu.Lock()
+	defer directory.cacheMu.Unlock()
+	return directory.effective.EffectiveMXHost
 }
 
 const entrySelect = `SELECT d.id, d.name, d.enabled, d.catch_all, d.dkim_count, COALESCE(m.cnt, 0)::int, d.checked_at, d.health
@@ -266,7 +293,28 @@ const entrySelect = `SELECT d.id, d.name, d.enabled, d.catch_all, d.dkim_count, 
 	LEFT JOIN (SELECT domain_id, COUNT(*) AS cnt FROM mcms_managed_mailbox GROUP BY domain_id) m ON m.domain_id = d.id`
 
 func (directory *Directory) List(ctx context.Context) ([]Entry, error) {
-	rows, err := directory.pool.Query(ctx, entrySelect+` ORDER BY d.name`)
+	return listEntries(ctx, directory.pool)
+}
+
+func (d *Directory) OverviewSnapshot(ctx context.Context) ([]Entry, IngressSettings, error) {
+	var entries []Entry
+	var settings IngressSettings
+	err := pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		entries, err = listEntries(ctx, tx)
+		if err != nil {
+			return err
+		}
+		settings, err = d.readIngress(ctx, tx, "")
+		return err
+	})
+	return entries, settings, err
+}
+
+func listEntries(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) ([]Entry, error) {
+	rows, err := q.Query(ctx, entrySelect+` ORDER BY d.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +331,7 @@ func (directory *Directory) Entry(ctx context.Context, id string) (Entry, error)
 }
 
 func (directory *Directory) save(ctx context.Context, item domaincore.Domain) (Entry, error) {
-	err := pgx.BeginFunc(ctx, directory.pool, func(tx pgx.Tx) error { return directory.persist(ctx, tx, item) })
+	err := pgx.BeginFunc(ctx, directory.pool, func(tx pgx.Tx) error { return directory.persist(ctx, tx, item, nil) })
 	if err != nil {
 		return Entry{}, err
 	}
@@ -941,11 +989,25 @@ func ClearMailboxIndex(ctx context.Context, tx pgx.Tx, addresses []string) error
 
 func (directory *Directory) DNS(ctx context.Context, id string, check bool) (DNSView, error) {
 	var view DNSView
-	err := directory.pool.QueryRow(ctx, `SELECT records,checks,checked_at FROM mcms_managed_domain WHERE id=$1`, id).Scan(&view.Records, &view.Checks, &view.CheckedAt)
+	var name string
+	var stored []Record
+	err := directory.pool.QueryRow(ctx, `SELECT name,records,checks,checked_at FROM mcms_managed_domain WHERE id=$1`, id).Scan(&name, &stored, &view.Checks, &view.CheckedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return view, domaincore.ErrNotFound
 	}
-	if err != nil || !check {
+	if err != nil {
+		return view, err
+	}
+	settings, err := directory.IngressSettings(ctx)
+	if err != nil {
+		return view, err
+	}
+	view.Records = settings.recommend(name, stored)
+	if !slices.Equal(stored, view.Records) {
+		view.Checks = []Check{}
+		view.CheckedAt = nil
+	}
+	if !check {
 		return view, err
 	}
 	view.Checks = CheckDNS(ctx, view.Records)
@@ -956,7 +1018,7 @@ func (directory *Directory) DNS(ctx context.Context, id string, check bool) (DNS
 			break
 		}
 	}
-	err = directory.pool.QueryRow(ctx, `UPDATE mcms_managed_domain SET checks=$1,health=$2,checked_at=now() WHERE id=$3 AND records=$4::jsonb RETURNING checked_at`, view.Checks, health, id, view.Records).Scan(&view.CheckedAt)
+	err = directory.pool.QueryRow(ctx, `UPDATE mcms_managed_domain SET checks=$1,health=$2,checked_at=now(),records=$5::jsonb WHERE id=$3 AND records=$4::jsonb RETURNING checked_at`, view.Checks, health, id, stored, view.Records).Scan(&view.CheckedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return view, ErrChanged
 	}
