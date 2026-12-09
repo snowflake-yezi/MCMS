@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS mcms_sent_message (
     sent_at timestamptz NOT NULL DEFAULT now(),
     deleted_at timestamptz
 );
+ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS pending_until timestamptz;
+CREATE INDEX IF NOT EXISTS mcms_sent_pending_until_idx ON mcms_sent_message(pending_until) WHERE status='pending';
 ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
 ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deliveries jsonb NOT NULL DEFAULT '[]';

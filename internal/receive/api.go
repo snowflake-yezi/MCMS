@@ -24,7 +24,7 @@ import (
 	"mcms/internal/integration"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
-	"net"
+	"net/netip"
 )
 
 type session struct {
@@ -37,30 +37,36 @@ type session struct {
 func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
 
 type API struct {
-	BulkTimeout               time.Duration
-	Auth                      *auth.Store
-	openRates                 openRateLimiter
-	OpenReadRPM, OpenWriteRPM int
-	sends                     sendLimiter
-	Config                    receiveconfig.Config
-	Store                     *inbox.Store
-	Clients                   map[string]clientEntry
-	Directory                 *domain.Directory
-	Registry                  *domain.Registry
-	Integrations              *integration.Store
-	Ops                       *ops.Store
-	MXAddresses               string
-	StalwartHost              string
-	PGHost                    string
-	JMAPURL                   string
-	boxesMutex                sync.RWMutex
-	Secure                    bool
-	mutex                     sync.Mutex
-	sessions                  map[[32]byte]session
-	loginSlots                chan struct{}
-	failures                  map[string]failureWindow
-	sweep                     time.Time
-	refreshStatic             func(context.Context) error
+	TrustedProxies                                            []netip.Prefix
+	TrustedProxyHosts                                         []string
+	LookupIP                                                  func(context.Context, string, string) ([]netip.Addr, error)
+	proxyCache                                                proxyCache
+	PublicIMAPHost, PublicSMTPHost, PublicJMAPURL             string
+	PublicIMAPPort, PublicSMTPSSLPort, PublicSMTPStartTLSPort int
+	BulkTimeout                                               time.Duration
+	Auth                                                      *auth.Store
+	openRates                                                 openRateLimiter
+	OpenReadRPM, OpenWriteRPM                                 int
+	sends                                                     sendLimiter
+	Config                                                    receiveconfig.Config
+	Store                                                     *inbox.Store
+	Clients                                                   map[string]clientEntry
+	Directory                                                 *domain.Directory
+	Registry                                                  *domain.Registry
+	Integrations                                              *integration.Store
+	Ops                                                       *ops.Store
+	MXAddresses                                               string
+	StalwartHost                                              string
+	PGHost                                                    string
+	JMAPURL                                                   string
+	boxesMutex                                                sync.RWMutex
+	Secure                                                    bool
+	mutex                                                     sync.Mutex
+	sessions                                                  map[[32]byte]session
+	loginSlots                                                chan struct{}
+	failures                                                  map[string]failureWindow
+	sweep                                                     time.Time
+	refreshStatic                                             func(context.Context) error
 }
 
 func answer(w http.ResponseWriter, status int, body any) {
@@ -138,6 +144,9 @@ func (api *API) loadSession(r *http.Request) (session, bool) {
 	return saved, true
 }
 func (api *API) Register(router chi.Router) {
+	if len(api.TrustedProxyHosts) > 0 {
+		api.refreshProxyHosts()
+	}
 	api.mutex.Lock()
 	api.sessions = make(map[[32]byte]session)
 	api.mutex.Unlock()
@@ -234,12 +243,41 @@ type failureWindow struct {
 	end   time.Time
 }
 
-func authKeys(r *http.Request, name string) [2]string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+func (api *API) clientIP(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	ip := peer.Addr()
 	if err != nil {
-		ip = r.RemoteAddr
+		ip, err = netip.ParseAddr(r.RemoteAddr)
+		if err != nil {
+			return r.RemoteAddr
+		}
 	}
-	return [2]string{"ip:" + ip, "account:" + strings.ToLower(strings.TrimSpace(name))}
+	ip = ip.Unmap()
+	if !api.trusted(ip) {
+		return ip.String()
+	}
+	if raw := r.Header.Get("X-Real-IP"); raw != "" {
+		if real, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && real.Zone() == "" {
+			return real.Unmap().String()
+		}
+		return ip.String()
+	}
+	chain := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for _, raw := range slices.Backward(chain) {
+		forwarded, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || forwarded.Zone() != "" {
+			continue
+		}
+		ip = forwarded.Unmap()
+		if !api.trusted(ip) {
+			break
+		}
+	}
+	return ip.String()
+}
+
+func (api *API) authKeys(r *http.Request, name string) [2]string {
+	return [2]string{"ip:" + api.clientIP(r), "account:" + strings.ToLower(strings.TrimSpace(name))}
 }
 func (api *API) authFailure(r *http.Request, name string) {
 	api.mutex.Lock()
@@ -248,7 +286,7 @@ func (api *API) authFailure(r *http.Request, name string) {
 	if api.failures == nil {
 		api.failures = map[string]failureWindow{}
 	}
-	for _, key := range authKeys(r, name) {
+	for _, key := range api.authKeys(r, name) {
 		v, ok := api.failures[key]
 		if !ok && len(api.failures) >= 16384 {
 			continue
@@ -268,7 +306,7 @@ func (api *API) admitAuth(w http.ResponseWriter, r *http.Request, name string) b
 		api.sweep = now.Add(time.Minute)
 	}
 	limited := false
-	for _, k := range authKeys(r, name) {
+	for _, k := range api.authKeys(r, name) {
 		v, ok := api.failures[k]
 		limited = limited || !ok && len(api.failures) >= 16384 || v.count >= 30 && now.Before(v.end)
 	}

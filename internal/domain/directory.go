@@ -15,9 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcms/internal/domaincore"
+	"os"
 )
 
 //go:embed schema.sql
@@ -25,10 +25,16 @@ var directorySchema string
 
 // Migrate initializes the directory tables used for outbound ownership checks too.
 func Migrate(ctx context.Context, db interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Begin(context.Context) (pgx.Tx, error)
 }) error {
-	_, err := db.Exec(ctx, directorySchema)
-	return err
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		allow := os.Getenv("MCMS_ALLOW_LEGACY_SENT_SCRUB") == "true"
+		if _, err := tx.Exec(ctx, `SELECT set_config('mcms.allow_legacy_sent_scrub', $1, true)`, fmt.Sprint(allow)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, directorySchema)
+		return err
+	})
 }
 
 var ErrForbiddenDomain = errors.New("此 API 密钥未授权操作该别名域名")

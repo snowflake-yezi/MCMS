@@ -52,12 +52,15 @@ with Path('/opt/mcms/shared/runtime.env').open('x') as env:
         env.write(f'{name}={os.environ[name]}\n')
     env.write('MCMS_IMAGE=mcms-receive:domain-v1\n')
     env.write('MCMS_DB_PASSWORD=' + secrets.token_hex(32) + '\n')
+    env.write('MCMS_SECRETS_KEY=' + secrets.token_hex(32) + '\n')
     env.write('STALWART_RECOVERY_ADMIN=recovery:' + secrets.token_hex(32) + '\n')
 PY
 docker run --rm --user 0:0 -v "$shared:/setup" mcms-receive:domain-v1 init-receive /setup "inbox@$MCMS_MAIL_DOMAIN"
 chown 65532:65532 "$shared/receive.json"
 chmod 0400 "$shared/receive.json"
 ```
+
+在 `up -d` 前确保 `/opt/mcms/shared/runtime.env` 已包含上一步生成的 `MCMS_SECRETS_KEY=<64 位十六进制数>`，并私密备份。收件编排只读挂载两个 JSON 文件。若没有主密钥，MCMS 会尝试在 `/run/config` 创建 `secrets.key`，UID 65532 无写权限，启动会报错退出。
 
 3. 准备同时覆盖 Web 和 MX 名称的公信证书。已有证书位于 `/etc/letsencrypt/live/mcms-receive/`。空白主机首次签发时可临时用 Caddy 提供 HTTP-01 验证，Certbot 会保存后续续期使用的 webroot `/opt/mcms/shared/acme`。已有这组有效证书时直接复制证书即可。
 
@@ -91,11 +94,48 @@ certbot renew --cert-name mcms-receive --dry-run
 
 「邮箱账号」和「域名池」使用 `directory.json` 中独立的 Stalwart 服务身份，文件属主为 UID 65532，权限为 `0400`。新建邮箱的独立密码交由 Stalwart 处理。MCMS 通过 Stalwart 的 `impersonate` 权限读取受管邮箱，这项权限可以代管其他账号，应按高权限服务凭据保护。目录中的邮箱与域名可通过「同步域名和邮箱」恢复。更改部署主机时同步调整 `MCMS_MX_HOST`、`MCMS_MX_ADDRESSES`、内部 JMAP 地址和 TLS 域名。
 
-域名暂停通过 Stalwart 的 SMTP 收件人检查生效。安装 `provision-pause.py` 前，先启动 MCMS 以完成数据库初始化。安装脚本为 Stalwart 配置独立的只读数据库身份并热加载规则。此后每个收件地址都会读取当前的域名状态。暂停的域名返回 `451`，让发送方稍后重试，已有邮件继续保留。点「启用域名」后，下一次投递即可恢复。若 Stalwart 暂时连不上 PostgreSQL，受管域名的来信也会暂缓，等待发送方重试。
+域名暂停通过 Stalwart 的 SMTP 收件人检查生效。先等待 `up -d --wait` 成功，再运行 `provision-pause.py`。内置 `mcms healthcheck` 在迁移和重加密完成后访问 `/api/v1/status`，PostgreSQL 与 Stalwart 就绪时返回 HTTP 200。安装脚本为 Stalwart 配置独立的只读数据库身份并热加载规则。此后每个收件地址都会读取当前的域名状态。暂停的域名返回 `451`，让发送方稍后重试，已有邮件继续保留。点「启用域名」后，下一次投递即可恢复。若 Stalwart 暂时连不上 PostgreSQL，受管域名的来信也会暂缓，等待发送方重试。
 
 ## 已有实例升级
 
-在私有 `/opt/mcms/shared/runtime.env` 中补入 `MCMS_MAIL_DOMAIN`、`MCMS_WEB_HOST` 和 `MCMS_MX_HOST`，填写实例当前已在使用的裸域名。需要推荐 A/AAAA 记录时，再设置 `MCMS_MX_ADDRESSES`，多个地址用逗号分隔。请保留原有数据库密码、管理员凭据和数据卷。发布对应版本镜像后，在 `/opt/mcms/current` 运行以下命令，让 Caddy、Stalwart 与 MCMS 读取相同站点配置。
+在私有 `/opt/mcms/shared/runtime.env` 中补入 `MCMS_MAIL_DOMAIN`、`MCMS_WEB_HOST` 和 `MCMS_MX_HOST`，填写实例当前已在使用的裸域名。需要推荐 A/AAAA 记录时，再设置 `MCMS_MX_ADDRESSES`，多个地址用逗号分隔。请保留原有数据库密码、管理员凭据和数据卷。升级前备份数据库和私有配置。
+
+**先归档没有邮箱 UID 的已发邮件。** 迁移使用 `SELECT count(*) FROM mcms_sent_message WHERE mailbox_uid = '' AND deleted_at IS NULL` 检查活跃旧记录。表不存在或计数为零时直接升级。计数大于零时，启动会报告行数并退出。历史版本可能还没有这两列，以下等价查询也适用于这种旧表。在 `/opt/mcms/current` 运行，先停止旧 MCMS 写入，保留 PostgreSQL 运行。
+
+```bash
+dc=(docker compose --env-file /opt/mcms/shared/runtime.env -f deploy/receive.compose.yaml)
+"${dc[@]}" stop mcms
+pg=("${dc[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U mcms -d mcms)
+"${pg[@]}" -Atc "SELECT to_regclass('mcms_sent_message')"   # 空结果可跳过下面的查询
+legacy="coalesce(to_jsonb(s)->>'mailbox_uid','')='' AND to_jsonb(s)->>'deleted_at' IS NULL"
+"${pg[@]}" -Atc "SELECT count(*) FROM mcms_sent_message s WHERE $legacy"
+# 仅当计数大于零时执行。文件包含私人邮件，保存在受限目录。
+umask 077
+archive=$(mktemp /opt/mcms/shared/legacy-sent.XXXXXXXX.csv)
+"${pg[@]}" -c "COPY (SELECT s.* FROM mcms_sent_message s WHERE $legacy) TO STDOUT WITH CSV HEADER" > "$archive"
+```
+
+核对私有归档完整后，仅为这次升级在 `runtime.env` 设置 `MCMS_ALLOW_LEGACY_SENT_SCRUB=true`。启动会清除这些无法证明归属的邮件内容。升级成功后移除该变量并重建 MCMS。
+
+**重启前先检查加密密钥。** 若 `/opt/mcms/shared/runtime.env` 缺少 `MCMS_SECRETS_KEY` 且旧库仅含明文，请添加 `MCMS_SECRETS_KEY=<64 位十六进制数>`。在确认该变量完全缺失后，可用以下命令将随机值直接追加到已有的私有文件。若原部署已启用加密（包括使用 `secrets.key` 文件），请将原主密钥安全迁入该变量，保留旧库的解密能力。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import re
+import secrets
+
+with Path('/opt/mcms/shared/runtime.env').open('r+') as env:
+    if re.search(r'^\s*(?:export\s+)?MCMS_SECRETS_KEY\s*=', env.read(), re.MULTILINE):
+        raise SystemExit('已存在主密钥配置，请私下核对其值。')
+    env.seek(0, 2)
+    env.write('\nMCMS_SECRETS_KEY=' + secrets.token_hex(32) + '\n')
+PY
+```
+
+MCMS 启动时会自动加密 PostgreSQL 中已有的中继密码和 Webhook 签名密钥。轮换时，在同一私有文件中将原主密钥放入 `MCMS_SECRETS_KEY_PREVIOUS`（多个旧值用逗号分隔），再将新的 64 位十六进制密钥设为 `MCMS_SECRETS_KEY`。用下方 `up -d --wait` 重建服务，使其读取新环境并重加密。等待 MCMS 健康检查成功后可移除旧值并再次重建，旧备份仍应配套保管对应密钥。
+
+`config --quiet` 仅检查编排，密钥为空也可通过。发布对应版本镜像后，在 `/opt/mcms/current` 运行以下命令，让 Caddy、Stalwart 与 MCMS 读取相同站点配置。
 
 ```bash
 docker compose --env-file /opt/mcms/shared/runtime.env -f deploy/receive.compose.yaml config --quiet
@@ -115,10 +155,16 @@ python3 deploy/verify-receive.py --check-token '投递生成的唯一编号' --w
 
 此步骤会核查正文和附件字节、原始 EML、已读与星标状态，以及移入回收站后移回收件箱。服务器本机也可运行 `verify-receive.py`，同时传入 `--smtp-address 127.0.0.1`、`--smtp-host`、`--mailbox`、`--web` 和 `--login-file` 来验证整个链路。
 
+## 登录代理与公开客户端地址
+
+Caddy 用 TCP 对端覆盖 `X-Real-IP`。`MCMS_TRUSTED_PROXIES` 接受逗号分隔的 IP、CIDR 或代理主机名。Compose 默认仅信任 `caddy` 主机名解析出的容器 IP，并定期刷新 DNS 缓存。经 SSH 隧道直连时，登录限流与审计日志均使用 TCP 对端地址。
+
+默认收件编排只发布 SMTP 25 和 Web 服务。若已另行部署客户端入口，在 `runtime.env` 设置 `MCMS_PUBLIC_IMAP_HOST`（`MCMS_PUBLIC_IMAP_PORT` 默认 993）、`MCMS_PUBLIC_SMTP_HOST`（`MCMS_PUBLIC_SMTP_SSL_PORT` 默认 465，`MCMS_PUBLIC_SMTP_STARTTLS_PORT` 默认 587）或 `MCMS_PUBLIC_JMAP_URL`。`POST /open/v1/mailboxes` 仅在 `connection` 中返回已配置的协议，未配置时省略 `connection`。这些变量仅控制响应内容。
+
 ## 产品与端口
 
-mailcow 是把 Postfix、Dovecot、Rspamd、管理后台等组件配好的一套开源自建邮局。Poste.io 把邮件服务、管理后台和 Webmail 打包进一个 Docker 镜像。三者要直接接收互联网来信，都需要让外部邮件服务器能接入 MX 的 TCP 25。直接向对方 MX 发信还需要本机能连接对方的 TCP 25。选择 SMTP 中继代发时可按服务商要求使用 587 或 465。本版交付的是收件链路。
+mailcow 是把 Postfix、Dovecot、Rspamd、管理后台等组件配好的一套开源自建邮局。Poste.io 把邮件服务、管理后台和 Webmail 打包进一个 Docker 镜像。三者要直接接收互联网来信，都需要让外部邮件服务器能接入 MX 的 TCP 25。直接向对方 MX 发信还需要本机能连接对方的 TCP 25。选择 SMTP 中继代发时可按服务商要求使用 587 或 465。MCMS 支持公网收件及通过已配置的 SMTP 中继发信。管理员可按发件域路由、设置通道每日限额，并一键发送测试邮件。Webmail 按超级管理员、域管理员、普通成员和邮箱授权开放操作，第三方可用具有 `messages:send` 权限的 API Key 调用 `POST /open/v1/messages/send`。
 
-MCMS 的设计侧重于同一账号跨多个授权邮箱检索中文正文，以及后续业务系统的事件和同步接口。设计文档中的十万封邮件查询低于 30 毫秒是性能目标，实际耗时受命中数量、正文长度和设备影响。[架构设计](../docs/architecture-design.md)
+MCMS 的设计侧重于同一账号跨多个授权邮箱检索中文正文，以及供业务系统使用的 Webhook 事件和游标同步接口。设计文档中的十万封邮件查询低于 30 毫秒是性能目标，实际耗时受命中数量、正文长度和设备影响。[架构设计](../docs/architecture-design.md)
 
 2026-11-28 的验收库中有两封邮件。Windows Edge 通过 SSH 隧道按正文编号查询，预热后连续测了 20 次，从发出 API 请求到收到并解析结果，P50 为 20 毫秒，P95 为 21 毫秒。十万封真实邮件的同类测试仍待验证。

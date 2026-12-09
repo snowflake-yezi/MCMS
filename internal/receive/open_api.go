@@ -362,7 +362,6 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	var respBody map[string]any
 	var receipt json.RawMessage
 	beforeCommit := func(ctx context.Context, tx pgx.Tx, address string, aliases []domain.MailboxAlias) error {
-		mxHost := api.Directory.MXHost()
 		respBody = map[string]any{
 			"mailbox": map[string]any{
 				"id":      address,
@@ -370,13 +369,19 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 				"domain":  target.Name,
 				"aliases": aliases,
 			},
-			"connection": map[string]any{
-				"host":           mxHost,
-				"imapPort":       993,
-				"smtpPort":       465,
-				"submissionPort": 587,
-				"jmapUrl":        "https://" + mxHost + "/.well-known/jmap",
-			},
+		}
+		connection := map[string]any{}
+		if api.PublicIMAPHost != "" {
+			connection["imap"] = map[string]any{"host": api.PublicIMAPHost, "port": api.PublicIMAPPort}
+		}
+		if api.PublicSMTPHost != "" {
+			connection["smtp"] = map[string]any{"host": api.PublicSMTPHost, "sslPort": api.PublicSMTPSSLPort, "starttlsPort": api.PublicSMTPStartTLSPort}
+		}
+		if api.PublicJMAPURL != "" {
+			connection["jmap"] = map[string]string{"url": api.PublicJMAPURL}
+		}
+		if len(connection) > 0 {
+			respBody["connection"] = connection
 		}
 		if generated {
 			respBody["passwordOnlyReturnedOnce"] = true
@@ -627,7 +632,7 @@ func (api *API) openFetchMessage(w http.ResponseWriter, r *http.Request, mode st
 		defer stream.Close()
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = io.Copy(w, stream)
+		copyDownload(w, stream)
 		return
 	}
 	attachments := make([]map[string]any, 0, len(msg.Attachments))

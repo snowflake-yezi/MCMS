@@ -69,6 +69,18 @@ func (in *SendMailInput) BindRequestHash() error {
 	return nil
 }
 
+const interruptedDelivery = "发信进程中断，投递结果未知，请核实后再决定是否重试"
+
+func (s *Store) ReconcileStalePending(ctx context.Context) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE mcms_sent_message SET status='unknown', pending_until=NULL,
+		error_message=CASE WHEN deleted_at IS NULL THEN coalesce(nullif(error_message,''),$1::text) ELSE '' END,
+		deliveries=CASE WHEN deleted_at IS NULL THEN coalesce((SELECT jsonb_agg(CASE WHEN item->>'status'='pending'
+			THEN item || jsonb_build_object('status','unknown','error',$1::text) ELSE item END ORDER BY ord)
+			FROM jsonb_array_elements(deliveries) WITH ORDINALITY AS d(item,ord)), '[]'::jsonb) ELSE '[]'::jsonb END
+		WHERE status='pending' AND coalesce(pending_until,sent_at + interval '3 minutes') <= clock_timestamp()`, interruptedDelivery)
+	return tag.RowsAffected(), err
+}
+
 func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, error) {
 	var empty SentMessage
 	owner, err := NormalizeMailAddress(in.MailboxID)
@@ -80,6 +92,9 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		return empty, err
 	}
 	if err := in.BindRequestHash(); err != nil {
+		return empty, err
+	}
+	if _, err := s.ReconcileStalePending(ctx); err != nil {
 		return empty, err
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -169,7 +184,11 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		hashes = append(hashes, sentHash(addr))
 	}
 	id := randomID("sent_", 16)
-	saved, err := scanSent(tx.QueryRow(ctx, `INSERT INTO mcms_sent_message (`+sentColumns+`,mailbox_uid,client_key,client_key_hash,recipient_hashes,request_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending','',$15,$16,$17,clock_timestamp(),$18,$19,$20,$21,$22,$23,$24,$25) RETURNING `+sentColumns+`,`+snippetSQL, id, owner, in.FromAddress, in.FromName, in.To, in.Cc, in.Bcc, in.Subject, in.Text, in.HTML, mid, in.InReplyTo, relay.ID, relay.Name, attachments, len(raw), in.Actor, planDelivery(relay, in), in.References, in.RetryOf, uid, in.ClientKey, keyHash, hashes, in.RequestHash))
+	lease := s.PendingLease
+	if lease <= 0 {
+		lease = 3 * time.Minute
+	}
+	saved, err := scanSent(tx.QueryRow(ctx, `INSERT INTO mcms_sent_message (`+sentColumns+`,mailbox_uid,client_key,client_key_hash,recipient_hashes,request_hash,pending_until) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending','',$15,$16,$17,clock_timestamp(),$18,$19,$20,$21,$22,$23,$24,$25,clock_timestamp()+$26::interval) RETURNING `+sentColumns+`,`+snippetSQL, id, owner, in.FromAddress, in.FromName, in.To, in.Cc, in.Bcc, in.Subject, in.Text, in.HTML, mid, in.InReplyTo, relay.ID, relay.Name, attachments, len(raw), in.Actor, planDelivery(relay, in), in.References, in.RetryOf, uid, in.ClientKey, keyHash, hashes, in.RequestHash, lease))
 	if err != nil {
 		return empty, err
 	}
@@ -184,7 +203,7 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		detail = deliveryErr.Error()
 	}
 	// Deletion during SMTP may erase the envelope. Only finalize quota status in that case.
-	tag, err := s.pool.Exec(saveCtx, `UPDATE mcms_sent_message SET status=$2,deliveries=CASE WHEN deleted_at IS NULL THEN $3::jsonb ELSE '[]'::jsonb END,error_message=CASE WHEN deleted_at IS NULL THEN $4 ELSE '' END WHERE id=$1 AND ((mailbox_id=$5 AND mailbox_uid=$6) OR deleted_at IS NOT NULL)`, id, report.Status, report.Deliveries, detail, owner, uid)
+	tag, err := s.pool.Exec(saveCtx, `UPDATE mcms_sent_message SET status=$2,pending_until=NULL,deliveries=CASE WHEN deleted_at IS NULL THEN $3::jsonb ELSE '[]'::jsonb END,error_message=CASE WHEN deleted_at IS NULL THEN $4 ELSE '' END WHERE id=$1 AND ((mailbox_id=$5 AND mailbox_uid=$6) OR deleted_at IS NOT NULL)`, id, report.Status, report.Deliveries, detail, owner, uid)
 	if err != nil || tag.RowsAffected() != 1 {
 		return saved, errors.New("投递结果未能保存，请核实后再重试")
 	}
@@ -211,6 +230,9 @@ const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + curr
 
 func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int, allowedSenderDomains ...string) (SentListResult, error) {
 	result := SentListResult{Items: []SentMessageSummary{}}
+	if _, err := s.ReconcileStalePending(ctx); err != nil {
+		return result, err
+	}
 	if limit < 1 || limit > 100 {
 		limit = 30
 	}
@@ -239,6 +261,9 @@ func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, 
 }
 func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id string, allowedSenderDomains ...string) (SentMessage, error) {
 	var m SentMessage
+	if _, err := s.ReconcileStalePending(ctx); err != nil {
+		return m, err
+	}
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var err error
 		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3::text[]))`, id, owners, allowedSenderDomains))

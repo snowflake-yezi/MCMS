@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -23,21 +22,6 @@ func (api *API) requireOps(w http.ResponseWriter) bool {
 		return false
 	}
 	return true
-}
-
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
 }
 
 func (api *API) audit(r *http.Request, actor, actorType, action, resourceType, resourceID, summary, status string, meta map[string]any) {
@@ -66,7 +50,7 @@ func (api *API) audit(r *http.Request, actor, actorType, action, resourceType, r
 		ResourceID:   resourceID,
 		Summary:      summary,
 		Status:       status,
-		IPAddress:    clientIP(r),
+		IPAddress:    api.clientIP(r),
 		Metadata:     meta,
 	})
 }

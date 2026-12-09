@@ -36,9 +36,12 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		return healthcheck(os.Getenv("MCMS_LISTEN"))
+	}
 	if len(os.Args) > 1 {
 		if len(os.Args) != 4 || os.Args[1] != "init-receive" {
-			return errors.New("usage: mcms init-receive PRIVATE_DIRECTORY MAILBOX_ADDRESS")
+			return errors.New("usage: mcms healthcheck | mcms init-receive PRIVATE_DIRECTORY MAILBOX_ADDRESS")
 		}
 		return receiveconfig.Init(os.Args[2], os.Args[3])
 	}
@@ -65,6 +68,9 @@ func run() error {
 		StalwartHost: stalwartHost,
 		PGHost:       os.Getenv("PGHOST"),
 	}
+	if err := configureNetwork(receiver); err != nil {
+		return err
+	}
 	var pool *pgxpool.Pool
 	if os.Getenv("PGHOST") != "" {
 		var err error
@@ -89,6 +95,23 @@ func run() error {
 		if err := opsStore.Migrate(ctx); err != nil {
 			return err
 		}
+		if _, err := opsStore.ReconcileStalePending(ctx); err != nil {
+			return err
+		}
+		go func() {
+			tick := time.NewTicker(time.Minute)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if _, err := opsStore.ReconcileStalePending(ctx); err != nil && ctx.Err() == nil {
+						slog.Warn("could not reconcile interrupted submissions", "error", err)
+					}
+				}
+			}
+		}()
 		box, err := secretbox.LoadFromEnvOrFile("MCMS_SECRETS_KEY", "MCMS_SECRETS_KEY_PREVIOUS", "")
 		if err != nil {
 			return err

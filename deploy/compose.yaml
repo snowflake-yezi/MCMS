@@ -25,11 +25,21 @@ services:
     build:
       context: ..
     environment:
+      MCMS_TRUSTED_PROXIES: ${MCMS_TRUSTED_PROXIES:-caddy}
+      MCMS_ALLOW_LEGACY_SENT_SCRUB: ${MCMS_ALLOW_LEGACY_SENT_SCRUB:-false}
+      MCMS_PUBLIC_IMAP_HOST: ${MCMS_PUBLIC_IMAP_HOST:-}
+      MCMS_PUBLIC_IMAP_PORT: ${MCMS_PUBLIC_IMAP_PORT:-993}
+      MCMS_PUBLIC_SMTP_HOST: ${MCMS_PUBLIC_SMTP_HOST:-}
+      MCMS_PUBLIC_SMTP_SSL_PORT: ${MCMS_PUBLIC_SMTP_SSL_PORT:-465}
+      MCMS_PUBLIC_SMTP_STARTTLS_PORT: ${MCMS_PUBLIC_SMTP_STARTTLS_PORT:-587}
+      MCMS_PUBLIC_JMAP_URL: ${MCMS_PUBLIC_JMAP_URL:-}
       PGHOST: postgres
       PGDATABASE: mcms
       PGUSER: mcms
       PGPASSWORD: ${MCMS_DB_PASSWORD:?Set MCMS_DB_PASSWORD in deploy/.env}
       PGSSLMODE: disable
+      MCMS_SECRETS_KEY: ${MCMS_SECRETS_KEY:-}
+      MCMS_SECRETS_KEY_PREVIOUS: ${MCMS_SECRETS_KEY_PREVIOUS:-}
       MCMS_STALWART_HEALTH_URL: http://stalwart:8080/healthz/live
     depends_on:
       postgres:
@@ -37,10 +47,10 @@ services:
       stalwart:
         condition: service_started
     healthcheck:
-      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/api/v1/status"]
+      test: ["CMD", "/usr/local/bin/mcms", "healthcheck"]
       interval: 5s
       timeout: 5s
-      retries: 12
+      retries: 20
 
   caddy:
     image: caddy:2-alpine

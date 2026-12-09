@@ -25,7 +25,9 @@ ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS description text NOT N
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS aliases jsonb NOT NULL DEFAULT '[]';
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
 -- An address alone cannot establish ownership of pre-UID history.
-DO $$ BEGIN
+DO $$
+DECLARE legacy_count bigint;
+BEGIN
     IF to_regclass('mcms_sent_message') IS NOT NULL THEN
         ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
         ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deliveries jsonb NOT NULL DEFAULT '[]';
@@ -35,6 +37,10 @@ DO $$ BEGIN
         ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS retry_of text NOT NULL DEFAULT '';
         ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS recipient_hashes text[] NOT NULL DEFAULT '{}';
         ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS client_key_hash text NOT NULL DEFAULT '';
+        SELECT count(*) INTO legacy_count FROM mcms_sent_message WHERE mailbox_uid='' AND deleted_at IS NULL;
+        IF legacy_count > 0 AND current_setting('mcms.allow_legacy_sent_scrub', true) IS DISTINCT FROM 'true' THEN
+            RAISE EXCEPTION '% live pre-UID Sent rows: archive these rows privately, then set MCMS_ALLOW_LEGACY_SENT_SCRUB=true once before restarting', legacy_count;
+        END IF;
         UPDATE mcms_sent_message s SET retry_of='',recipient_hashes='{}',client_key_hash='',relay_name='',size_bytes=0, deleted_at=now(),mailbox_id='',mailbox_uid='',from_address='',from_name='',to_addresses='{}',cc_addresses='{}',bcc_addresses='{}',subject='',text_body='',html_body='',message_id='',in_reply_to='',references_header='',client_key='',actor='',error_message='',attachments='[]',deliveries='[]'
         WHERE s.mailbox_uid='' AND s.deleted_at IS NULL;
     END IF;

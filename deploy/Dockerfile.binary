@@ -1,6 +1,6 @@
 FROM scratch
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY mcms /mcms
+COPY mcms /usr/local/bin/mcms
 USER 65532:65532
 EXPOSE 8080
-ENTRYPOINT ["/mcms"]
+ENTRYPOINT ["/usr/local/bin/mcms"]

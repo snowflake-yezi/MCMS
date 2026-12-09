@@ -304,6 +304,9 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &firstResp); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := firstResp["connection"]; ok {
+		t.Fatal("advertised endpoints without configuration")
+	}
 	pass, _ := firstResp["password"].(string)
 	if len(pass) < 12 {
 		t.Fatalf("expected generated password on initial 201, got %+v", firstResp)
@@ -420,8 +423,19 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		if _, err := pool.Exec(ctx, `ALTER TABLE mcms_idempotency DROP CONSTRAINT fail_receipt`); err != nil {
 			t.Fatal(err)
 		}
+		api.PublicIMAPHost, api.PublicIMAPPort = "imap.allowed.test", 1993
+		api.PublicSMTPHost, api.PublicSMTPSSLPort, api.PublicSMTPStartTLSPort = "smtp.allowed.test", 1465, 1587
+		api.PublicJMAPURL = "https://jmap.allowed.test/session"
 		if w = doReq("POST", "/open/v1/mailboxes", input, "atomic"); w.Code != 201 || !strings.Contains(w.Body.String(), `"password":`) {
 			t.Fatal(w.Code)
+		}
+		var body struct{ Connection json.RawMessage }
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"imap":{"host":"imap.allowed.test","port":1993},"jmap":{"url":"https://jmap.allowed.test/session"},"smtp":{"host":"smtp.allowed.test","sslPort":1465,"starttlsPort":1587}}`
+		if string(body.Connection) != want {
+			t.Fatalf("public endpoints = %s", body.Connection)
 		}
 	})
 	t.Run("partial deletion is audited", func(t *testing.T) {
@@ -582,9 +596,9 @@ func TestOpenSendAndScopedHistory(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT state='in_progress' AND response_body='{}'::jsonb AND lease_until>now()+interval '90 seconds' FROM mcms_idempotency WHERE idem_key='delivery'`).Scan(&active); err != nil || !active {
 			t.Fatal(active, err)
 		}
-		exec(`UPDATE mcms_sent_message SET status='sent' WHERE id=$1`, id)
+		exec(`UPDATE mcms_sent_message SET pending_until=clock_timestamp()-interval '1 second' WHERE id=$1`, id)
 		exec(`UPDATE mcms_idempotency SET lease_until=now()`)
-		if w := req(sender, "POST", path, body, "delivery"); w.Code != 200 {
+		if w := req(sender, "POST", path, body, "delivery"); w.Code != 502 || w.Header().Get("Retry-After") != "" || !strings.Contains(w.Body.String(), `"status":"unknown"`) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	})

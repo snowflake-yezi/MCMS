@@ -1,12 +1,19 @@
 package receive
 
 import (
+	"context"
 	"crypto/sha256"
+	"fmt"
+	"io"
 	"mcms/internal/auth"
+	"mcms/internal/ops"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -91,6 +98,103 @@ func TestAuthWindowsIsolateSourceAndAccount(t *testing.T) {
 	if _, ok := api.failures["stale"]; ok {
 		t.Fatal("stale window retained")
 	}
+}
+
+func TestLoginThroughProxy(t *testing.T) {
+	hash := receiveconfig.HashPassword("valid")
+	for _, trusted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("trusted=%t", trusted), func(t *testing.T) {
+			api := &API{Config: receiveconfig.Config{Users: []receiveconfig.User{{Name: "bob", Hash: hash, Admin: true}}}}
+			if trusted {
+				api.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("172.16.0.0/12")}
+			}
+			api.Register(chi.NewRouter())
+			login := func(name, real, forwarded string, want int) {
+				t.Helper()
+				req := httptest.NewRequest("POST", "/api/v1/login", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":"valid"}`, name)))
+				req.RemoteAddr = "172.20.0.2:4444"
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Real-IP", real)
+				req.Header.Set("X-Forwarded-For", forwarded)
+				w := httptest.NewRecorder()
+				api.login(w, req)
+				if w.Code != want {
+					t.Fatalf("login %s %s %s: HTTP %d, want %d", name, real, forwarded, w.Code, want)
+				}
+			}
+			for range 30 {
+				login("absent", "192.0.2.1", "", 401)
+			}
+			login("bob", "192.0.2.1", "192.0.2.2", 429)
+			want := 429
+			if trusted {
+				want = 200
+			}
+			login("bob", "192.0.2.2", "192.0.2.1", want)
+			login("bob", "", "192.0.2.1, 192.0.2.2, 172.20.0.3", want)
+		})
+	}
+}
+
+func TestTrustedProxyHostname(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		caddy := netip.MustParseAddr("172.18.0.5")
+		gateway := netip.MustParseAddr("172.18.0.1")
+		answer := caddy
+		calls := 0
+		api := &API{TrustedProxyHosts: []string{"caddy"}, LookupIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			if host != "caddy" || network != "ip" {
+				t.Errorf("unexpected lookup %s %s", network, host)
+			}
+			calls++
+			return []netip.Addr{answer}, nil
+		}}
+		api.Register(chi.NewRouter())
+		if !api.trusted(caddy) || api.trusted(gateway) || api.trusted(netip.IPv6Loopback()) {
+			t.Fatal("unexpected proxy trust")
+		}
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatal("repeated DNS query on miss")
+		}
+		answer = netip.MustParseAddr("172.18.0.6")
+		time.Sleep(5 * time.Second)
+		if api.trusted(answer) {
+			t.Fatal("trusted before resolution")
+		}
+		synctest.Wait()
+		if calls != 2 || !api.trusted(answer) || api.trusted(caddy) {
+			t.Fatal("failed to rotate proxy address")
+		}
+	})
+}
+
+func TestAuditUsesTrustedClientIP(t *testing.T) {
+	api := &API{Ops: ops.New(openAPITestDB(t)), TrustedProxies: []netip.Prefix{netip.MustParsePrefix("172.18.0.5/32")}}
+	if err := api.Ops.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for peer, want := range map[string]string{"172.18.0.1": "172.18.0.1", "172.18.0.5": "192.0.2.10"} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = peer + ":44321"
+		r.Header.Set("X-Real-IP", "192.0.2.10")
+		r.Header.Set("X-Forwarded-For", "192.0.2.99")
+		api.audit(r, "operator", "admin", "test", "peer", peer, "", "ok", nil)
+		entries, err := api.Ops.ListAudit(t.Context(), "admin", "test", peer, 2)
+		if err != nil || len(entries) != 1 || entries[0].IPAddress != want {
+			t.Fatalf("peer %s: entries=%v err=%v", peer, entries, err)
+		}
+	}
+}
+
+func TestDownloadAbortsAfterPartialRead(t *testing.T) {
+	w := httptest.NewRecorder()
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler || w.Body.String() != "partial" {
+			t.Fatalf("body=%q panic=%v", w.Body.String(), got)
+		}
+	}()
+	copyDownload(w, io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF)))
 }
 
 func installTestSession(api *API, token string, s session) {

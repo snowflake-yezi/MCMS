@@ -109,6 +109,15 @@ func TestOutboundUpgradeAndSubmission(t *testing.T) {
 	exec(`INSERT INTO mcms_sent_message(id,mailbox_id,from_address,status,relay_id,text_body,bcc_addresses) VALUES('legacy','owner@example.org','owner@example.org','sent','old-relay','previous owner','{private@example.org}')`)
 	exec(`INSERT INTO mcms_sent_message(id,mailbox_id,from_address,relay_name,size_bytes) VALUES('future-static','static@example.org','private@example.org','old relay',456)`)
 	exec(`DELETE FROM mcms_managed_mailbox; INSERT INTO mcms_managed_mailbox(address,domain_id) VALUES('owner@example.org','d')`)
+	t.Setenv("MCMS_ALLOW_LEGACY_SENT_SCRUB", "")
+	if err := s.Migrate(ctx); err == nil || !strings.Contains(err.Error(), "2 live pre-UID Sent rows") || !strings.Contains(err.Error(), "MCMS_ALLOW_LEGACY_SENT_SCRUB=true") {
+		t.Fatalf("expected actionable preflight refusal, got %v", err)
+	}
+	var untouched bool
+	if err := s.pool.QueryRow(ctx, `SELECT mailbox_id='owner@example.org' AND text_body='previous owner' AND bcc_addresses='{private@example.org}' FROM mcms_sent_message WHERE id='legacy'`).Scan(&untouched); err != nil || !untouched {
+		t.Fatal(untouched, err)
+	}
+	t.Setenv("MCMS_ALLOW_LEGACY_SENT_SCRUB", "true")
 	migrate()
 	var schemaReady bool
 	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('mcms_draft') IS NOT NULL AND to_regclass('mcms_draft_canceled_key') IS NOT NULL AND
@@ -280,6 +289,7 @@ func TestFinalizeFailurePreservesReservation(t *testing.T) {
 		done <- err
 	}()
 	in := SendMailInput{MailboxID: "owner@example.org", MailboxUID: "static:owner@example.org", To: []string{"User@example.net"}, Subject: "test"}
+	in.ClientKey = "open:interrupted"
 	saved, err := s.SendMail(ctx, in)
 	if fixtureErr := <-done; fixtureErr != nil {
 		t.Fatal(fixtureErr)
@@ -291,6 +301,18 @@ func TestFinalizeFailurePreservesReservation(t *testing.T) {
 	if err != nil || receipt.Status != "pending" || receipt.Deliveries[0].Status != "pending" {
 		t.Fatal(receipt, err)
 	}
+	if _, err = s.pool.Exec(ctx, `DROP TRIGGER reject_finalize ON mcms_sent_message; UPDATE mcms_sent_message SET pending_until=clock_timestamp() - interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := s.SendMail(ctx, in)
+	if err != nil || replay.ID != saved.ID || replay.Status != "unknown" || replay.ErrorMessage != interruptedDelivery || len(replay.Deliveries) != 1 || replay.Deliveries[0].Status != "unknown" || replay.Deliveries[0].Error != interruptedDelivery {
+		t.Fatal(replay, err)
+	}
+	in.Subject = "different"
+	if _, err = s.SendMail(ctx, in); !errors.Is(err, ErrIdempotencyMismatch) {
+		t.Fatal(err)
+	}
+	in.ClientKey = "new"
 	if _, err = s.SendMail(ctx, in); !errors.Is(err, ErrDailyLimitReached) {
 		t.Fatal(err)
 	}
@@ -508,5 +530,29 @@ func TestDailyLimitConcurrentReservations(t *testing.T) {
 	ln.Close()
 	if delivered := <-smtpDone; delivered != 2 || limited != 4 {
 		t.Fatalf("delivered=%d limited=%d", delivered, limited)
+	}
+}
+
+func TestReconcileScrubbedPending(t *testing.T) {
+	s := outboundDB(t)
+	ctx := t.Context()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO mcms_sent_message
+		(id, mailbox_id, from_address, deleted_at, pending_until, client_key_hash, request_hash)
+		VALUES ('scrubbed', '', '', now(), now() - interval '1 second', 'key-hash', 'request-hash')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ReconcileStalePending(ctx); err != nil || n != 1 {
+		t.Fatalf("reconciled %d rows: %v", n, err)
+	}
+	var ok bool
+	err = s.pool.QueryRow(ctx, `SELECT status='unknown' AND pending_until IS NULL AND deleted_at IS NOT NULL
+		AND deliveries='[]'::jsonb AND error_message='' AND client_key_hash='key-hash' AND request_hash='request-hash'
+		FROM mcms_sent_message WHERE id='scrubbed'`).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatalf("unexpected scrubbed receipt: ok=%v err=%v", ok, err)
 	}
 }

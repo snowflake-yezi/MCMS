@@ -14,6 +14,12 @@ import (
 	"mcms/internal/stalwart"
 )
 
+func copyDownload(w http.ResponseWriter, stream io.Reader) {
+	if _, err := io.Copy(w, stream); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
 func routeParam(r *http.Request, name string) string {
 	value := chi.URLParam(r, name)
 	if r.URL.RawPath != "" {
@@ -91,7 +97,7 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		defer stream.Close()
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = io.Copy(w, stream)
+		copyDownload(w, stream)
 		return
 	}
 	attachments := make([]map[string]any, 0, len(msg.Attachments))

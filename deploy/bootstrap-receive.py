@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 
 class SetupError(Exception):
@@ -137,6 +138,23 @@ def get_settings(client):
     return client.call('x:SystemSettings/get', {'ids': ['singleton'], 'properties': ['id', 'defaultCertificateId']})['list'][0]
 
 
+def wait_for_stalwart_http(url, timeout=45):
+    endpoint = urlsplit(url)
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=min(2, remaining))
+        try:
+            conn.request('GET', endpoint.path)
+            if conn.getresponse().status == 200:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
+    raise SetupError(f'Stalwart readiness probe timed out after {timeout}s at {url}')
+
+
 def wait_admin(client):
     deadline = time.monotonic() + 60
     while True:
@@ -225,6 +243,7 @@ def run(options):
             client = Jmap(options.mx_host, recovery)
             bootstrap = {'defaultHostname': options.mx_host, 'defaultDomain': options.domain, 'requestTlsCertificate': False,
                          'generateDkimKeys': True, 'tracer': {'@type': 'Stdout', 'buffered': False, 'ansi': False}}
+            wait_for_stalwart_http('http://127.0.0.1:18081/healthz/live')
             saved = client.call('x:Bootstrap/set', {'update': {'singleton': bootstrap}})['updated']['singleton']
             if not saved.get('username') or not saved.get('secret'):
                 raise SetupError('Bootstrap returned no permanent administrator credentials')
