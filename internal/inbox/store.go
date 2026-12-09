@@ -268,15 +268,12 @@ func (store *Store) SyncAfter(ctx context.Context, mailboxIDs []string, afterSeq
 	return page, rows.Err()
 }
 
-func (store *Store) ExportJSONL(ctx context.Context, query Query, w io.Writer) error {
+func (store *Store) OpenExportJSONL(ctx context.Context, query Query) (func(io.Writer) error, error) {
 	if query.Limit <= 0 || query.Limit > 5000 {
-		query.Limit = 1000
+		return nil, ErrInvalidQuery
 	}
 	if utf8.RuneCountInString(query.Text) > 256 || strings.ContainsRune(query.Text, 0) {
-		return ErrInvalidQuery
-	}
-	if len(query.MailboxIDs) == 0 {
-		return nil
+		return nil, ErrInvalidQuery
 	}
 	args := []any{query.MailboxIDs}
 	filters := []string{"mailbox_id = ANY($1::text[])"}
@@ -291,7 +288,7 @@ func (store *Store) ExportJSONL(ctx context.Context, query Query, w io.Writer) e
 		args = append(args, query.Folder)
 		filters = append(filters, fmt.Sprintf("$%d::text = ANY(folder_roles)", len(args)))
 	default:
-		return ErrInvalidQuery
+		return nil, ErrInvalidQuery
 	}
 	for _, word := range strings.Fields(query.Text) {
 		if utf8.RuneCountInString(word) <= 2 && strings.IndexFunc(word, func(char rune) bool { return !unicode.Is(unicode.Han, char) }) == -1 {
@@ -310,21 +307,34 @@ func (store *Store) ExportJSONL(ctx context.Context, query Query, w io.Writer) e
 		" ORDER BY sync_seq ASC LIMIT $%d", len(args))
 	rows, err := store.pool.Query(ctx, statement, args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer rows.Close()
-	enc := json.NewEncoder(w)
-	for rows.Next() {
-		var item Item
-		if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
-			return err
+	// pgx may surface server errors on the first Next call.
+	if !rows.Next() {
+		err := rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
 		}
-		item.Address = item.MailboxID
-		if err := enc.Encode(item); err != nil {
-			return err
-		}
+		return func(io.Writer) error { return nil }, nil
 	}
-	return rows.Err()
+	return func(w io.Writer) error {
+		defer rows.Close()
+		enc := json.NewEncoder(w)
+		for {
+			var item Item
+			if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
+				return err
+			}
+			item.Address = item.MailboxID
+			if err := enc.Encode(item); err != nil {
+				return err
+			}
+			if !rows.Next() {
+				return rows.Err()
+			}
+		}
+	}, nil
 }
 
 type DayVolume struct {

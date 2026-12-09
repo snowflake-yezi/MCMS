@@ -3,18 +3,25 @@ package receive
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math/big"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5"
 	"mcms/internal/domain"
-	"mcms/internal/domaincore"
+
 	"mcms/internal/inbox"
 	"mcms/internal/integration"
 )
@@ -42,11 +49,22 @@ func (api *API) registerOpenAPI(router chi.Router) {
 					fail(w, 401, "缺少 Authorization: Bearer <API Key>")
 					return
 				}
+				// Each token identifies one key. Admit by digest so an exhausted
+				// bucket needs neither a credential lookup nor a usage write.
+				token = strings.TrimSpace(token)
+				digest := sha256.Sum256([]byte(token))
+				bucketID := hex.EncodeToString(digest[:])
+				if !api.allowOpenRequest(w, req.Method, bucketID) {
+					return
+				}
 				key, err := api.Integrations.Authenticate(req.Context(), token)
 				if err != nil {
+					api.openRates.forget(bucketID)
 					fail(w, 401, "API 密钥无效或已停用")
 					return
 				}
+
+				api.Integrations.TouchKeyUsed(key.ID)
 				next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), openKeyCtxKey{}, key)))
 			})
 		})
@@ -63,6 +81,9 @@ func (api *API) registerOpenAPI(router chi.Router) {
 		r.Put("/mailboxes/{address}/aliases", api.requireScope("mailboxes:write", api.openUpdateMailboxAliases))
 		r.Delete("/mailboxes/{address}", api.requireScope("mailboxes:write", api.openDeleteMailbox))
 
+		r.Post("/messages/send", api.requireScope("messages:send", api.sendMessage))
+		r.Get("/sent", api.requireAnyScope(api.listSent, "messages:send", "messages:read"))
+		r.Get("/sent/{id}", api.requireAnyScope(api.getSent, "messages:send", "messages:read"))
 		r.Get("/messages", api.requireScope("messages:read", api.openListMessages))
 		r.Get("/messages/{mailbox}/{id}", api.requireScope("messages:read", api.openMessageDetail))
 		r.Get("/messages/{mailbox}/{id}/raw", api.requireScope("messages:read", api.openMessageRaw))
@@ -73,9 +94,12 @@ func (api *API) registerOpenAPI(router chi.Router) {
 }
 
 func (api *API) requireScope(scope string, next http.HandlerFunc) http.HandlerFunc {
+	return api.requireAnyScope(next, scope)
+}
+func (api *API) requireAnyScope(next http.HandlerFunc, scopes ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !api.openKey(r).HasScope(scope) {
-			fail(w, 403, "API 密钥缺少所需权限："+scope)
+		if !slices.ContainsFunc(scopes, api.openKey(r).HasScope) {
+			fail(w, 403, "API 密钥缺少所需权限："+strings.Join(scopes, " / "))
 			return
 		}
 		next(w, r)
@@ -143,6 +167,9 @@ func (api *API) openListDomains(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) openCreateDomain(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.domain.create", "domain")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
@@ -150,7 +177,8 @@ func (api *API) openCreateDomain(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Name string `json:"name"`
 	}
-	if !readJSON(w, r, &input) {
+	hash, ok := readOpenJSON(w, r, &input, 16<<10)
+	if !ok {
 		return
 	}
 	key := api.openKey(r)
@@ -158,16 +186,24 @@ func (api *API) openCreateDomain(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "此 API 密钥未授权操作该域名")
 		return
 	}
+	claim, ok := api.reserveOpen(w, r, hash)
+	if !ok {
+		return
+	}
 	item, err := api.Directory.Create(r.Context(), input.Name)
-	if errors.Is(err, domaincore.ErrConflict) {
-		fail(w, 409, "该域名已存在")
-		return
-	}
 	if err != nil {
-		directoryError(w, err)
+		audit.markPartial(err)
+		status, msg := directoryFailure(err)
+		claim.respond(w, r, status, map[string]string{"error": msg}, status < 500)
 		return
 	}
-	answer(w, 201, map[string]any{"domain": item})
+	audit.id = item.ID
+	body := map[string]any{"domain": item}
+	if claim.finalize(w, r, 201, body, false) {
+		answer(w, 201, body)
+	} else {
+		audit.partial = true
+	}
 }
 
 func (api *API) openDomainDNS(w http.ResponseWriter, r *http.Request) {
@@ -257,31 +293,14 @@ func generateRandomPassword(length int) string {
 }
 
 func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.mailbox.create", "mailbox")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
 	}
 	key := api.openKey(r)
-	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if len(idemKey) > 128 {
-		fail(w, 400, "Idempotency-Key 过长")
-		return
-	}
-	if idemKey != "" {
-		status, cached, hit, err := api.Integrations.CheckIdempotency(r.Context(), key.ID, idemKey, r.Method, r.URL.Path)
-		if err != nil {
-			fail(w, 409, err.Error())
-			return
-		}
-		if hit {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("X-Idempotency-Replayed", "true")
-			w.WriteHeader(status)
-			_, _ = w.Write(cached)
-			return
-		}
-	}
-
 	var input struct {
 		Domain               string              `json:"domain"`
 		DomainID             string              `json:"domainId"`
@@ -290,7 +309,8 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		AutoGeneratePassword bool                `json:"autoGeneratePassword"`
 		Aliases              []domain.AliasInput `json:"aliases"`
 	}
-	if !readJSON(w, r, &input) {
+	hash, ok := readOpenJSON(w, r, &input, 16<<10)
+	if !ok {
 		return
 	}
 	var target domain.Entry
@@ -316,6 +336,7 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	} else if strings.TrimSpace(input.Domain) != "" {
 		target, err = api.Directory.FindDomainByName(r.Context(), input.Domain)
 		if err != nil {
+			audit.markPartial(err)
 			directoryError(w, err)
 			return
 		}
@@ -334,49 +355,59 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		password = generateRandomPassword(24)
 		generated = true
 	}
-	address, aliases, err := api.Directory.CreateMailboxScoped(r.Context(), target.ID, input.LocalPart, password, input.Aliases, key.AllowsDomain)
-	if errors.Is(err, domaincore.ErrConflict) {
-		fail(w, 409, "该邮箱地址已存在")
+	claim, ok := api.reserveOpen(w, r, hash)
+	if !ok {
 		return
 	}
+	var respBody map[string]any
+	beforeCommit := func(ctx context.Context, tx pgx.Tx, address string, aliases []domain.MailboxAlias) error {
+		mxHost := api.Directory.MXHost()
+		respBody = map[string]any{
+			"mailbox": map[string]any{
+				"id":      address,
+				"address": address,
+				"domain":  target.Name,
+				"aliases": aliases,
+			},
+			"connection": map[string]any{
+				"host":           mxHost,
+				"imapPort":       993,
+				"smtpPort":       465,
+				"submissionPort": 587,
+				"jmapUrl":        "https://" + mxHost + "/.well-known/jmap",
+			},
+		}
+		if generated {
+			respBody["passwordOnlyReturnedOnce"] = true
+		}
+		if claim.idemKey == "" {
+			return nil
+		}
+		raw, err := json.Marshal(respBody)
+		if err != nil {
+			return err
+		}
+		return integration.CompleteIdempotencyTx(ctx, tx, claim.keyID, claim.idemKey, claim.lease, 201, raw)
+	}
+	address, _, err := api.Directory.CreateMailboxScoped(r.Context(), target.ID, input.LocalPart, password, input.Aliases, key.AllowsDomain, beforeCommit)
 	if err != nil {
-		directoryError(w, err)
+		audit.markPartial(err)
+		status, msg := directoryFailure(err)
+		claim.respond(w, r, status, map[string]string{"error": msg}, status < 500 || errors.Is(err, domain.ErrCreateNotApplied))
 		return
 	}
-	mxHost := api.Directory.MXHost()
-	respBody := map[string]any{
-		"mailbox": map[string]any{
-			"id":      address,
-			"address": address,
-			"domain":  target.Name,
-			"aliases": aliases,
-		},
-		"connection": map[string]any{
-			"host":           mxHost,
-			"imapPort":       993,
-			"smtpPort":       465,
-			"submissionPort": 587,
-			"jmapUrl":        "https://" + mxHost + "/.well-known/jmap",
-		},
-	}
-	if generated {
-		respBody["passwordOnlyReturnedOnce"] = true
-	}
-	raw, _ := json.Marshal(respBody)
-	if idemKey != "" {
-		_ = api.Integrations.SaveIdempotency(r.Context(), key.ID, idemKey, r.Method, r.URL.Path, 201, raw)
-	}
+	audit.id = address
+
 	if generated {
 		respBody["password"] = password
-		raw, _ = json.Marshal(respBody)
 	}
-	api.audit(r, key.Name+" ("+key.KeyPrefix+")", "open_api", "open.mailbox.create", "mailbox", address, "Open API 远程创建邮箱: "+address, "ok", map[string]any{"domain": target.Name, "aliases": len(aliases)})
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(201)
-	_, _ = w.Write(raw)
+	answer(w, 201, respBody)
 }
 
 func (api *API) openUpdateMailboxSettings(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.mailbox.settings", "mailbox")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
@@ -396,14 +427,18 @@ func (api *API) openUpdateMailboxSettings(w http.ResponseWriter, r *http.Request
 	}
 	rec, err := api.Directory.UpdateMailboxSettings(r.Context(), address, input.QuotaBytes, input.Description)
 	if err != nil {
+		audit.markPartial(err)
 		directoryError(w, err)
 		return
 	}
-	api.audit(r, key.Name+" ("+key.KeyPrefix+")", "open_api", "open.mailbox.settings", "mailbox", address, "Open API 更新邮箱配额/备注", "ok", map[string]any{"quotaBytes": rec.QuotaBytes})
+	audit.id = address
 	answer(w, 200, map[string]any{"mailbox": rec})
 }
 
 func (api *API) openResetMailboxPassword(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.mailbox.password.reset", "mailbox")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
@@ -427,6 +462,7 @@ func (api *API) openResetMailboxPassword(w http.ResponseWriter, r *http.Request)
 		generated = true
 	}
 	if err := api.Directory.ResetMailboxPassword(r.Context(), address, password); err != nil {
+		audit.markPartial(err)
 		directoryError(w, err)
 		return
 	}
@@ -434,10 +470,14 @@ func (api *API) openResetMailboxPassword(w http.ResponseWriter, r *http.Request)
 	if generated {
 		out["password"] = password
 	}
+	audit.id = address
 	answer(w, 200, out)
 }
 
 func (api *API) openUpdateMailboxAliases(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.mailbox.aliases.update", "mailbox")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
@@ -455,13 +495,18 @@ func (api *API) openUpdateMailboxAliases(w http.ResponseWriter, r *http.Request)
 	}
 	saved, err := api.Directory.UpdateMailboxAliasesScoped(r.Context(), address, input.Aliases, api.openKey(r).AllowsDomain)
 	if err != nil {
+		audit.markPartial(err)
 		directoryError(w, err)
 		return
 	}
+	audit.id = address
 	answer(w, 200, map[string]any{"address": address, "aliases": saved})
 }
 
 func (api *API) openDeleteMailbox(w http.ResponseWriter, r *http.Request) {
+	audit := api.mutationAudit(w, r, "open.mailbox.delete", "mailbox")
+	w = audit.writer
+	defer audit.finish()
 	if api.Directory == nil {
 		fail(w, 503, "目录服务未启用")
 		return
@@ -471,10 +516,12 @@ func (api *API) openDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "此 API 密钥未授权操作该邮箱")
 		return
 	}
-	if err := api.Directory.DeleteMailbox(r.Context(), address); err != nil {
+	if err := api.Directory.DeleteMailboxScoped(r.Context(), address, api.openKey(r).AllowsDomain); err != nil {
+		audit.markPartial(err)
 		directoryError(w, err)
 		return
 	}
+	audit.id = address
 	answer(w, 200, map[string]any{"deleted": true, "address": address})
 }
 
@@ -661,13 +708,141 @@ func (api *API) openExportMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "all"
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="mcms-messages.jsonl"`)
-	w.WriteHeader(200)
-	_ = api.Store.ExportJSONL(r.Context(), inbox.Query{
+	stream, err := api.Store.OpenExportJSONL(r.Context(), inbox.Query{
 		MailboxIDs: ids,
 		Text:       params.Get("q"),
 		Folder:     folder,
 		Limit:      limit,
-	}, w)
+	})
+	if errors.Is(err, inbox.ErrInvalidQuery) {
+		fail(w, 400, "检索参数无效")
+		return
+	}
+	if err != nil {
+		fail(w, 503, "暂时无法读取索引")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="mcms-messages.jsonl"`)
+	w.WriteHeader(200)
+	if err := stream(w); err != nil {
+		slog.Warn("Open API export interrupted", "error", err)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+type mutationAudit struct {
+	writer  middleware.WrapResponseWriter
+	id      string
+	partial bool
+	record  func(string, string)
+}
+
+func (api *API) mutationAudit(w http.ResponseWriter, r *http.Request, action, resource string) *mutationAudit {
+	return &mutationAudit{writer: middleware.NewWrapResponseWriter(w, r.ProtoMajor), id: routeParam(r, "address"), record: func(id, status string) { api.openAudit(r, action, resource, id, status) }}
+}
+func (a *mutationAudit) markPartial(err error) {
+	a.partial = errors.Is(err, domain.ErrPartialMutation) || errors.Is(err, domain.ErrAliasRollback)
+}
+func (a *mutationAudit) finish() {
+	status := "error"
+	if a.partial {
+		status = "partial"
+	} else if code := a.writer.Status(); code >= 200 && code < 300 {
+		status = "ok"
+	}
+	a.record(a.id, status)
+}
+
+func openActor(key integration.APIKey) string { return key.Name + " (" + key.KeyPrefix + ")" }
+func (api *API) openAudit(r *http.Request, action, resource, id, status string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	api.audit(r.WithContext(ctx), openActor(api.openKey(r)), "open_api", action, resource, id, action, status, nil)
+}
+
+// Hash the bytes as the bounded decoder consumes them, including trailing whitespace.
+func readOpenJSON(w http.ResponseWriter, r *http.Request, into any, limit int64) (string, bool) {
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" {
+		return "", readLimitedJSON(w, r, into, limit)
+	}
+	if len(key) > 128 {
+		fail(w, 400, "Idempotency-Key 过长")
+		return "", false
+	}
+	h := sha256.New()
+	body := r.Body
+	defer func() { r.Body = body }()
+	r.Body = io.NopCloser(io.TeeReader(body, h))
+	ok := readLimitedJSON(w, r, into, limit)
+	return hex.EncodeToString(h.Sum(nil)), ok
+}
+
+type openClaim struct {
+	store          *integration.Store
+	keyID, idemKey string
+	lease          time.Time
+}
+
+func (api *API) reserveOpen(w http.ResponseWriter, r *http.Request, hash string) (openClaim, bool) {
+	return api.reserveOpenWithReplay(w, r, hash, nil)
+}
+func (api *API) reserveOpenWithReplay(w http.ResponseWriter, r *http.Request, hash string, replay func(integration.IdempotencyReservation)) (openClaim, bool) {
+	c := openClaim{store: api.Integrations, keyID: api.openKey(r).ID, idemKey: strings.TrimSpace(r.Header.Get("Idempotency-Key"))}
+	if c.idemKey == "" {
+		return c, true
+	}
+	res, err := c.store.ReserveIdempotency(r.Context(), c.keyID, c.idemKey, r.Method, r.URL.Path, hash)
+	switch {
+	case errors.Is(err, integration.ErrIdempotencyInProgress):
+		w.Header().Set("Retry-After", "2")
+		fail(w, 409, err.Error())
+	case errors.Is(err, integration.ErrIdempotencyMismatch):
+		fail(w, 409, err.Error())
+	case err != nil:
+		fail(w, 500, "无法获取幂等请求记录")
+	case res.Replayed:
+		w.Header().Set("X-Idempotency-Replayed", "true")
+		if replay != nil {
+			replay(res)
+		} else {
+			answer(w, res.Status, json.RawMessage(res.Body))
+		}
+	default:
+		c.lease = res.LeaseUntil
+		return c, true
+	}
+	return c, false
+}
+
+func (c openClaim) respond(w http.ResponseWriter, r *http.Request, status int, body any, release bool) {
+	if c.finalize(w, r, status, body, release) {
+		answer(w, status, body)
+	}
+}
+
+// Finish before writing headers. Callers supply a replay-safe response body.
+func (c openClaim) finalize(w http.ResponseWriter, r *http.Request, status int, body any, release bool) bool {
+	if c.idemKey == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer cancel()
+	var err error
+	if release {
+		err = c.store.ReleaseIdempotency(ctx, c.keyID, c.idemKey, c.lease)
+	} else {
+		var raw []byte
+		raw, err = json.Marshal(body)
+		if err == nil {
+			err = c.store.CompleteIdempotency(ctx, c.keyID, c.idemKey, c.lease, status, raw)
+		}
+	}
+	if err != nil {
+		slog.Error("finalizing Open API request", "error", err)
+		fail(w, 500, "无法保存幂等请求结果")
+		return false
+	}
+	return true
 }

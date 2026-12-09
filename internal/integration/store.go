@@ -7,9 +7,11 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"errors"
+	"github.com/jackc/pgx/v5/pgconn"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,6 +35,7 @@ var AllScopes = []string{
 	"mailboxes:read",
 	"mailboxes:write",
 	"messages:read",
+	"messages:send",
 	"webhooks:manage",
 }
 
@@ -87,6 +90,10 @@ func (key APIKey) AllowsAddress(address string) bool {
 }
 
 type Store struct {
+	touchMu           sync.Mutex
+	lastTouch         map[string]time.Time
+	touchSlots        chan struct{}
+	nextSweep         time.Time
 	box               *secretbox.Box
 	pool              *pgxpool.Pool
 	httpClient        *http.Client
@@ -97,6 +104,8 @@ type Store struct {
 func New(pool *pgxpool.Pool) *Store {
 	return &Store{
 		pool:              pool,
+		lastTouch:         make(map[string]time.Time),
+		touchSlots:        make(chan struct{}, 4),
 		httpClient:        newWebhookHTTPClient(false),
 		privateHTTPClient: newWebhookHTTPClient(true),
 		wake:              make(chan struct{}, 1),
@@ -290,55 +299,110 @@ func (store *Store) Authenticate(ctx context.Context, rawToken string) (APIKey, 
 	if err != nil {
 		return APIKey{}, err
 	}
-	go func(keyID string) {
-		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = store.pool.Exec(touchCtx, `UPDATE mcms_api_key SET last_used_at = now() WHERE id = $1`, keyID)
-	}(k.ID)
 	return k, nil
 }
 
-func (store *Store) CheckIdempotency(ctx context.Context, keyID, idemKey, method, path string) (int, []byte, bool, error) {
-	if idemKey == "" {
-		return 0, nil, false, nil
+// TouchKeyUsed is best effort. Saturation drops a touch instead of queueing work.
+func (store *Store) TouchKeyUsed(keyID string) {
+	now := time.Now()
+	store.touchMu.Lock()
+	defer store.touchMu.Unlock()
+	if now.After(store.nextSweep) {
+		for id, last := range store.lastTouch {
+			if now.Sub(last) >= 30*time.Second {
+				delete(store.lastTouch, id)
+			}
+		}
+		store.nextSweep = now.Add(30 * time.Second)
 	}
-	var status int
-	var body []byte
-	var savedMethod, savedPath string
-	err := store.pool.QueryRow(ctx, `
-		SELECT method, path, status_code, response_body
-		FROM mcms_idempotency
-		WHERE key_id = $1 AND idem_key = $2 AND created_at > now() - interval '24 hours'`,
-		keyID, idemKey,
-	).Scan(&savedMethod, &savedPath, &status, &body)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil, false, nil
+	if now.Sub(store.lastTouch[keyID]) < 30*time.Second {
+		return
 	}
-	if err != nil {
-		return 0, nil, false, err
+	select {
+	case store.touchSlots <- struct{}{}:
+	default:
+		return
 	}
-	if savedMethod != method || savedPath != path {
-		return 0, nil, false, errors.New("Idempotency-Key 已被其他接口使用")
-	}
-	return status, body, true, nil
+	store.lastTouch[keyID] = now
+	go func() {
+		defer func() { <-store.touchSlots }()
+		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = store.pool.Exec(touchCtx, `UPDATE mcms_api_key SET last_used_at = now() WHERE id = $1`, keyID)
+	}()
 }
 
-func (store *Store) SaveIdempotency(ctx context.Context, keyID, idemKey, method, path string, status int, body []byte) error {
-	if idemKey == "" {
+var (
+	ErrIdempotencyMismatch   = errors.New("Idempotency-Key 已被其他请求使用")
+	ErrIdempotencyInProgress = errors.New("请求正在处理中")
+	ErrLeaseLost             = errors.New("幂等请求租约已失效")
+)
+
+type IdempotencyReservation struct {
+	Acquired, Replayed bool
+	LeaseUntil         time.Time
+	Status             int
+	Body               []byte
+}
+
+func (store *Store) ReserveIdempotency(ctx context.Context, keyID, idemKey, method, path, requestHash string) (IdempotencyReservation, error) {
+	var res IdempotencyReservation
+	err := pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `INSERT INTO mcms_idempotency (key_id,idem_key,method,path,request_hash,state,lease_until)
+ VALUES ($1,$2,$3,$4,$5,'in_progress',now()+CASE WHEN $3='POST' AND $4='/open/v1/messages/send' THEN interval '120 seconds' ELSE interval '60 seconds' END)
+ ON CONFLICT (key_id,idem_key) DO UPDATE SET method=excluded.method,path=excluded.path,
+ request_hash=excluded.request_hash,state='in_progress',status_code=0,response_body='{}',
+ lease_until=excluded.lease_until,created_at=now(),expires_at=excluded.expires_at
+ WHERE mcms_idempotency.expires_at <= now() OR (mcms_idempotency.state='in_progress' AND
+ mcms_idempotency.method=excluded.method AND mcms_idempotency.path=excluded.path AND
+ mcms_idempotency.request_hash<>'' AND mcms_idempotency.request_hash=excluded.request_hash AND
+ (mcms_idempotency.lease_until IS NULL OR mcms_idempotency.lease_until <= now())) RETURNING lease_until`, keyID, idemKey, method, path, requestHash).Scan(&res.LeaseUntil)
+		if err == nil {
+			res.Acquired = true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		// ON CONFLICT holds the active row lock until this transaction returns.
+		var m, p, h, state string
+		if err = tx.QueryRow(ctx, `SELECT method,path,request_hash,state,status_code,response_body FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2`, keyID, idemKey).Scan(&m, &p, &h, &state, &res.Status, &res.Body); err != nil {
+			return err
+		}
+		if m != method || p != path || h == "" || h != requestHash {
+			return ErrIdempotencyMismatch
+		}
+		if state == "in_progress" {
+			return ErrIdempotencyInProgress
+		}
+		res.Replayed = true
 		return nil
+	})
+	return res, err
+}
+func (store *Store) CompleteIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time, status int, body []byte) error {
+	return completeIdempotency(ctx, store.pool, keyID, idemKey, lease, status, body)
+}
+func CompleteIdempotencyTx(ctx context.Context, tx pgx.Tx, keyID, idemKey string, lease time.Time, status int, body []byte) error {
+	return completeIdempotency(ctx, tx, keyID, idemKey, lease, status, body)
+}
+func completeIdempotency(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, keyID, idemKey string, lease time.Time, status int, body []byte) error {
+	tag, err := db.Exec(ctx, `UPDATE mcms_idempotency SET state='completed',lease_until=NULL,status_code=$4,response_body=$5::jsonb WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3`, keyID, idemKey, lease, status, body)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrLeaseLost
 	}
-	_, err := store.pool.Exec(ctx, `
-		INSERT INTO mcms_idempotency (key_id, idem_key, method, path, status_code, response_body, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, now())
-		ON CONFLICT (key_id, idem_key) DO UPDATE
-		SET method = excluded.method, path = excluded.path, status_code = excluded.status_code,
-		    response_body = excluded.response_body, created_at = excluded.created_at
-		WHERE mcms_idempotency.created_at <= now() - interval '24 hours'`,
-		keyID, idemKey, method, path, status, string(body))
 	return err
 }
-
+func (store *Store) ReleaseIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time) error {
+	tag, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3`, keyID, idemKey, lease)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrLeaseLost
+	}
+	return err
+}
 func (store *Store) PruneExpiredIdempotency(ctx context.Context) error {
-	_, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE created_at <= now() - interval '24 hours'`)
+	_, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE expires_at <= now()`)
 	return err
 }

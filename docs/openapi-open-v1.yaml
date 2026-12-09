@@ -1,0 +1,1702 @@
+openapi: 3.1.0
+info:
+  title: MCMS Open API
+  version: 1.0.0
+  description: Bearer API keys carry scopes and optional domain restrictions. Reads refill at 120/minute (burst
+    30), writes at 30/minute (burst 10), per key and server instance. webhooks:manage is reserved.
+servers:
+- url: /open/v1
+security:
+- BearerAuth: []
+paths:
+  /health:
+    get:
+      summary: Inspect key permissions and service health
+      description: Available to any authenticated key.
+      responses:
+        '200':
+          description: Inspect key permissions and service health
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '401':
+          $ref: '#/components/responses/401'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
+  /domains:
+    get:
+      summary: List authorized domains
+      description: Requires domains:read.
+      responses:
+        '200':
+          description: List authorized domains
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  domains:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Entry'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+    post:
+      summary: Create a domain
+      description: Requires domains:write.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+              required:
+              - name
+              additionalProperties: false
+      responses:
+        '201':
+          description: Create a domain
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-Idempotency-Replayed:
+              $ref: '#/components/headers/X-Idempotency-Replayed'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  domain:
+                    $ref: '#/components/schemas/Entry'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/500'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /domains/{id}/dns:
+    get:
+      summary: Inspect domain DNS records and optional checks
+      description: Requires domains:read.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: check
+        in: query
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: Inspect domain DNS records and optional checks
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSView'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /mailboxes:
+    get:
+      summary: List authorized mailboxes
+      description: Requires mailboxes:read.
+      parameters:
+      - name: domain
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: List authorized mailboxes
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mailboxes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Mailbox'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
+    post:
+      summary: Create a mailbox and return connection details
+      description: Requires mailboxes:write.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain:
+                  type: string
+                domainId:
+                  type: string
+                localPart:
+                  type: string
+                aliases:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/AliasInput'
+                password:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+                autoGeneratePassword:
+                  type: boolean
+              required:
+              - localPart
+              description: Supply domain or domainId, and password or autoGeneratePassword.
+              additionalProperties: false
+      responses:
+        '201':
+          description: Create a mailbox and return connection details
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-Idempotency-Replayed:
+              $ref: '#/components/headers/X-Idempotency-Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedMailbox'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/500'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /mailboxes/{address}/settings:
+    patch:
+      summary: Update quota or description
+      description: Requires mailboxes:write.
+      parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quotaBytes:
+                  type: integer
+                description:
+                  type: string
+              additionalProperties: false
+      responses:
+        '200':
+          description: Update quota or description
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mailbox:
+                    $ref: '#/components/schemas/MailboxRecord'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /mailboxes/{address}/password:
+    patch:
+      summary: Reset mailbox password
+      description: Requires mailboxes:write.
+      parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+                autoGeneratePassword:
+                  type: boolean
+              additionalProperties: false
+      responses:
+        '200':
+          description: Reset mailbox password
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  address:
+                    type: string
+                  password:
+                    type: string
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /mailboxes/{address}/aliases:
+    put:
+      summary: Replace mailbox aliases
+      description: Requires mailboxes:write.
+      parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                aliases:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/AliasInput'
+              additionalProperties: false
+      responses:
+        '200':
+          description: Replace mailbox aliases
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  address:
+                    type: string
+                  aliases:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MailboxAlias'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /mailboxes/{address}:
+    delete:
+      summary: Delete mailbox
+      description: Requires mailboxes:write.
+      parameters:
+      - name: address
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Delete mailbox
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  address:
+                    type: string
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /messages:
+    get:
+      summary: Search inbound mail
+      description: Requires messages:read.
+      parameters:
+      - name: domain
+        in: query
+        schema:
+          type: string
+      - name: mailbox
+        in: query
+        schema:
+          type: string
+      - name: folder
+        in: query
+        schema:
+          type: string
+      - name: q
+        in: query
+        schema:
+          type: string
+      - name: unread
+        in: query
+        schema:
+          type: boolean
+      - name: starred
+        in: query
+        schema:
+          type: boolean
+      - name: attachments
+        in: query
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 30
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+      responses:
+        '200':
+          description: Search inbound mail
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Result'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
+  /messages/{mailbox}/{id}:
+    get:
+      summary: Read inbound message
+      description: Requires messages:read.
+      parameters:
+      - name: mailbox
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Read inbound message
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDetail'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /messages/{mailbox}/{id}/raw:
+    get:
+      summary: Download raw RFC 5322 message
+      description: Requires messages:read.
+      parameters:
+      - name: mailbox
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Download raw RFC 5322 message
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /messages/{mailbox}/{id}/attachments/{part}:
+    get:
+      summary: Download attachment by blob ID
+      description: Requires messages:read.
+      parameters:
+      - name: mailbox
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: part
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Download attachment by blob ID
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
+  /sync/messages:
+    get:
+      summary: Read incremental message page
+      description: Requires messages:read.
+      parameters:
+      - name: domain
+        in: query
+        schema:
+          type: string
+      - name: mailbox
+        in: query
+        schema:
+          type: string
+      - name: cursor
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 50
+      responses:
+        '200':
+          description: Read incremental message page
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPage'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
+  /export/messages:
+    get:
+      summary: Export one Item JSON object per line. A mid-stream failure aborts the HTTP transfer.
+      description: Requires messages:read.
+      parameters:
+      - name: domain
+        in: query
+        schema:
+          type: string
+      - name: mailbox
+        in: query
+        schema:
+          type: string
+      - name: folder
+        in: query
+        schema:
+          type: string
+      - name: q
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 5000
+          default: 1000
+      responses:
+        '200':
+          description: Export one Item JSON object per line. A mid-stream failure aborts the HTTP transfer.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
+  /messages/send:
+    post:
+      summary: Submit outbound mail
+      description: Requires messages:send.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Send'
+      responses:
+        '200':
+          description: Submit outbound mail
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-Idempotency-Replayed:
+              $ref: '#/components/headers/X-Idempotency-Replayed'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    $ref: '#/components/schemas/SentMessage'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/Send500'
+        '502':
+          $ref: '#/components/responses/Send502'
+        '503':
+          $ref: '#/components/responses/503'
+  /sent:
+    get:
+      summary: List delivery receipts for current authorized mailbox identities
+      description: Requires messages:send or messages:read.
+      parameters:
+      - name: mailbox
+        in: query
+        schema:
+          type: string
+      - name: q
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 30
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+      responses:
+        '200':
+          description: List delivery receipts for current authorized mailbox identities
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SentListResult'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/500'
+        '503':
+          $ref: '#/components/responses/503'
+  /sent/{id}:
+    get:
+      summary: Read delivery receipt
+      description: Requires messages:send or messages:read.
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Read delivery receipt
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    $ref: '#/components/schemas/SentMessage'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/500'
+        '503':
+          $ref: '#/components/responses/503'
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Optional key of up to 128 bytes. Use identical body bytes on retry. Completed responses replay
+        for 24 hours, excluding generated passwords. Send keys additionally deduplicate against the durable outbound
+        receipt for the mailbox UID. Use a fresh key for each new delivery.
+      schema:
+        type: string
+        maxLength: 128
+  headers:
+    X-RateLimit-Limit:
+      description: Token refill rate per minute.
+      schema:
+        type: integer
+    X-RateLimit-Remaining:
+      description: Whole tokens remaining in the current read or write bucket.
+      schema:
+        type: integer
+    Retry-After:
+      description: Seconds to wait before retrying, when supplied.
+      schema:
+        type: integer
+    X-Idempotency-Replayed:
+      description: Present with value true on a cached response.
+      schema:
+        type: boolean
+  responses:
+    '400':
+      description: Invalid input or unavailable outbound route.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '401':
+      description: Missing, invalid or disabled API key.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    '403':
+      description: Scope or domain authorization denied. Mailbox deletion requires access to every attached alias domain.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '404':
+      description: Resource missing or outside authorized mailboxes.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '409':
+      description: Resource or retry conflict, changed idempotent request, deleted Sent replay (sentId), or active reservation or pending delivery (Retry-After = 2).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+        X-Idempotency-Replayed:
+          $ref: '#/components/headers/X-Idempotency-Replayed'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+    '415':
+      description: Expected application/json.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '429':
+      description: Per-key rate limit, send concurrency limit or relay daily quota reached.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+    '500':
+      description: Storage or finalization error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '502':
+      description: Upstream mail service failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    '503':
+      description: Required service unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+    Send500:
+      description: Delivery or receipt finalization failed. Inspect message status and per-recipient deliveries
+        before retrying.
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SendError'
+    Send502:
+      description: Terminal failed, partial or unknown delivery. Inspect per-recipient outcomes before retrying.
+      headers:
+        X-Idempotency-Replayed:
+          $ref: '#/components/headers/X-Idempotency-Replayed'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/X-RateLimit-Limit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/X-RateLimit-Remaining'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SendError'
+  schemas:
+    MailboxAlias:
+      type: object
+      properties:
+        address:
+          type: string
+        localPart:
+          type: string
+        domainId:
+          type: string
+        domainName:
+          type: string
+        enabled:
+          type: boolean
+        description:
+          type: string
+      required:
+      - address
+      - localPart
+      - domainId
+      - domainName
+      - enabled
+    AliasInput:
+      type: object
+      properties:
+        address:
+          type: string
+        domainName:
+          type: string
+        localPart:
+          type: string
+        domainId:
+          type: string
+        domain:
+          type: string
+        enabled:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+        description:
+          type: string
+    MailboxRecord:
+      type: object
+      properties:
+        mailboxUid:
+          type: string
+        address:
+          type: string
+        domainId:
+          type: string
+        accountId:
+          type: string
+        usedBytes:
+          type: integer
+        quotaBytes:
+          type: integer
+        description:
+          type: string
+        aliases:
+          type: array
+          items:
+            $ref: '#/components/schemas/MailboxAlias'
+      required:
+      - mailboxUid
+      - address
+      - domainId
+      - accountId
+      - usedBytes
+      - quotaBytes
+      - description
+      - aliases
+    Entry:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        catchAll:
+          type: string
+        dkimCount:
+          type: integer
+        mailboxCount:
+          type: integer
+        checkedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        health:
+          type: string
+      required:
+      - id
+      - name
+      - enabled
+      - catchAll
+      - dkimCount
+      - mailboxCount
+      - health
+    DNSView:
+      type: object
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Check'
+        checkedAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - records
+      - checks
+    Record:
+      type: object
+      properties:
+        type:
+          type: string
+        name:
+          type: string
+        value:
+          type: string
+      required:
+      - type
+      - name
+      - value
+    Check:
+      type: object
+      properties:
+        status:
+          type: string
+        detail:
+          type: string
+        actual:
+          type: array
+          items:
+            type: string
+      required:
+      - status
+      - detail
+      - actual
+      allOf:
+      - $ref: '#/components/schemas/Record'
+    SendAttachmentInput:
+      type: object
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+        contentBase64:
+          type: string
+    SentAttachmentMeta:
+      type: object
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+        size:
+          type: integer
+      required:
+      - name
+      - type
+      - size
+    RetryRecipients:
+      type: object
+      properties:
+        to:
+          type: array
+          items:
+            type: string
+        cc:
+          type: array
+          items:
+            type: string
+        bcc:
+          type: array
+          items:
+            type: string
+      required:
+      - to
+      - cc
+      - bcc
+    SentMessage:
+      type: object
+      properties:
+        retryableRecipients:
+          anyOf:
+          - $ref: '#/components/schemas/RetryRecipients'
+          - type: 'null'
+        retryOf:
+          type: string
+        references:
+          type: string
+        deliveries:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliveryOutcome'
+        id:
+          type: string
+        mailboxId:
+          type: string
+        fromAddress:
+          type: string
+        fromName:
+          type: string
+        to:
+          type: array
+          items:
+            type: string
+        cc:
+          type: array
+          items:
+            type: string
+        bcc:
+          type: array
+          items:
+            type: string
+        subject:
+          type: string
+        text:
+          type: string
+        html:
+          type: string
+        snippet:
+          type: string
+        messageId:
+          type: string
+        inReplyTo:
+          type: string
+        relayId:
+          type: string
+        relayName:
+          type: string
+        status:
+          type: string
+        errorMessage:
+          type: string
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/SentAttachmentMeta'
+        sizeBytes:
+          type: integer
+        actor:
+          type: string
+        sentAt:
+          type: string
+          format: date-time
+      required:
+      - references
+      - deliveries
+      - id
+      - mailboxId
+      - fromAddress
+      - fromName
+      - to
+      - cc
+      - bcc
+      - subject
+      - text
+      - html
+      - snippet
+      - messageId
+      - inReplyTo
+      - relayId
+      - relayName
+      - status
+      - errorMessage
+      - attachments
+      - sizeBytes
+      - actor
+      - sentAt
+    SentMessageSummary:
+      type: object
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliveryOutcome'
+        id:
+          type: string
+        mailboxId:
+          type: string
+        fromAddress:
+          type: string
+        fromName:
+          type: string
+        to:
+          type: array
+          items:
+            type: string
+        cc:
+          type: array
+          items:
+            type: string
+        subject:
+          type: string
+        snippet:
+          type: string
+        relayId:
+          type: string
+        relayName:
+          type: string
+        status:
+          type: string
+        errorMessage:
+          type: string
+        hasAttachments:
+          type: boolean
+        attachmentCount:
+          type: integer
+        sizeBytes:
+          type: integer
+        sentAt:
+          type: string
+          format: date-time
+      required:
+      - deliveries
+      - id
+      - mailboxId
+      - fromAddress
+      - fromName
+      - to
+      - cc
+      - subject
+      - snippet
+      - relayId
+      - relayName
+      - status
+      - errorMessage
+      - hasAttachments
+      - attachmentCount
+      - sizeBytes
+      - sentAt
+    SentListResult:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SentMessageSummary'
+        hasMore:
+          type: boolean
+        total:
+          type: integer
+      required:
+      - items
+      - hasMore
+      - total
+    DeliveryOutcome:
+      type: object
+      properties:
+        target:
+          type: string
+        recipients:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+        error:
+          type: string
+        sentAt:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - target
+      - recipients
+      - status
+      - error
+      - sentAt
+    Item:
+      type: object
+      properties:
+        id:
+          type: string
+        syncSeq:
+          type: integer
+        mailboxId:
+          type: string
+        address:
+          type: string
+        subject:
+          type: string
+        from:
+          type: string
+        to:
+          type: string
+        receivedAt:
+          type: string
+          format: date-time
+        snippet:
+          type: string
+        unread:
+          type: boolean
+        starred:
+          type: boolean
+        hasAttachments:
+          type: boolean
+        folderRoles:
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - syncSeq
+      - mailboxId
+      - address
+      - subject
+      - from
+      - to
+      - receivedAt
+      - snippet
+      - unread
+      - starred
+      - hasAttachments
+    Result:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Item'
+        hasMore:
+          type: boolean
+      required:
+      - items
+      - hasMore
+    SyncPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Item'
+        nextCursor:
+          type: integer
+        hasMore:
+          type: boolean
+      required:
+      - items
+      - nextCursor
+      - hasMore
+    Health:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        keyId:
+          type: string
+        keyName:
+          type: string
+        allowedDomains:
+          type: array
+          items:
+            type: string
+        scopes:
+          type: array
+          items:
+            enum:
+            - domains:read
+            - domains:write
+            - mailboxes:read
+            - mailboxes:write
+            - messages:read
+            - messages:send
+            - webhooks:manage
+        mxHost:
+          type: string
+    Mailbox:
+      type: object
+      properties:
+        id:
+          type: string
+        address:
+          type: string
+        domain:
+          type: string
+        description:
+          type: string
+        usedBytes:
+          type: integer
+        quotaBytes:
+          type: integer
+        messageCount:
+          type: integer
+        unreadCount:
+          type: integer
+        lastReceivedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        aliases:
+          type: array
+          items:
+            $ref: '#/components/schemas/MailboxAlias'
+    CreatedMailbox:
+      type: object
+      properties:
+        mailbox:
+          type: object
+          properties:
+            id:
+              type: string
+            address:
+              type: string
+            domain:
+              type: string
+            aliases:
+              type: array
+              items:
+                $ref: '#/components/schemas/MailboxAlias'
+        connection:
+          type: object
+          properties:
+            host:
+              type: string
+            jmapUrl:
+              type: string
+            smtpPort:
+              type: integer
+            imapPort:
+              type: integer
+            submissionPort:
+              type: integer
+        passwordOnlyReturnedOnce:
+          type: boolean
+        password:
+          type: string
+    MessageDetail:
+      allOf:
+      - $ref: '#/components/schemas/Item'
+      - type: object
+        properties:
+          text:
+            type: string
+          html:
+            type: string
+          truncated:
+            type: boolean
+          attachments:
+            type: array
+            items:
+              type: object
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
+                type:
+                  type: string
+                size:
+                  type: integer
+    Send:
+      type: object
+      properties:
+        fromMailbox:
+          type: string
+        fromAddress:
+          type: string
+        fromName:
+          type: string
+        subject:
+          type: string
+        text:
+          type: string
+        html:
+          type: string
+        inReplyTo:
+          type: string
+        references:
+          type: string
+        retryOf:
+          type: string
+        to:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 320
+        cc:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 320
+        bcc:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 320
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/SendAttachmentInput'
+          maxItems: 5
+      required:
+      - fromMailbox
+      description: Provide at least one recipient across to, cc and bcc (50 entries total, 320 bytes per entry) and a subject
+        or body. Maximum JSON body size is 16 MiB. fromAddress must be the mailbox or an enabled, authorized alias.
+        Domain/default relay routing applies. Use Idempotency-Key for durable submission deduplication.
+      additionalProperties: false
+    Error:
+      type: object
+      properties:
+        sentId:
+          type: string
+          description: Original receipt ID on a deleted Sent replay.
+        error:
+          type: string
+      required:
+      - error
+    SendError:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          $ref: '#/components/schemas/SentMessage'

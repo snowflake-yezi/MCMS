@@ -18,6 +18,7 @@ const sentColumns = `id,mailbox_id,from_address,from_name,to_addresses,cc_addres
 const snippetSQL = `left(coalesce(nullif(text_body,''),html_body),160)`
 
 var ErrDeletePending = errors.New("邮件正在投递中，暂不可删除")
+var ErrIdempotencyMismatch = errors.New("Idempotency-Key 已被其他请求使用")
 var ErrDuplicateClientKey = errors.New("该发信草稿已提交过，原记录已删除，请新建草稿后再发")
 
 func sentHash(value string) string {
@@ -69,16 +70,20 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,1))`, keyHash); err != nil {
 			return empty, err
 		}
-		saved, err := scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE mailbox_id=$1 AND mailbox_uid=$2 AND client_key_hash=$3 AND deleted_at IS NULL`, owner, uid, keyHash))
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return saved, err
-		}
+		var hash string
 		var deleted bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mcms_sent_message WHERE client_key_hash=$1 AND deleted_at IS NOT NULL)`, keyHash).Scan(&deleted); err != nil {
+		err := tx.QueryRow(ctx, `SELECT request_hash, deleted_at IS NOT NULL FROM mcms_sent_message WHERE client_key_hash=$1 FOR SHARE`, keyHash).Scan(&hash, &deleted)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return empty, err
+		}
+		if err == nil && in.RequestHash != "" && (hash == "" || hash != in.RequestHash) {
+			return empty, ErrIdempotencyMismatch
 		}
 		if deleted {
 			return empty, ErrDuplicateClientKey
+		}
+		if err == nil {
+			return scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE mailbox_id=$1 AND mailbox_uid=$2 AND client_key_hash=$3 AND deleted_at IS NULL`, owner, uid, keyHash))
 		}
 	}
 	if in.RetryOf != "" {
@@ -128,7 +133,7 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		hashes = append(hashes, sentHash(addr))
 	}
 	id := randomID("sent_", 16)
-	saved, err := scanSent(tx.QueryRow(ctx, `INSERT INTO mcms_sent_message (`+sentColumns+`,mailbox_uid,client_key,client_key_hash,recipient_hashes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending','',$15,$16,$17,clock_timestamp(),$18,$19,$20,$21,$22,$23,$24) RETURNING `+sentColumns+`,`+snippetSQL, id, owner, in.FromAddress, in.FromName, in.To, in.Cc, in.Bcc, in.Subject, in.Text, in.HTML, mid, in.InReplyTo, relay.ID, relay.Name, attachments, len(raw), in.Actor, planDelivery(relay, in), in.References, in.RetryOf, uid, in.ClientKey, keyHash, hashes))
+	saved, err := scanSent(tx.QueryRow(ctx, `INSERT INTO mcms_sent_message (`+sentColumns+`,mailbox_uid,client_key,client_key_hash,recipient_hashes,request_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending','',$15,$16,$17,clock_timestamp(),$18,$19,$20,$21,$22,$23,$24,$25) RETURNING `+sentColumns+`,`+snippetSQL, id, owner, in.FromAddress, in.FromName, in.To, in.Cc, in.Bcc, in.Subject, in.Text, in.HTML, mid, in.InReplyTo, relay.ID, relay.Name, attachments, len(raw), in.Actor, planDelivery(relay, in), in.References, in.RetryOf, uid, in.ClientKey, keyHash, hashes, in.RequestHash))
 	if err != nil {
 		return empty, err
 	}
@@ -155,19 +160,20 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 
 const currentOwner = `mailbox_uid<>'' AND mailbox_uid=coalesce((SELECT m.mailbox_uid FROM mcms_managed_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),'static:'||mailbox_id)`
 const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + currentOwner + ` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2)
+ AND (coalesce(cardinality($4::text[]),0)=0 OR lower(split_part(from_address,'@',2))=ANY($4::text[]))
  AND ($3='' OR subject ILIKE '%'||$3||'%' OR from_address ILIKE '%'||$3||'%' OR array_to_string(to_addresses||cc_addresses||bcc_addresses,',') ILIKE '%'||$3||'%' OR text_body ILIKE '%'||$3||'%' OR html_body ILIKE '%'||$3||'%')`
 
-func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int) (SentListResult, error) {
+func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int, allowedSenderDomains ...string) (SentListResult, error) {
 	result := SentListResult{Items: []SentMessageSummary{}}
 	if limit < 1 || limit > 100 {
 		limit = 30
 	}
 	offset = max(offset, 0)
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, query).Scan(&result.Total); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, query, allowedSenderDomains).Scan(&result.Total); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $4 OFFSET $5`, owners, mailboxFilter, query, limit, offset)
+		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $5 OFFSET $6`, owners, mailboxFilter, query, allowedSenderDomains, limit, offset)
 		if err != nil {
 			return err
 		}
@@ -185,11 +191,11 @@ func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, 
 	})
 	return result, err
 }
-func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id string) (SentMessage, error) {
+func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id string, allowedSenderDomains ...string) (SentMessage, error) {
 	var m SentMessage
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var err error
-		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id)`, id, owners))
+		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND (coalesce(cardinality($3::text[]),0)=0 OR lower(split_part(from_address,'@',2))=ANY($3::text[]))`, id, owners, allowedSenderDomains))
 		if err != nil {
 			return err
 		}

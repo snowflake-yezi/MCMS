@@ -2,6 +2,8 @@ package receive
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"mcms/internal/domain"
+	"mcms/internal/integration"
 	"mcms/internal/ops"
 )
 
@@ -65,15 +68,49 @@ func (items *boundedAttachments) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type boundedAddresses []string
+
+func (items *boundedAddresses) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		*items = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('[') {
+		return errors.New("收件人列表无效")
+	}
+	var addresses boundedAddresses
+	for dec.More() {
+		if len(addresses) >= 50 {
+			return errors.New("收件人总数不能超过 50 个")
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		addr, ok := token.(string)
+		if !ok || len(addr) > 320 {
+			return errors.New("收件人地址无效")
+		}
+		addresses = append(addresses, addr)
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	*items = addresses
+	return nil
+}
+
 type sendForm struct {
 	ClientKey   string             `json:"clientKey"`
 	RetryOf     string             `json:"retryOf"`
 	FromMailbox string             `json:"fromMailbox"`
 	FromAddress string             `json:"fromAddress"`
 	FromName    string             `json:"fromName"`
-	To          []string           `json:"to"`
-	Cc          []string           `json:"cc"`
-	Bcc         []string           `json:"bcc"`
+	To          boundedAddresses   `json:"to"`
+	Cc          boundedAddresses   `json:"cc"`
+	Bcc         boundedAddresses   `json:"bcc"`
 	Subject     string             `json:"subject"`
 	Text        string             `json:"text"`
 	HTML        string             `json:"html"`
@@ -138,27 +175,78 @@ func mailActorType(admin bool) string {
 	}
 	return "user"
 }
+
+// Session and Open API sends share admission, sender validation, and receipt ownership.
+func (api *API) sendScope(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
+	key, open := r.Context().Value(openKeyCtxKey{}).(integration.APIKey)
+	if !open {
+		return api.authorizedMailboxes(w, r)
+	}
+	scope := mailboxScope{owners: map[string]string{}}
+	records, err := api.mailboxRecords(r)
+	if err != nil {
+		fail(w, 503, "读取邮箱身份失败")
+		return scope, false
+	}
+	scope.records = records
+	for _, addr := range api.addresses() {
+		if key.AllowsAddress(addr) {
+			if uid, ok := api.mailboxIdentity(addr, records); ok {
+				scope.owners[addr] = uid
+				scope.ids = append(scope.ids, addr)
+			}
+		}
+	}
+	return scope, true
+}
 func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	key, open := r.Context().Value(openKeyCtxKey{}).(integration.APIKey)
+	var audit *mutationAudit
+	if open {
+		audit = api.mutationAudit(w, r, "open.message.send", "sent_message")
+		w = audit.writer
+		defer audit.finish()
+	}
+	scope, ok := api.sendScope(w, r)
 	if !ok {
 		return
 	}
 	user, ids := scope.user, scope.ids
+	actor, slot := user.Name, user.Name
 	status, id := "error", ""
-	defer func() {
-		api.audit(r, user.Name, mailActorType(user.Admin), "mail.send", "sent_message", id, "发送邮件", status, nil)
-	}()
-	if !api.sends.acquire(user.Name) {
+	if open {
+		actor = openActor(key)
+		slot = "open:" + key.ID
+	} else {
+		defer func() {
+			api.audit(r, user.Name, mailActorType(user.Admin), "mail.send", "sent_message", id, "发送邮件", status, nil)
+		}()
+	}
+	if !api.sends.acquire(slot) {
 		fail(w, 429, "当前发信请求过多，请稍后再试")
 		return
 	}
-	defer api.sends.release(user.Name)
+	defer api.sends.release(slot)
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
 	var f sendForm
-	decoded := readLimitedJSON(w, r, &f, 16<<20)
+	var hash string
+	var decoded bool
+	if open {
+		hash, decoded = readOpenJSON(w, r, &f, 16<<20)
+	} else {
+		decoded = readLimitedJSON(w, r, &f, 16<<20)
+	}
 	_ = controller.SetReadDeadline(time.Time{})
 	if !decoded {
+		return
+	}
+	if len(f.To)+len(f.Cc)+len(f.Bcc) > 50 {
+		fail(w, 400, "收件人总数不能超过 50 个")
+		return
+	}
+	if open && f.FromMailbox == "" {
+		fail(w, 400, "请提供 fromMailbox")
 		return
 	}
 	if f.FromMailbox == "" && len(ids) == 1 {
@@ -181,6 +269,10 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if open && !key.AllowsAddress(from) {
+		fail(w, 403, "不可使用该发件地址")
+		return
+	}
 	if from != f.FromMailbox && !slices.ContainsFunc(scope.records[f.FromMailbox].Aliases, func(a domain.MailboxAlias) bool { return a.Enabled && strings.EqualFold(a.Address, from) }) {
 		fail(w, 403, "不可使用该发件地址")
 		return
@@ -189,41 +281,119 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := scope.owners[f.FromMailbox]
-	m, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: user.Name, Attachments: f.Attachments})
+	var claim openClaim
+	if open {
+		if f.ClientKey != "" {
+			fail(w, 400, "请使用 Idempotency-Key 请求头")
+			return
+		}
+		// Bind a replay to this mailbox incarnation, even if the address is reused.
+		if hash != "" {
+			fingerprint := sha256.Sum256([]byte(hash + ":" + uid))
+			hash = hex.EncodeToString(fingerprint[:])
+		}
+		claim, ok = api.reserveOpenWithReplay(w, r, hash, func(res integration.IdempotencyReservation) { api.replaySend(w, r, scope, key, res, audit) })
+		if !ok {
+			return
+		}
+		if claim.idemKey != "" {
+			f.ClientKey = "open:" + key.ID + ":" + claim.idemKey
+		}
+	} else if strings.HasPrefix(f.ClientKey, "open:") {
+		fail(w, 400, "clientKey 无效")
+		return
+	}
+	m, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments})
 	id = m.ID
-	status = sendResponse(w, m, err)
+	if !open {
+		status = sendResponse(w, m, err)
+		return
+	}
+	code, body := sendResult(m, err)
+	audit.id = m.ID
+	if m.Status == "pending" {
+		audit.partial = err != nil
+		w.Header().Set("Retry-After", "2")
+		fail(w, 409, integration.ErrIdempotencyInProgress.Error())
+		return
+	}
+	if m.ID == "" {
+		claim.respond(w, r, code, body, true)
+		return
+	}
+	if !slices.Contains([]string{"sent", "failed", "partial", "unknown"}, m.Status) {
+		fail(w, 500, "无法确认发信状态")
+		return
+	}
+	audit.partial = m.Status == "partial"
+	if claim.finalize(w, r, code, sendReference{m.ID, m.Status}, false) {
+		answer(w, code, body)
+	} else {
+		audit.partial = true
+	}
+}
+
+type sendReference struct {
+	ID     string `json:"sentId"`
+	Status string `json:"status"`
+}
+
+func (api *API) replaySend(w http.ResponseWriter, r *http.Request, scope mailboxScope, key integration.APIKey, res integration.IdempotencyReservation, audit *mutationAudit) {
+	var ref sendReference
+	if err := json.Unmarshal(res.Body, &ref); err != nil || ref.ID == "" {
+		fail(w, 409, "无法验证发信记录")
+		return
+	}
+	audit.id = ref.ID
+	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, ref.ID, key.AllowedDomains...)
+	if errors.Is(err, ops.ErrNotFound) {
+		answer(w, 409, map[string]string{"error": "该发信请求已提交过，原发信记录已删除", "sentId": ref.ID})
+		return
+	}
+	if err != nil {
+		sentError(w, err)
+		return
+	}
+	audit.partial = m.Status == "partial"
+	sendResponse(w, m, nil)
 }
 
 func sendResponse(w http.ResponseWriter, m ops.SentMessage, err error) string {
+	code, body := sendResult(m, err)
+	answer(w, code, body)
+	if code == 200 {
+		return "ok"
+	}
+	return "error"
+}
+func sendResult(m ops.SentMessage, err error) (int, any) {
 	switch {
 	case errors.Is(err, ops.ErrUnauthorizedSender):
-		fail(w, 403, err.Error())
-	case errors.Is(err, ops.ErrRetryConflict), errors.Is(err, ops.ErrDuplicateClientKey):
-		fail(w, 409, err.Error())
+		return 403, map[string]string{"error": err.Error()}
+	case errors.Is(err, ops.ErrRetryConflict), errors.Is(err, ops.ErrDuplicateClientKey), errors.Is(err, ops.ErrIdempotencyMismatch):
+		return 409, map[string]string{"error": err.Error()}
 	case err == nil && m.Status != "sent":
 		detail := m.ErrorMessage
 		if detail == "" {
 			detail = "投递未完成，请查看已发送记录"
 		}
-		answer(w, 502, map[string]any{"error": detail, "message": m})
+		return 502, map[string]any{"error": detail, "message": m}
 	case err == nil:
-		answer(w, 200, map[string]any{"message": m})
-		return "ok"
+		return 200, map[string]any{"message": m}
 	case errors.Is(err, ops.ErrDailyLimitReached):
-		fail(w, 429, err.Error())
+		return 429, map[string]string{"error": err.Error()}
 	case m.Status == "pending":
-		answer(w, 500, map[string]any{"error": err.Error(), "message": m})
+		return 500, map[string]any{"error": err.Error(), "message": m}
 	case m.ID != "":
-		answer(w, 502, map[string]any{"error": err.Error(), "message": m})
+		return 502, map[string]any{"error": err.Error(), "message": m}
 	case errors.Is(err, ops.ErrInvalidMail), errors.Is(err, ops.ErrRelayUnavailable):
-		fail(w, 400, err.Error())
+		return 400, map[string]string{"error": err.Error()}
 	default:
-		fail(w, 500, "发信记录处理失败，请核实投递结果后再重试")
+		return 500, map[string]string{"error": "发信记录处理失败，请核实投递结果后再重试"}
 	}
-	return "error"
 }
 func (api *API) listSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	scope, ok := api.sendScope(w, r)
 	if !ok {
 		return
 	}
@@ -252,7 +422,7 @@ func (api *API) listSent(w http.ResponseWriter, r *http.Request) {
 	if !api.requireOps(w) {
 		return
 	}
-	result, err := api.Ops.ListSentMessages(r.Context(), scope.owners, mailbox, q.Get("q"), limit, offset)
+	result, err := api.Ops.ListSentMessages(r.Context(), scope.owners, mailbox, q.Get("q"), limit, offset, api.openKey(r).AllowedDomains...)
 	if err != nil {
 		fail(w, 500, "读取发信记录失败")
 		return
@@ -269,11 +439,11 @@ func sentError(w http.ResponseWriter, err error) {
 	}
 }
 func (api *API) getSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	scope, ok := api.sendScope(w, r)
 	if !ok || !api.requireOps(w) {
 		return
 	}
-	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, chi.URLParam(r, "id"))
+	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, chi.URLParam(r, "id"), api.openKey(r).AllowedDomains...)
 	if err != nil {
 		sentError(w, err)
 		return

@@ -1,23 +1,31 @@
 package receive
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"mcms/internal/ops"
+	"mcms/internal/receiveconfig"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"io"
 	"mcms/internal/domain"
 	"mcms/internal/domaincore"
+	"mcms/internal/inbox"
 	"mcms/internal/integration"
 )
 
@@ -65,6 +73,18 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 	var failSetAliases atomic.Bool
 	var createdAccounts atomic.Int32
 	var deletedAccounts atomic.Int32
+	liveAccounts := map[string]map[string]any{
+		"legacy": {
+			"id": "legacy", "@type": "User", "domainId": "dom_allowed",
+			"emailAddress": "legacy@allowed.test",
+			"aliases":      map[string]any{"x": map[string]any{"name": "private", "domainId": "dom_forbidden"}},
+		},
+		"acct_stale_live": {
+			"id": "acct_stale_live", "@type": "User", "domainId": "dom_allowed",
+			"emailAddress": "stale@allowed.test",
+			"aliases":      map[string]any{"y": map[string]any{"name": "unreconciled", "domainId": "dom_forbidden"}},
+		},
+	}
 
 	mockStalwart := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -82,12 +102,37 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 
 		var result string
 		switch method {
+		case "x:Account/query":
+			ids := make([]string, 0, len(liveAccounts))
+			for id := range liveAccounts {
+				ids = append(ids, id)
+			}
+			raw, _ := json.Marshal(map[string]any{"ids": ids})
+			result = string(raw)
+		case "x:Account/get":
+			list := make([]map[string]any, 0, len(liveAccounts))
+			for _, acct := range liveAccounts {
+				list = append(list, acct)
+			}
+			raw, _ := json.Marshal(map[string]any{"list": list})
+			result = string(raw)
 		case "x:Account/set":
 			if createMap, ok := args["create"].(map[string]any); ok && len(createMap) > 0 {
 				n := createdAccounts.Add(1)
 				createdObj := map[string]any{}
-				for k := range createMap {
-					createdObj[k] = map[string]any{"id": fmt.Sprintf("acct_%d", n)}
+				for k, v := range createMap {
+					id := fmt.Sprintf("acct_%d", n)
+					createdObj[k] = map[string]any{"id": id}
+					if m, ok := v.(map[string]any); ok {
+						email, _ := m["emailAddress"].(string)
+						if email == "" {
+							if name, _ := m["name"].(string); name != "" {
+								email = name + "@allowed.test"
+							}
+						}
+						acct := map[string]any{"id": id, "@type": "User", "domainId": m["domainId"], "emailAddress": email}
+						liveAccounts[id] = acct
+					}
 				}
 				raw, _ := json.Marshal(map[string]any{"created": createdObj})
 				result = string(raw)
@@ -152,7 +197,10 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	api := &API{Directory: dir, Integrations: integrations}
+	api := &API{Directory: dir, Integrations: integrations, Ops: ops.New(pool)}
+	if err := api.Ops.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
 	router := chi.NewRouter()
 	api.registerOpenAPI(router)
 
@@ -252,15 +300,346 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 	}
 
 	// Replay returns 201 with X-Idempotency-Replayed and NO password field.
-	replay := doReq("POST", "/open/v1/mailboxes", map[string]any{
+	mismatch := doReq("POST", "/open/v1/mailboxes", map[string]any{
 		"domain":               "allowed.test",
 		"localPart":            "bob",
 		"autoGeneratePassword": true,
 	}, "idem-bob-1")
+	if mismatch.Code != 409 {
+		t.Fatalf("expected fingerprint conflict, got %d", mismatch.Code)
+	}
+	replay := doReq("POST", "/open/v1/mailboxes", map[string]any{"domain": "allowed.test", "localPart": "bob", "autoGeneratePassword": true, "aliases": []map[string]any{{"localPart": "support", "domain": "allowed.test"}}}, "idem-bob-1")
 	if replay.Code != 201 || replay.Header().Get("X-Idempotency-Replayed") != "true" {
 		t.Fatalf("expected replayed 201, got %d headers=%v", replay.Code, replay.Header())
 	}
 	if strings.Contains(replay.Body.String(), pass) || strings.Contains(replay.Body.String(), `"password"`) {
 		t.Fatalf("replayed response leaked password: %s", replay.Body.String())
+	}
+	t.Run("delete checks stored and live aliases", func(t *testing.T) {
+		api.openRates = openRateLimiter{}
+		if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES('legacy@allowed.test','dom_allowed',''),('stale@allowed.test','dom_allowed','acct_stale_live')`); err != nil {
+			t.Fatal(err)
+		}
+		before := deletedAccounts.Load()
+		for _, address := range []string{"existing@allowed.test", "legacy@allowed.test", "stale@allowed.test"} {
+			w := doReq("DELETE", "/open/v1/mailboxes/"+address, nil, "")
+			if w.Code != 403 || deletedAccounts.Load() != before {
+				t.Fatal(address, w.Code, w.Body.String())
+			}
+		}
+	})
+	t.Run("failed completion rolls back mailbox and releases reservation", func(t *testing.T) {
+		api.openRates = openRateLimiter{}
+		input := map[string]any{"domain": "allowed.test", "localPart": "atomic", "autoGeneratePassword": true}
+		if _, err := pool.Exec(ctx, `ALTER TABLE mcms_idempotency ADD CONSTRAINT fail_receipt CHECK (idem_key<>'atomic' OR state<>'completed')`); err != nil {
+			t.Fatal(err)
+		}
+		before := deletedAccounts.Load()
+		w := doReq("POST", "/open/v1/mailboxes", input, "atomic")
+		if w.Code != 502 || deletedAccounts.Load() != before+1 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		var rolledBack bool
+		if err := pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM mcms_managed_mailbox WHERE address='atomic@allowed.test') AND NOT EXISTS(SELECT FROM mcms_idempotency WHERE idem_key='atomic')`).Scan(&rolledBack); err != nil || !rolledBack {
+			t.Fatal(rolledBack, err)
+		}
+		if _, err := pool.Exec(ctx, `ALTER TABLE mcms_idempotency DROP CONSTRAINT fail_receipt`); err != nil {
+			t.Fatal(err)
+		}
+		if w = doReq("POST", "/open/v1/mailboxes", input, "atomic"); w.Code != 201 || !strings.Contains(w.Body.String(), `"password":`) {
+			t.Fatal(w.Code)
+		}
+	})
+	t.Run("partial deletion is audited", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `CREATE FUNCTION reject_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture';END $$;CREATE TRIGGER reject_delete BEFORE DELETE ON mcms_managed_mailbox FOR EACH ROW EXECUTE FUNCTION reject_delete()`); err != nil {
+			t.Fatal(err)
+		}
+		w := doReq("DELETE", "/open/v1/mailboxes/atomic@allowed.test", nil, "")
+		if w.Code != 502 {
+			t.Fatal(w.Code)
+		}
+		var audited bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mcms_audit_log WHERE action='open.mailbox.delete' AND resource_id='atomic@allowed.test' AND status='partial') AND EXISTS(SELECT FROM mcms_audit_log WHERE action='open.mailbox.delete' AND status='error')`).Scan(&audited); err != nil || !audited {
+			t.Fatal(audited, err)
+		}
+	})
+}
+
+func TestOpenSendAndScopedHistory(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx := t.Context()
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.allowed.test", "", "sync", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "me@allowed.test"}, {Address: "me@other.test"}}}, Directory: dir, Ops: ops.New(pool), Integrations: integration.New(pool)}
+	if err := api.Ops.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Integrations.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.registerOpenAPI(router)
+	key := func(scope, domain string) integration.CreatedAPIKey {
+		t.Helper()
+		k, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: "test", Scopes: []string{scope}, AllowedDomains: []string{domain}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	sender, reader, foreign := key("messages:send", "allowed.test"), key("messages:read", "allowed.test"), key("messages:read", "other.test")
+	req := func(k integration.CreatedAPIKey, method, path, body, idem string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/open/v1"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+k.Token)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", idem)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('a','allowed.test',true,'[]');INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,aliases) VALUES('me@allowed.test','a','acct','[{"address":"alias@allowed.test","enabled":true},{"address":"alias@other.test","enabled":true}]')`)
+	exec(`INSERT INTO mcms_outbound_relay(id,name,host,port,security) VALUES('smtp','test','127.0.0.1',$1,'plain')`, ln.Addr().(*net.TCPAddr).Port)
+	const path = "/messages/send"
+	const body = `{"fromMailbox":"me@allowed.test","fromAddress":"alias@allowed.test","to":["to@other.test"],"subject":"hello"}`
+	for _, tc := range []struct {
+		k      integration.CreatedAPIKey
+		body   string
+		status int
+	}{{reader, body, 403}, {sender, strings.Replace(body, "me@allowed.test", "me@other.test", 1), 403}, {sender, strings.Replace(body, "alias@allowed.test", "alias@other.test", 1), 403}, {sender, strings.Replace(body, "alias@allowed.test", "fake@allowed.test", 1), 403}, {sender, `{"fromMailbox":"me@allowed.test","relayId":"smtp"}`, 403}, {sender, `{"fromMailbox":"me@allowed.test"}`, 400}} {
+		if w := req(tc.k, "POST", path, tc.body, "delivery"); w.Code != tc.status {
+			t.Fatalf("%s: %d %s", tc.body, w.Code, w.Body.String())
+		}
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- req(sender, "POST", path, body, "delivery") }()
+	ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	conn, err := ln.Accept()
+	if err != nil {
+		select {
+		case w := <-done:
+			t.Fatalf("send: %d %s", w.Code, w.Body.String())
+		default:
+			t.Fatal(err)
+		}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if w := req(sender, "POST", path, body, "delivery"); w.Code != 409 || w.Header().Get("Retry-After") != "2" {
+		t.Fatalf("concurrent send: %d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	fmt.Fprint(conn, "220 ready\r\n")
+	for _, step := range [][2]string{{"EHLO ", "250 hello"}, {"MAIL FROM:<alias@allowed.test>", "250 ok"}, {"RCPT TO:<to@other.test>", "250 ok"}, {"DATA", "354 send"}, {"QUIT", "221 bye"}} {
+		line, err := rd.ReadLine()
+		if err != nil || !strings.HasPrefix(line, step[0]) {
+			t.Fatalf("%q: %v", line, err)
+		}
+		fmt.Fprint(conn, step[1]+"\r\n")
+		if step[0] == "DATA" {
+			if _, err := rd.ReadDotBytes(); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprint(conn, "250 accepted\r\n")
+		}
+	}
+	w := <-done
+	var data struct{ Message ops.SentMessage }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Message.Status != "sent" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	id := data.Message.ID
+	if w := req(sender, "POST", path, body, "delivery"); w.Code != 200 || w.Header().Get("X-Idempotency-Replayed") != "true" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_sent_message WHERE client_key=$1`, "open:"+sender.ID+":delivery").Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_audit_log WHERE actor_type='open_api' AND actor=$1 AND action='open.message.send' AND resource_id=$2 AND status='ok'`, openActor(sender.APIKey), id).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	for _, k := range []integration.CreatedAPIKey{sender, reader} {
+		for _, url := range []string{"/sent", "/sent/" + id} {
+			if w := req(k, "GET", url, "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), id) {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+	}
+	for _, url := range []string{"/sent/" + id, "/sent?mailbox=me%40allowed.test"} {
+		if w := req(foreign, "GET", url, "", ""); w.Code != 404 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	t.Run("sender domain filters list, count and detail", func(t *testing.T) {
+		exec(`INSERT INTO mcms_sent_message(id,mailbox_id,mailbox_uid,from_address,subject) SELECT 'hidden',mailbox_id,mailbox_uid,'alias@other.test','private' FROM mcms_sent_message WHERE id=$1`, id)
+		w := req(reader, "GET", "/sent", "", "")
+		var list ops.SentListResult
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil || list.Total != 1 || len(list.Items) != 1 || list.Items[0].ID != id {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		if w = req(reader, "GET", "/sent/hidden", "", ""); w.Code != 404 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	})
+	t.Run("durable hash and pending receipt survive expired reservation", func(t *testing.T) {
+		api.openRates = openRateLimiter{}
+		exec(`DELETE FROM mcms_idempotency WHERE idem_key='delivery'`)
+		if w := req(sender, "POST", path, strings.Replace(body, "hello", "changed", 1), "delivery"); w.Code != 409 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		exec(`UPDATE mcms_sent_message SET status='pending' WHERE id=$1`, id)
+		if w := req(sender, "POST", path, body, "delivery"); w.Code != 409 || w.Header().Get("Retry-After") != "2" {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		var active bool
+		if err := pool.QueryRow(ctx, `SELECT state='in_progress' AND response_body='{}'::jsonb AND lease_until>now()+interval '90 seconds' FROM mcms_idempotency WHERE idem_key='delivery'`).Scan(&active); err != nil || !active {
+			t.Fatal(active, err)
+		}
+		exec(`UPDATE mcms_sent_message SET status='sent' WHERE id=$1`, id)
+		exec(`UPDATE mcms_idempotency SET lease_until=now()`)
+		if w := req(sender, "POST", path, body, "delivery"); w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	})
+	t.Run("failed receipt replays live delivery detail", func(t *testing.T) {
+		api.openRates = openRateLimiter{}
+		exec(`DELETE FROM mcms_idempotency WHERE idem_key='delivery'`)
+		exec(`UPDATE mcms_sent_message SET status='failed',error_message='recipient rejected' WHERE id=$1`, id)
+		for attempt := 0; attempt < 2; attempt++ {
+			w := req(sender, "POST", path, body, "delivery")
+			if w.Code != 502 || !strings.Contains(w.Body.String(), "recipient rejected") || (w.Header().Get("X-Idempotency-Replayed") == "true") != (attempt == 1) {
+				t.Fatal(w.Code, w.Header(), w.Body.String())
+			}
+		}
+	})
+	t.Run("deleted replay cannot restore message content", func(t *testing.T) {
+		var minimal bool
+		if err := pool.QueryRow(ctx, `SELECT response_body=jsonb_build_object('sentId',$1::text,'status','failed') FROM mcms_idempotency WHERE idem_key='delivery'`, id).Scan(&minimal); err != nil || !minimal {
+			t.Fatal(minimal, err)
+		}
+		var uid string
+		if err := pool.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_managed_mailbox`).Scan(&uid); err != nil {
+			t.Fatal(err)
+		}
+		if err := api.Ops.DeleteSentMessage(ctx, map[string]string{"me@allowed.test": uid}, id); err != nil {
+			t.Fatal(err)
+		}
+		w := req(sender, "POST", path, body, "delivery")
+		if w.Code != 409 || w.Header().Get("X-Idempotency-Replayed") != "true" || !strings.Contains(w.Body.String(), id) || strings.Contains(w.Body.String(), "hello") {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		exec(`DELETE FROM mcms_idempotency`)
+		if w = req(sender, "POST", path, strings.Replace(body, "hello", "changed", 1), "delivery"); w.Code != 409 || !strings.Contains(w.Body.String(), ops.ErrIdempotencyMismatch.Error()) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		// Legacy receipt with empty request_hash must also conflict on Open API replay.
+		exec(`UPDATE mcms_sent_message SET request_hash='' WHERE id=$1`, id)
+		exec(`DELETE FROM mcms_idempotency`)
+		if w = req(sender, "POST", path, body, "delivery"); w.Code != 409 || !strings.Contains(w.Body.String(), ops.ErrIdempotencyMismatch.Error()) {
+			t.Fatal("expected 409 for legacy empty request_hash", w.Code, w.Body.String())
+		}
+	})
+	id = "previous-owner"
+	exec(`INSERT INTO mcms_sent_message(id,mailbox_id,mailbox_uid,from_address) SELECT $1,address,mailbox_uid,address FROM mcms_managed_mailbox`, id)
+	if w := req(sender, "GET", "/sent/"+id, "", ""); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	exec(`UPDATE mcms_managed_mailbox SET mailbox_uid='replacement'`)
+	if w := req(sender, "GET", "/sent/"+id, "", ""); w.Code != 404 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := req(reader, "GET", "/sent", "", ""); w.Code != 200 || strings.Contains(w.Body.String(), id) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestOpenRateLimit(t *testing.T) {
+	api := API{OpenReadRPM: 2, OpenWriteRPM: 1}
+	for _, tc := range []struct {
+		method, key      string
+		ok               bool
+		remaining, limit string
+	}{{"GET", "a", true, "1", "2"}, {"POST", "a", true, "0", "1"}, {"DELETE", "a", false, "0", "1"}, {"GET", "a", true, "0", "2"}, {"GET", "a", false, "0", "2"}, {"GET", "b", true, "1", "2"}} {
+		w := httptest.NewRecorder()
+		ok := api.allowOpenRequest(w, tc.method, tc.key)
+		if ok != tc.ok || w.Header().Get("X-RateLimit-Limit") != tc.limit || w.Header().Get("X-RateLimit-Remaining") != tc.remaining || (!ok && (w.Code != 429 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "API 调用频率超出限制"))) {
+			t.Fatal(tc, w.Code, w.Header())
+		}
+	}
+	now := time.Now().Add(3 * time.Minute)
+	api.openRates.take("new", 2, 2, now)
+	if len(api.openRates.buckets) != 1 {
+		t.Fatal("stale buckets retained")
+	}
+}
+
+type brokenExportWriter struct{ *httptest.ResponseRecorder }
+
+func (w brokenExportWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func TestOpenExportFailures(t *testing.T) {
+	pool := openAPITestDB(t)
+	api := API{Store: inbox.New(pool), Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "me@test.example"}}}}
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{{"folder=oops", 400}, {"limit=5001", 400}, {"q=" + strings.Repeat("x", 257), 400}, {"folder=all", 503}} {
+		w := httptest.NewRecorder()
+		api.openExportMessages(w, httptest.NewRequest("GET", "/export?"+tc.query, nil))
+		if w.Code != tc.code || strings.Contains(w.Header().Get("Content-Type"), "ndjson") {
+			t.Fatal(w.Code, w.Header())
+		}
+	}
+	_, err := pool.Exec(t.Context(), `CREATE VIEW mcms_inbox_message AS SELECT 'me@test.example'::text AS mailbox_id,'msg'::text AS email_id,1::bigint AS sync_seq,''::text AS subject,''::text AS sender,''::text AS recipients,now() AS received_at,''::text AS snippet,false AS unread,false AS starred,false AS has_attachments,'{}'::text[] AS folder_roles`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := brokenExportWriter{httptest.NewRecorder()}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler || w.Code != 200 {
+			t.Fatalf("abort=%v code=%d", got, w.Code)
+		}
+	}()
+	api.openExportMessages(w, httptest.NewRequest("GET", "/export", nil))
+}
+
+func TestOpenRateDenialSkipsAuthenticationQuery(t *testing.T) {
+	pool := openAPITestDB(t)
+	api := API{Integrations: integration.New(pool), OpenReadRPM: 1}
+	ctx := t.Context()
+	if err := api.Integrations.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: "admission", Scopes: []string{"messages:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.registerOpenAPI(router)
+	request := func() int {
+		r := httptest.NewRequest("GET", "/open/v1/health", nil)
+		r.Header.Set("Authorization", "Bearer "+key.Token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := request(); code != 200 {
+		t.Fatal(code)
+	}
+	pool.Close()
+	if code := request(); code != 429 {
+		t.Fatal(code)
 	}
 }

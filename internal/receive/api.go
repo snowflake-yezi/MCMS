@@ -27,25 +27,27 @@ type session struct {
 	expires     time.Time
 }
 type API struct {
-	sends        sendLimiter
-	Config       receiveconfig.Config
-	Store        *inbox.Store
-	Clients      map[string]*stalwart.Client
-	Directory    *domain.Directory
-	Registry     *domain.Registry
-	Integrations *integration.Store
-	Ops          *ops.Store
-	MXAddresses  string
-	StalwartHost string
-	PGHost       string
-	JMAPURL      string
-	boxesMutex   sync.RWMutex
-	Secure       bool
-	mutex        sync.Mutex
-	sessions     map[[32]byte]session
-	loginSlots   chan struct{}
-	failures     int
-	window       time.Time
+	openRates                 openRateLimiter
+	OpenReadRPM, OpenWriteRPM int
+	sends                     sendLimiter
+	Config                    receiveconfig.Config
+	Store                     *inbox.Store
+	Clients                   map[string]*stalwart.Client
+	Directory                 *domain.Directory
+	Registry                  *domain.Registry
+	Integrations              *integration.Store
+	Ops                       *ops.Store
+	MXAddresses               string
+	StalwartHost              string
+	PGHost                    string
+	JMAPURL                   string
+	boxesMutex                sync.RWMutex
+	Secure                    bool
+	mutex                     sync.Mutex
+	sessions                  map[[32]byte]session
+	loginSlots                chan struct{}
+	failures                  int
+	window                    time.Time
 }
 
 func answer(w http.ResponseWriter, status int, body any) {

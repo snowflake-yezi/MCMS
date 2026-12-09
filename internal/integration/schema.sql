@@ -21,6 +21,18 @@ CREATE TABLE IF NOT EXISTS mcms_idempotency (
     PRIMARY KEY (key_id, idem_key)
 );
 
+ALTER TABLE mcms_idempotency
+    ADD COLUMN IF NOT EXISTS request_hash text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'completed' CHECK (state IN ('in_progress','completed')),
+    ADD COLUMN IF NOT EXISTS lease_until timestamptz,
+    ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+    ALTER COLUMN status_code SET DEFAULT 0,
+    ALTER COLUMN response_body SET DEFAULT '{}'::jsonb;
+UPDATE mcms_idempotency SET expires_at = created_at + interval '24 hours' WHERE expires_at IS NULL;
+ALTER TABLE mcms_idempotency ALTER COLUMN expires_at SET DEFAULT now() + interval '24 hours',
+    ALTER COLUMN expires_at SET NOT NULL;
+CREATE INDEX IF NOT EXISTS mcms_idempotency_expiry_idx ON mcms_idempotency (expires_at);
+
 -- Scrub any pre-upgrade plaintext generated passwords retained in idempotency replay rows.
 UPDATE mcms_idempotency
 SET response_body = (response_body - 'password') || '{"passwordOnlyReturnedOnce":true}'::jsonb
@@ -84,3 +96,10 @@ CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_lease_idx
 
 CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_recent_idx
     ON mcms_webhook_delivery (created_at DESC);
+
+-- Replace historical send response snapshots with live receipt references. A
+-- pending snapshot can be retried against the durable Sent client key.
+UPDATE mcms_idempotency SET
+    response_body = jsonb_build_object('sentId', response_body#>>'{message,id}', 'status', response_body#>>'{message,status}'),
+    state = CASE WHEN response_body#>>'{message,status}'='pending' THEN 'in_progress' ELSE state END
+WHERE method='POST' AND path='/open/v1/messages/send' AND response_body ? 'message';

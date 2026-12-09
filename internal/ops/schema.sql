@@ -109,3 +109,5 @@ UPDATE mcms_sent_message SET recipient_hashes=ARRAY(
 UPDATE mcms_sent_message SET client_key_hash=encode(sha256(convert_to(mailbox_uid,'UTF8')||decode('00','hex')||convert_to(client_key,'UTF8')),'hex')
 WHERE mailbox_uid<>'' AND client_key<>'' AND client_key_hash='';
 CREATE UNIQUE INDEX IF NOT EXISTS mcms_sent_client_key_hash_uidx ON mcms_sent_message(client_key_hash) WHERE client_key_hash<>'';
+
+ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS request_hash text NOT NULL DEFAULT '';

@@ -23,6 +23,7 @@ type SentAttachmentMeta struct {
 	Size int64  `json:"size"`
 }
 type SendMailInput struct {
+	RequestHash string                `json:"-"`
 	ClientKey   string                `json:"clientKey"`
 	RetryOf     string                `json:"retryOf"`
 	MailboxUID  string                `json:"-"`
@@ -163,7 +164,12 @@ func normalizeRecipients(in *SendMailInput) error {
 	return nil
 }
 func (in *SendMailInput) normalize() error {
-	if len([]rune(in.ClientKey)) > 128 || strings.ContainsRune(in.ClientKey, 0) {
+	// Open API submissions namespace the 128-byte header under a server-generated key ID.
+	maxKeyLength := 128
+	if strings.HasPrefix(in.ClientKey, "open:") {
+		maxKeyLength += len("open:key_0123456789abcdef:")
+	}
+	if len([]rune(in.ClientKey)) > maxKeyLength || strings.ContainsRune(in.ClientKey, 0) {
 		return invalidMail("clientKey 无效")
 	}
 	if strings.TrimSpace(in.HTML) != "" && strings.TrimSpace(in.Text) == "" {

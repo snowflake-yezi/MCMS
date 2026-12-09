@@ -34,6 +34,7 @@ type IntegrationTab = 'keys' | 'webhooks' | 'docs'
 const scopeMeta: Record<string, { label: string; desc: string }> = {
   'mailboxes:write': { label: '远程建号 / 管别名', desc: '创建邮箱、改密、管别名与删除邮箱' },
   'mailboxes:read': { label: '读取邮箱目录', desc: '查询邮箱列表、用量与别名信息' },
+  'messages:send': { label: '发送邮件', desc: '使用授权邮箱或启用的别名发信并查询投递状态' },
   'messages:read': { label: '检索与导入邮件', desc: '跨邮箱搜信、读详情、增量游标同步与 JSONL 导出' },
   'domains:read': { label: '读取域名与 DNS', desc: '列出托管域名及 DNS 体检结果' },
   'domains:write': { label: '接入新域名', desc: '远程新增托管域名并生成 DKIM' },
@@ -482,7 +483,14 @@ curl "${origin}/open/v1/sync/messages?cursor=0&limit=100" \\
 
 # 4. 流式导出 JSONL 批量导入数据仓库
 curl -o messages.jsonl "${origin}/open/v1/export/messages?domain=${dom}&limit=1000" \\
-  -H "Authorization: Bearer $MCMS_API_KEY"`,
+  -H "Authorization: Bearer $MCMS_API_KEY"
+
+# 5. 使用授权邮箱发信；重试时保持相同的幂等键和请求正文
+curl -X POST "${origin}/open/v1/messages/send" \\
+  -H "Authorization: Bearer $MCMS_API_KEY" \\
+  -H "Idempotency-Key: send-alice-001" \\
+  -H "Content-Type: application/json" \\
+  -d '{"fromMailbox":"alice@${dom}","to":["recipient@example.net"],"subject":"Hello","text":"Hello from MCMS"}'`,
 
     python: `import hashlib, hmac, os, requests
 
@@ -538,6 +546,16 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
   }
 
   const endpoints = [
+    ['GET', '/open/v1/health', '任意有效密钥', '查看连接与授权信息'],
+    ['GET', '/open/v1/domains', 'domains:read', '列出授权域名'],
+    ['POST', '/open/v1/domains', 'domains:write', '创建域名'],
+    ['GET', '/open/v1/domains/{id}/dns', 'domains:read', '查看 DNS 记录'],
+    ['GET', '/open/v1/mailboxes', 'mailboxes:read', '列出授权邮箱'],
+    ['PATCH', '/open/v1/mailboxes/{address}/settings', 'mailboxes:write', '更新配额与备注'],
+    ['GET', '/open/v1/messages/{mailbox}/{id}/attachments/{part}', 'messages:read', '下载附件'],
+    ['POST', '/open/v1/messages/send', 'messages:send', '使用域名路由或默认中继发信'],
+    ['GET', '/open/v1/sent', 'messages:send / messages:read', '列出授权邮箱的投递记录'],
+    ['GET', '/open/v1/sent/{id}', 'messages:send / messages:read', '按记录 ID 查询投递状态'],
     ['POST', '/open/v1/mailboxes', 'mailboxes:write', '远程创建邮箱账号（支持幂等键、自动生成密码、附带别名）'],
     ['PATCH', '/open/v1/mailboxes/{address}/password', 'mailboxes:write', '远程重置指定邮箱密码'],
     ['PUT', '/open/v1/mailboxes/{address}/aliases', 'mailboxes:write', '远程配置或启停邮箱别名 / 掩码地址'],
@@ -546,7 +564,7 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
     ['GET', '/open/v1/messages/{mailbox}/{id}', 'messages:read', '读取邮件完整结构化详情（文本/HTML/附件元信息）'],
     ['GET', '/open/v1/messages/{mailbox}/{id}/raw', 'messages:read', '下载原始 .eml 邮件源码'],
     ['GET', '/open/v1/sync/messages?cursor=0', 'messages:read', '单调递增游标增量同步，供第三方定时导入'],
-    ['GET', '/open/v1/export/messages?format=jsonl', 'messages:read', '流式 JSONL 批量导出邮件数据'],
+    ['GET', '/open/v1/export/messages', 'messages:read', '流式 JSONL 批量导出邮件数据'],
   ]
 
   return (
@@ -557,7 +575,10 @@ export function verifySignature(secret, timestamp, rawBody, signature) {
             <CardTitle>快速接入代码示例</CardTitle>
             <CardDescription>
               调用 <code className="font-mono">/open/v1/*</code> 前，把 API Key 设置在运行示例的环境变量{' '}
-              <code className="font-mono">MCMS_API_KEY</code> 中。
+              <code className="font-mono">MCMS_API_KEY</code> 中。POST 可带 Idempotency-Key。24 小时内相同请求可重放，自动生成的密码只返回一次。
+              请求路径或正文字节不同会返回 409；正在处理时返回 409 和 Retry-After: 2。
+              X-RateLimit-Limit 表示每分钟的补充速率，X-RateLimit-Remaining 表示当前剩余令牌。
+              读写额度独立，超过额度时按 429 响应的 Retry-After 秒数等待。
             </CardDescription>
           </div>
           <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-white/[0.1] dark:bg-white/[0.06]">

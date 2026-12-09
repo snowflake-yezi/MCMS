@@ -286,26 +286,30 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 }
 
 func directoryError(w http.ResponseWriter, err error) {
+	status, msg := directoryFailure(err)
+	fail(w, status, msg)
+}
+func directoryFailure(err error) (int, string) {
 	switch {
 	case errors.Is(err, domain.ErrAliasRollback):
-		fail(w, 502, domain.ErrAliasRollback.Error())
+		return 502, domain.ErrAliasRollback.Error()
 	case errors.Is(err, domain.ErrForbiddenDomain):
-		fail(w, 403, err.Error())
+		return 403, err.Error()
 	case errors.Is(err, domain.ErrInvalidAlias):
-		fail(w, 400, err.Error())
+		return 400, err.Error()
 	case errors.Is(err, domaincore.ErrNotFound):
-		fail(w, 404, "找不到所选域名或邮箱，请刷新域名池")
+		return 404, "找不到所选域名或邮箱，请刷新域名池"
 	case errors.Is(err, domaincore.ErrDKIMPending):
-		fail(w, 409, "请先在 DNS 服务商发布新选择器的 TXT 记录，等待解析生效后再次执行轮换")
+		return 409, "请先在 DNS 服务商发布新选择器的 TXT 记录，等待解析生效后再次执行轮换"
 	case errors.Is(err, domaincore.ErrConflict):
-		fail(w, 409, "域名或邮箱已存在，请刷新列表或从内核同步")
+		return 409, "域名或邮箱已存在，请刷新列表或从内核同步"
 	case errors.Is(err, domain.ErrChanged):
-		fail(w, 409, err.Error())
+		return 409, err.Error()
 	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled):
-		fail(w, 400, err.Error())
+		return 400, err.Error()
 	default:
 		slog.Warn("directory operation failed", "error", err)
-		fail(w, 502, "邮件目录暂时无法完成操作，请检查服务状态后从内核同步")
+		return 502, "邮件目录暂时无法完成操作，请检查服务状态后从内核同步"
 	}
 }
 

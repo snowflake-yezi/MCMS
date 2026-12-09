@@ -32,6 +32,10 @@ func Migrate(ctx context.Context, db interface {
 }
 
 var ErrForbiddenDomain = errors.New("此 API 密钥未授权操作该别名域名")
+
+// ErrCreateNotApplied marks a failure before creation or after confirmed rollback.
+var ErrCreateNotApplied = errors.New("邮箱未创建")
+var ErrPartialMutation = errors.New("upstream mutation applied")
 var ErrAliasRollback = errors.New("别名配置失败且邮箱回滚失败，请从内核同步并检查邮箱")
 var ErrInvalidAlias = errors.New("别名地址无效、冲突或重复")
 var ErrMailbox = errors.New("邮箱名前缀可使用字母、数字和 . _ + -，不能以点开头、结尾或包含连续的点")
@@ -289,7 +293,11 @@ func (directory *Directory) Create(ctx context.Context, input string) (Entry, er
 	if err != nil {
 		return Entry{}, err
 	}
-	return directory.save(ctx, item)
+	saved, err := directory.save(ctx, item)
+	if err != nil {
+		return Entry{}, errors.Join(ErrPartialMutation, err)
+	}
+	return saved, nil
 }
 
 func (directory *Directory) Rotate(ctx context.Context, id string) (Entry, error) {
@@ -335,11 +343,11 @@ func (directory *Directory) Update(ctx context.Context, id string, enabled *bool
 }
 
 func (directory *Directory) CreateMailbox(ctx context.Context, id, local, password string) (string, error) {
-	address, _, err := directory.CreateMailboxScoped(ctx, id, local, password, nil, nil)
+	address, _, err := directory.CreateMailboxScoped(ctx, id, local, password, nil, nil, nil)
 	return address, err
 }
 
-func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, password string, inputs []AliasInput, allow func(string) bool) (string, []MailboxAlias, error) {
+func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, password string, inputs []AliasInput, allow func(string) bool, beforeCommit func(context.Context, pgx.Tx, string, []MailboxAlias) error) (string, []MailboxAlias, error) {
 	local = strings.ToLower(strings.TrimSpace(local))
 	if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
 		return "", nil, ErrMailbox
@@ -352,7 +360,7 @@ func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, 
 	defer directory.write.Unlock()
 	item, err := directory.entry(ctx, id)
 	if err != nil {
-		return "", nil, err
+		return "", nil, errors.Join(ErrCreateNotApplied, err)
 	}
 	if !item.Enabled {
 		return "", nil, ErrDisabled
@@ -366,11 +374,11 @@ func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, 
 	}
 	aliases, err := directory.validateAliases(ctx, address, id, inputs, nil, allow)
 	if err != nil {
-		return "", nil, err
+		return "", nil, errors.Join(ErrCreateNotApplied, err)
 	}
 	encoded, err := json.Marshal(aliases)
 	if err != nil {
-		return "", nil, err
+		return "", nil, errors.Join(ErrCreateNotApplied, err)
 	}
 	accountID, err := directory.core.CreateMailbox(ctx, id, local, password)
 	if err != nil {
@@ -384,26 +392,47 @@ func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, 
 			if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
 				return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
 			}
-			return "", nil, fmt.Errorf("assign mailbox aliases: %w", err)
+			return "", nil, fmt.Errorf("%w: assign mailbox aliases: %w", ErrCreateNotApplied, err)
 		}
 	}
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelSave()
+	var xid string
+	var readyToCommit bool
 	err = pgx.BeginFunc(saveCtx, directory.pool, func(tx pgx.Tx) error {
 		if err := clearIndex(saveCtx, tx, []string{address}); err != nil {
 			return err
 		}
-		_, err := tx.Exec(saveCtx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,$4::jsonb)
-			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases=excluded.aliases,description='',used_bytes=0,quota_bytes=0`, address, id, accountID, encoded)
+		err := tx.QueryRow(saveCtx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,$4::jsonb)
+			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases=excluded.aliases,description='',used_bytes=0,quota_bytes=0 RETURNING pg_current_xact_id()::text`, address, id, accountID, encoded).Scan(&xid)
+		if err == nil && beforeCommit != nil {
+			err = beforeCommit(saveCtx, tx, address, aliases)
+		}
+		readyToCommit = err == nil
 		return err
 	})
 	if err != nil {
 		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancelCleanup()
+		// A lost COMMIT acknowledgement is not evidence of rollback. Check
+		// this transaction's outcome before compensating in Stalwart.
+		if readyToCommit {
+			var state string
+			checkErr := directory.pool.QueryRow(cleanup, `SELECT pg_xact_status($1::xid8)`, xid).Scan(&state)
+			if checkErr != nil || state == "in progress" {
+				return "", nil, errors.Join(ErrPartialMutation, err, checkErr)
+			}
+			if state == "committed" {
+				if notifyErr := directory.notify(cleanup); notifyErr != nil {
+					slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
+				}
+				return address, aliases, nil
+			}
+		}
 		if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
 			return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
 		}
-		return "", nil, err
+		return "", nil, errors.Join(ErrCreateNotApplied, err)
 	}
 	if notifyErr := directory.notify(saveCtx); notifyErr != nil {
 		slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
@@ -461,7 +490,7 @@ func (directory *Directory) UpdateMailboxSettings(ctx context.Context, address s
 	}
 	directory.write.Lock()
 	defer directory.write.Unlock()
-	_, accountID, err := directory.resolveManagedAccount(ctx, address)
+	_, accountID, err := directory.resolveManagedAccount(ctx, address, nil)
 	if err != nil {
 		return MailboxRecord{}, err
 	}
@@ -470,39 +499,48 @@ func (directory *Directory) UpdateMailboxSettings(ctx context.Context, address s
 	}
 	if quotaBytes != nil {
 		if _, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET quota_bytes=$2 WHERE address=$1`, address, *quotaBytes); err != nil {
-			return MailboxRecord{}, err
+			return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
 		}
 	}
 	if cleanDesc != nil {
 		if _, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET description=$2 WHERE address=$1`, address, *cleanDesc); err != nil {
-			return MailboxRecord{}, err
+			return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
 		}
 	}
 	records, err := directory.ListMailboxRecords(ctx)
 	if err != nil {
-		return MailboxRecord{}, err
+		return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
 	}
 	rec, ok := records[address]
 	if !ok {
-		return MailboxRecord{}, domaincore.ErrNotFound
+		return MailboxRecord{}, errors.Join(ErrPartialMutation, domaincore.ErrNotFound)
 	}
 	return rec, nil
 }
 
-func (directory *Directory) resolveManagedAccount(ctx context.Context, address string) (string, string, error) {
+func (directory *Directory) resolveManagedAccount(ctx context.Context, address string, allow func(string) bool) (string, string, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	if directory.excluded[address] {
 		return "", "", domaincore.ErrNotFound
 	}
 	var domainID, accountID string
-	err := directory.pool.QueryRow(ctx, `SELECT domain_id, account_id FROM mcms_managed_mailbox WHERE address=$1`, address).Scan(&domainID, &accountID)
+	var aliases []MailboxAlias
+	err := directory.pool.QueryRow(ctx, `SELECT domain_id, account_id, aliases FROM mcms_managed_mailbox WHERE address=$1`, address).Scan(&domainID, &accountID, &aliases)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", domaincore.ErrNotFound
 	}
 	if err != nil {
 		return "", "", err
 	}
-	if accountID != "" {
+	if allow != nil {
+		for _, alias := range aliases {
+			_, dom, ok := strings.Cut(alias.Address, "@")
+			if !ok || !allow(dom) || (alias.DomainName != "" && !allow(alias.DomainName)) {
+				return "", "", ErrForbiddenDomain
+			}
+		}
+	}
+	if accountID != "" && allow == nil {
 		return domainID, accountID, nil
 	}
 	accounts, err := directory.core.ListAccounts(ctx, domainID)
@@ -510,7 +548,23 @@ func (directory *Directory) resolveManagedAccount(ctx context.Context, address s
 		return "", "", err
 	}
 	for _, acct := range accounts {
-		if strings.EqualFold(acct.EmailAddress, address) && acct.ID != "" {
+		matched := (accountID != "" && acct.ID == accountID) || (accountID == "" && strings.EqualFold(acct.EmailAddress, address) && acct.ID != "")
+		if matched {
+			if allow != nil {
+				for _, alias := range acct.Aliases {
+					d, err := directory.entry(ctx, alias.DomainID)
+					if errors.Is(err, domaincore.ErrNotFound) {
+						return "", "", ErrForbiddenDomain
+					}
+					if err != nil {
+						return "", "", err
+					}
+					if !allow(d.Name) {
+						return "", "", ErrForbiddenDomain
+					}
+				}
+				return domainID, acct.ID, nil
+			}
 			tag, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET account_id=$2, used_bytes=$3 WHERE address=$1 AND account_id=''`, address, acct.ID, acct.UsedDiskQuota)
 			if err != nil {
 				return "", "", err
@@ -531,7 +585,7 @@ func (directory *Directory) ResetMailboxPassword(ctx context.Context, address, p
 	}
 	directory.write.Lock()
 	defer directory.write.Unlock()
-	_, accountID, err := directory.resolveManagedAccount(ctx, address)
+	_, accountID, err := directory.resolveManagedAccount(ctx, address, nil)
 	if err != nil {
 		return err
 	}
@@ -642,10 +696,10 @@ func (directory *Directory) UpdateMailboxAliasesScoped(ctx context.Context, addr
 	}
 	tag, err := directory.pool.Exec(saveCtx, `UPDATE mcms_managed_mailbox SET aliases = $2::jsonb WHERE address = $1 AND account_id = $3 AND aliases = $4::jsonb`, address, saved, accountID, existingRaw)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(ErrPartialMutation, err)
 	}
 	if tag.RowsAffected() != 1 {
-		return nil, ErrChanged
+		return nil, errors.Join(ErrPartialMutation, ErrChanged)
 	}
 	return saved, nil
 }
@@ -784,10 +838,19 @@ func (directory *Directory) validateAliasesWith(ctx context.Context, db interfac
 }
 
 func (directory *Directory) DeleteMailbox(ctx context.Context, address string) error {
+	return directory.DeleteMailboxScoped(ctx, address, nil)
+}
+func (directory *Directory) DeleteMailboxScoped(ctx context.Context, address string, allow func(string) bool) error {
 	address = strings.ToLower(strings.TrimSpace(address))
 	directory.write.Lock()
 	defer directory.write.Unlock()
-	_, accountID, err := directory.resolveManagedAccount(ctx, address)
+	if allow != nil {
+		_, dom, ok := strings.Cut(address, "@")
+		if !ok || !allow(dom) {
+			return ErrForbiddenDomain
+		}
+	}
+	_, accountID, err := directory.resolveManagedAccount(ctx, address, allow)
 	if err != nil {
 		return err
 	}
@@ -802,9 +865,12 @@ func (directory *Directory) DeleteMailbox(ctx context.Context, address string) e
 		return err
 	})
 	if err != nil {
-		return err
+		return errors.Join(ErrPartialMutation, err)
 	}
-	return directory.notify(ctx)
+	if err := directory.notify(ctx); err != nil {
+		return errors.Join(ErrPartialMutation, err)
+	}
+	return nil
 }
 
 func clearIndex(ctx context.Context, tx pgx.Tx, addresses []string) error {

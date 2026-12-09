@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mcms/internal/secretbox"
 	"strings"
 	"time"
@@ -102,11 +103,14 @@ func (s *Store) RecordAudit(ctx context.Context, in AuditInput) {
 	}
 	rawMeta, _ := json.Marshal(meta)
 	id := randomID("aud_", 8)
-	_, _ = s.pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		INSERT INTO mcms_audit_log (id, actor, actor_type, action, resource_type, resource_id, summary, status, ip_address, metadata)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
 		id, actor, actorType, strings.TrimSpace(in.Action), strings.TrimSpace(in.ResourceType),
 		strings.TrimSpace(in.ResourceID), strings.TrimSpace(in.Summary), status, strings.TrimSpace(in.IPAddress), rawMeta)
+	if err != nil {
+		slog.Warn("audit insert failed", "action", in.Action, "error", err)
+	}
 }
 
 func (s *Store) ListAudit(ctx context.Context, actorType, actionFilter, query string, limit int) ([]AuditEntry, error) {

@@ -3,6 +3,7 @@ package receive
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"mcms/internal/domain"
 	"mcms/internal/stalwart"
 	"net/http"
@@ -210,6 +211,23 @@ func TestSendBodyLimits(t *testing.T) {
 		router.ServeHTTP(w, req)
 		if w.Code != 400 || len(w.deadlines) != 2 || w.deadlines[0].Before(start.Add(30*time.Second)) || !w.deadlines[1].IsZero() || api.sends.total != 0 {
 			t.Fatal(w.Code, w.deadlines)
+		}
+	}
+}
+
+func TestBoundedAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		n, size int
+		ok      bool
+	}{{50, 320, true}, {51, 5, false}, {1, 321, false}} {
+		addresses := make([]string, tc.n)
+		for i := range addresses {
+			addresses[i] = strings.Repeat("x", tc.size)
+		}
+		raw, _ := json.Marshal(addresses)
+		var got boundedAddresses
+		if err := json.Unmarshal(raw, &got); (err == nil) != tc.ok {
+			t.Fatal(tc, err)
 		}
 	}
 }
