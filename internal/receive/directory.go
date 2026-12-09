@@ -500,7 +500,7 @@ func directoryFailure(err error) (int, string) {
 		return 409, "请先在 DNS 服务商发布新选择器的 TXT 记录，等待解析生效后再次执行轮换"
 	case errors.Is(err, domaincore.ErrConflict):
 		return 409, "域名或邮箱已存在，请刷新列表或从内核同步"
-	case errors.Is(err, domain.ErrChanged):
+	case errors.Is(err, domain.ErrChanged), errors.Is(err, domain.ErrDomainNotEmpty):
 		return 409, err.Error()
 	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled):
 		return 400, err.Error()

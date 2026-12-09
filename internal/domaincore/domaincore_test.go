@@ -5,8 +5,11 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/smtp"
 	"os"
 	"slices"
@@ -150,4 +153,61 @@ func rcptForLab(address string) error {
 		return err
 	}
 	return session.Rcpt(address)
+}
+
+func TestDeleteDomainDestroysLinkedDKIM(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MethodCalls [][]json.RawMessage `json:"methodCalls"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		var method, tag string
+		_ = json.Unmarshal(req.MethodCalls[0][0], &method)
+		_ = json.Unmarshal(req.MethodCalls[0][2], &tag)
+		calls = append(calls, method)
+
+		var resp any
+		switch method {
+		case "x:DkimSignature/query":
+			resp = map[string]any{"ids": []string{"dkim-1", "dkim-2"}, "position": 0}
+		case "x:DkimSignature/set":
+			var args struct {
+				Destroy []string `json:"destroy"`
+			}
+			_ = json.Unmarshal(req.MethodCalls[0][1], &args)
+			resp = map[string]any{"destroyed": args.Destroy}
+		case "x:Domain/set":
+			var args struct {
+				Destroy []string `json:"destroy"`
+			}
+			_ = json.Unmarshal(req.MethodCalls[0][1], &args)
+			if len(calls) < 3 || calls[1] != "x:DkimSignature/set" {
+				resp = map[string]any{"notDestroyed": map[string]any{args.Destroy[0]: map[string]string{"type": "objectIsLinked"}}}
+			} else {
+				resp = map[string]any{"destroyed": args.Destroy}
+			}
+		default:
+			t.Fatalf("unexpected method %s", method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"methodResponses": [][]any{{method, resp, tag}},
+		})
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL, "svc@example.test", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.DeleteDomain(context.Background(), "dom-1"); err != nil {
+		t.Fatalf("DeleteDomain failed: %v", err)
+	}
+	want := []string{"x:DkimSignature/query", "x:DkimSignature/set", "x:Domain/set"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("expected JMAP call sequence %v, got %v", want, calls)
+	}
 }

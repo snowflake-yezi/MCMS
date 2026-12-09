@@ -23,8 +23,8 @@ CORE = 'urn:ietf:params:jmap:core'
 DESCRIPTION = 'MCMS directory service'
 RUNTIME_UID = 65532
 PERMISSIONS = {
-    'authenticate', 'impersonate', 'sysDomainQuery', 'sysDomainGet', 'sysDomainCreate', 'sysDomainUpdate',
-    'sysDkimSignatureQuery', 'sysDkimSignatureGet', 'sysDkimSignatureCreate', 'sysDkimSignatureUpdate',
+    'authenticate', 'impersonate', 'sysDomainQuery', 'sysDomainGet', 'sysDomainCreate', 'sysDomainUpdate', 'sysDomainDestroy',
+    'sysDkimSignatureQuery', 'sysDkimSignatureGet', 'sysDkimSignatureCreate', 'sysDkimSignatureUpdate', 'sysDkimSignatureDestroy',
     'sysAccountQuery', 'sysAccountGet', 'sysAccountCreate', 'sysAccountUpdate', 'sysAccountDestroy',
 }
 

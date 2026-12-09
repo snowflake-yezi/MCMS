@@ -855,8 +855,13 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
   const [deleteTarget, setDeleteTarget] = useState<Domain | null>(null)
   const removeDomain = useMutation({
     mutationFn: (id: string) => api(domainPath(id), 'DELETE'),
-    onSuccess: async () => {
+    onSuccess: async (_, deletedId) => {
       setDeleteTarget(null)
+      if (searchParams.get('selected') === deletedId) {
+        const next = new URLSearchParams(searchParams)
+        next.delete('selected')
+        setSearchParams(next, { replace: true })
+      }
       await Promise.all([domainsQuery.refetch(), client.invalidateQueries({ queryKey: ['overview', username] })])
       toast.success('域名已删除')
     },
@@ -903,7 +908,17 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
         description="1 步接入托管域名，统一检查 MX / SPF / DKIM / DMARC 生效状态与泛收件路由。"
         actions={superAdmin &&
           <>
-            {active && <Button variant="outline" size="sm" disabled={(active.mailboxCount ?? 0)>0} onClick={() => setDeleteTarget(active)}>删除域名</Button>}
+            {active && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={(active.mailboxCount ?? 0) > 0}
+                title={(active.mailboxCount ?? 0) > 0 ? '请先删除该域名下的全部邮箱后再删除域名' : '删除此空域名'}
+                onClick={() => setDeleteTarget(active)}
+              >
+                删除域名
+              </Button>
+            )}
             <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
               <Search className="h-3.5 w-3.5" />
               查域名注册

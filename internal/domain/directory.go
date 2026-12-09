@@ -49,6 +49,7 @@ var ErrPassword = errors.New("请设置 12 到 128 个字符的独立邮箱密�
 var ErrTarget = errors.New("请选择一个已经开通的收件邮箱")
 var ErrDisabled = errors.New("请先启用此域名")
 var ErrChanged = errors.New("域名配置已变化，请刷新后重试")
+var ErrDomainNotEmpty = errors.New("请先删除该域名下的全部邮箱后再删除域名")
 var localName = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]{0,63}$`)
 
 type MailboxAlias struct {
@@ -971,14 +972,14 @@ func (directory *Directory) DeleteDomain(ctx context.Context, id string) error {
 		return err
 	}
 	if item.MailboxCount != 0 {
-		return domaincore.ErrConflict
+		return ErrDomainNotEmpty
 	}
 	accounts, err := directory.core.ListAccounts(ctx, id)
 	if err != nil {
 		return err
 	}
 	if len(accounts) > 0 {
-		return domaincore.ErrConflict
+		return ErrDomainNotEmpty
 	}
 	if err := directory.core.DeleteDomain(ctx, id); err != nil {
 		return err

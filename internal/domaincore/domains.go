@@ -410,5 +410,14 @@ func (client *Client) ListMailboxes(ctx context.Context, domainID string) ([]str
 }
 
 func (client *Client) DeleteDomain(ctx context.Context, id string) error {
+	dkimIDs, err := client.query(ctx, "DkimSignature", map[string]string{"domainId": id})
+	if err != nil {
+		return err
+	}
+	if len(dkimIDs) > 0 {
+		if err := client.destroyMany(ctx, "DkimSignature", dkimIDs); err != nil {
+			return err
+		}
+	}
 	return client.destroy(ctx, "Domain", id)
 }

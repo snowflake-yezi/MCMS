@@ -181,19 +181,27 @@ func (client *Client) updateIfInState(ctx context.Context, entity, id, ifInState
 }
 
 func (client *Client) destroy(ctx context.Context, entity, id string) error {
+	return client.destroyMany(ctx, entity, []string{id})
+}
+
+func (client *Client) destroyMany(ctx context.Context, entity string, ids []string) error {
 	method := "x:" + entity + "/set"
-	var out struct {
-		Destroyed    []string
-		NotDestroyed map[string]failure
-	}
-	if err := client.call(ctx, method, map[string]any{"destroy": []string{id}}, &out); err != nil {
-		return err
-	}
-	if problem, ok := out.NotDestroyed[id]; ok {
-		return problem.err(method)
-	}
-	if !slices.Contains(out.Destroyed, id) {
-		return errors.New("Stalwart did not confirm deletion")
+	for page := range slices.Chunk(ids, 32) {
+		var out struct {
+			Destroyed    []string
+			NotDestroyed map[string]failure
+		}
+		if err := client.call(ctx, method, map[string]any{"destroy": page}, &out); err != nil {
+			return err
+		}
+		for _, id := range page {
+			if problem, ok := out.NotDestroyed[id]; ok {
+				return problem.err(method)
+			}
+			if !slices.Contains(out.Destroyed, id) {
+				return errors.New("Stalwart did not confirm deletion")
+			}
+		}
 	}
 	return nil
 }
