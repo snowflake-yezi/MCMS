@@ -1,6 +1,8 @@
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api } from './client'
 import type {
+  DeliveryEntry,
+  DraftSummary, User,
   APIKeyItem,
   PlatformUser,
   AuditEntry,
@@ -24,8 +26,8 @@ import type {
 
 export const domainEndpoint = '/api/v1/admin/domains'
 export const domainPath = (id: string) => `${domainEndpoint}/${encodeURIComponent(id)}`
-export const messagePath = (mailboxId: string, id: string) =>
-  `/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(id)}`
+export const messagePath = (mailboxId: string, id: string, mailboxUid?: string) =>
+  `/api/v1/mailboxes/${encodeURIComponent(mailboxId)}/messages/${encodeURIComponent(id)}${mailboxUid ? `?mailboxUid=${encodeURIComponent(mailboxUid)}` : ''}`
 
 export function useSession() {
   return useQuery({
@@ -90,7 +92,8 @@ export function useSentMessages(username: string, mailbox: string, q: string, of
 }
 
 export function useSentCount(username: string, mailbox: string, enabled: boolean) {
-  return useSentMessages(username, mailbox, '', 0, 1, enabled)
+  return useQuery({ queryKey: ['sent', username, mailbox, 'count'], enabled,
+    queryFn: ({ signal }) => api<{ total: number }>(`/api/v1/sent/count?${new URLSearchParams({ mailbox })}`, 'GET', undefined, signal) })
 }
 
 export const sentPath = (id: string) => `/api/v1/sent/${encodeURIComponent(id)}`
@@ -245,22 +248,39 @@ export function useAuditLogs(username: string, actorType = 'all', q = '', enable
   })
 }
 
-export function useDeliveryLogs(username: string, domain = '', q = '', enabled = true) {
-  return useQuery({
-    queryKey: ['ops', username, 'delivery-logs', domain, q],
+interface DeliveryPage { entries: DeliveryEntry[]; hasMore: boolean; nextCursor: string }
+
+export function useDeliveryLogs(username: string, domain = '', q = '', enabled = true, direction = 'all') {
+  return useInfiniteQuery({
+    queryKey: ['ops', username, 'delivery-logs', domain, q, direction],
     enabled,
     retry: false,
     refetchInterval: 15_000,
-    queryFn: ({ signal }) => {
+    initialPageParam: '',
+    getNextPageParam: (page: DeliveryPage) => page.hasMore ? page.nextCursor : undefined,
+    queryFn: ({ signal, pageParam }) => {
       const p = new URLSearchParams()
       if (domain) p.set('domain', domain)
       if (q) p.set('q', q)
       p.set('limit', '80')
-      return api<MessagesResponse>(`/api/v1/admin/logs/deliveries?${p.toString()}`, 'GET', undefined, signal)
+      if (pageParam) p.set('cursor', pageParam)
+      p.set('direction', direction)
+      return api<DeliveryPage>(`/api/v1/admin/logs/deliveries?${p.toString()}`, 'GET', undefined, signal)
     },
   })
 }
 
 export function usePlatformUsers(username: string) {
   return useQuery({queryKey: ['users', username], queryFn: ({signal}) => api<{users: PlatformUser[]}>('/api/v1/admin/users', 'GET', undefined, signal)})
+}
+
+export function useDrafts(username: string, mailbox: string, enabled: boolean) {
+  return useQuery({ queryKey: ['drafts', username, mailbox], enabled,
+    queryFn: ({ signal }) => api<{ items: DraftSummary[]; total: number }>(`/api/v1/drafts?${new URLSearchParams({ mailbox })}`, 'GET', undefined, signal) })
+}
+
+export const sessionScope = (user: User) => `${user.principalKey}:${user.sessionKey}`
+export function useDraftCountQuery(scope: string, mailbox: string) {
+  return useQuery({queryKey: ['draft-count', scope, mailbox], refetchInterval: 15000,
+    queryFn: ({signal}) => api<{count:number}>(`/api/v1/drafts/count?${new URLSearchParams({mailbox})}`, 'GET', undefined, signal)})
 }

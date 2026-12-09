@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { Loader2, Mail, ShieldAlert } from 'lucide-react'
-import { api } from './api/client'
-import { useSession } from './api/queries'
+import { broadcastSession, listenForSessionChange } from './lib/sessionSync'
+import { api, getActiveSessionKey, setActiveSessionKey } from './api/client'
+import { sessionScope, useSession } from './api/queries'
 import { Button } from './components/ui/Button'
 import { Card } from './components/ui/Card'
 import { useToast } from './components/ui/Toast'
@@ -68,25 +69,45 @@ export function App() {
   const session = useSession()
   const [notice, setNotice] = useState('')
 
+  const key = session.data?.user?.sessionKey || ''
+  useLayoutEffect(() => { setActiveSessionKey(key) }, [key])
+
   useEffect(() => {
+    function refresh() { void cache.refetchQueries({ queryKey: ['session'], exact: true }) }
+    function visible() { if (document.visibilityState === 'visible') refresh() }
     function handleExpired() {
-      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'users', 'integrations']) {
-        cache.removeQueries({ queryKey: [key] })
-      }
+      setActiveSessionKey('')
+      void cache.cancelQueries({ queryKey: ['session'] })
+      cache.removeQueries({ predicate: q => q.queryKey[0] !== 'session' })
       cache.setQueryData(['session'], { user: null, configured: true })
-      setNotice('登录会话已过期，请重新登录。')
+      setNotice('登录会话已变更，请重新确认当前账号。')
+      refresh()
     }
     window.addEventListener('mcms-session-expired', handleExpired)
-    return () => window.removeEventListener('mcms-session-expired', handleExpired)
+    window.addEventListener('mcms-session-changed', handleExpired)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', visible)
+    const stop = listenForSessionChange(next => {
+      if (next !== (getActiveSessionKey() || 'logged-out')) handleExpired()
+      else refresh()
+    })
+    return () => {
+      stop()
+      window.removeEventListener('mcms-session-expired', handleExpired)
+      window.removeEventListener('mcms-session-changed', handleExpired)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', visible)
+    }
   }, [cache])
 
   async function handleLogout() {
     try {
       await api('/api/v1/logout', 'POST', {})
+      broadcastSession('logged-out')
+      setActiveSessionKey('')
+      await cache.cancelQueries({ queryKey: ['session'] })
       cache.setQueryData(['session'], { user: null, configured: true })
-      for (const key of ['mail', 'messages', 'sent', 'sent-detail', 'send-capabilities', 'boxes', 'domains', 'overview', 'ops', 'users', 'integrations']) {
-        cache.removeQueries({ queryKey: [key] })
-      }
+      cache.removeQueries({ predicate: q => q.queryKey[0] !== 'session' })
       setNotice('')
       toast.info('已安全退出登录')
     } catch (err) {
@@ -94,6 +115,15 @@ export function App() {
     }
   }
 
+  const scope = session.data?.user ? sessionScope(session.data.user) : null
+  const [previous, setPrevious] = useState(scope)
+  useLayoutEffect(() => {
+    if (scope !== previous) {
+      cache.removeQueries({ predicate: q => q.queryKey[0] !== 'session' })
+      setPrevious(scope)
+    }
+  }, [cache, scope, previous])
+  if (scope !== previous) return null
   if (session.isPending) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#fafafa] dark:bg-[#06070a]">
@@ -108,7 +138,7 @@ export function App() {
     )
   }
 
-  if (session.isError) {
+  if (session.isError && !session.data) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#fafafa] px-4 dark:bg-[#06070a]">
         <Card className="max-w-sm p-7 text-center">
@@ -163,7 +193,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <DashboardPage superAdmin={user.admin} username={user.name} />
+                <DashboardPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -173,7 +203,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <DomainsPage superAdmin={user.admin} username={user.name} />
+                <DomainsPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -183,7 +213,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <MailboxesPage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={user.name} />
+                <MailboxesPage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -193,7 +223,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
-                <RulesPage username={user.name} />
+                <RulesPage username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -203,7 +233,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <QuarantinePage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={user.name} />
+                <QuarantinePage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -213,7 +243,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
-                <RelaysPage username={user.name} />
+                <RelaysPage username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -223,7 +253,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
-                <DiagnosticsPage username={user.name} />
+                <DiagnosticsPage username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -233,7 +263,7 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <LogsPage superAdmin={user.admin} username={user.name} />
+                <LogsPage superAdmin={user.admin} username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
@@ -243,12 +273,12 @@ export function App() {
           element={
             <ConsoleLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={user.admin}>
-                <IntegrationsPage username={user.name} />
+                <IntegrationsPage username={sessionScope(user)} />
               </AdminOnly>
             </ConsoleLayout>
           }
         />
-        <Route path="/users" element={<ConsoleLayout user={user} onLogout={handleLogout}><AdminOnly admin={user.admin}><UsersPage userId={user.id} username={user.name} /></AdminOnly></ConsoleLayout>} />
+        <Route path="/users" element={<ConsoleLayout user={user} onLogout={handleLogout}><AdminOnly admin={user.admin}><UsersPage userId={user.id} username={sessionScope(user)} /></AdminOnly></ConsoleLayout>} />
         <Route path="*" element={<Navigate to={defaultHome} replace />} />
       </Routes>
     </>

@@ -313,7 +313,14 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "clientKey 无效")
 		return
 	}
-	m, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{SenderDomains: scope.senderScope, RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments})
+	input := ops.SendMailInput{SenderDomains: scope.senderScope, RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments}
+	if !open {
+		if err := input.BindRequestHash(); err != nil {
+			status = sendResponse(w, ops.SentMessage{}, err)
+			return
+		}
+	}
+	m, err := api.Ops.SendMail(r.Context(), input)
 	id = m.ID
 	if !open {
 		status = sendResponse(w, m, err)
@@ -478,4 +485,22 @@ func (api *API) deleteSent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	answer(w, 200, map[string]bool{"ok": true})
+}
+
+func (api *API) countSent(w http.ResponseWriter, r *http.Request) {
+	scope, ok := api.authorizedMailboxes(w, r)
+	if !ok || !api.requireOps(w) {
+		return
+	}
+	mailbox := r.URL.Query().Get("mailbox")
+	if mailbox != "" && !has(scope.ids, mailbox) {
+		fail(w, 404, "找不到邮箱")
+		return
+	}
+	count, err := api.Ops.CountSentMessages(r.Context(), scope.owners, mailbox, scope.senderScope...)
+	if err != nil {
+		sentError(w, err)
+		return
+	}
+	answer(w, 200, map[string]int64{"total": count})
 }

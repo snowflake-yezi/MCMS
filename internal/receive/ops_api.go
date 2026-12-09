@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"mcms/internal/delivery"
 	"mcms/internal/inbox"
 	"mcms/internal/ops"
 	"mcms/internal/stalwart"
@@ -89,6 +90,7 @@ func (api *API) registerOpsAdmin(router, scoped chi.Router) {
 	router.Post("/relays", api.adminCreateRelay)
 	router.Put("/relays/{id}", api.adminUpdateRelay)
 	router.Delete("/relays/{id}", api.adminDeleteRelay)
+	router.Post("/relays/{id}/test-send", api.adminRelaySend)
 	router.Post("/relays/{id}/test", api.adminTestRelay)
 
 	router.Get("/relay-routes", api.adminListRelayRoutes)
@@ -648,40 +650,108 @@ func (api *API) adminListAuditLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) adminListDeliveryLogs(w http.ResponseWriter, r *http.Request) {
-	if api.Store == nil {
-		fail(w, 503, "索引尚未就绪")
+	scope, ok := api.authorizedMailboxes(w, r)
+	if !ok {
 		return
 	}
 	q := r.URL.Query()
-	all := api.adminAddresses(r)
-	domainFilter := strings.ToLower(strings.TrimSpace(q.Get("domain")))
-	mbFilter := strings.ToLower(strings.TrimSpace(q.Get("mailbox")))
-	ids := make([]string, 0, len(all))
-	for _, addr := range all {
-		_, dom, _ := strings.Cut(addr, "@")
-		if domainFilter != "" && dom != domainFilter {
-			continue
-		}
-		if mbFilter != "" && addr != mbFilter {
-			continue
-		}
-		ids = append(ids, addr)
+	direction := q.Get("direction")
+	if direction == "" {
+		direction = "all"
+	}
+	if !has([]string{"all", "inbound", "outbound"}, direction) {
+		fail(w, 400, "direction 无效")
+		return
 	}
 	limit := 80
 	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 100 {
-			limit = n
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			fail(w, 400, "limit 无效")
+			return
 		}
+		limit = n
 	}
-	res, err := api.Store.Search(r.Context(), inbox.Query{
-		MailboxIDs: ids,
-		Text:       q.Get("q"),
-		Folder:     "all",
-		Limit:      limit,
-	})
+	domain := strings.ToLower(q.Get("domain"))
+	box := strings.ToLower(q.Get("mailbox"))
+	owners := map[string]string{}
+	ids := []string{}
+	for _, addr := range scope.ids {
+		if !adminSession(r).allowDomain(addressDomain(addr)) || domain != "" && addressDomain(addr) != domain || box != "" && box != addr {
+			continue
+		}
+		owners[addr] = scope.owners[addr]
+		ids = append(ids, addr)
+	}
+	cursor, err := delivery.Parse(q.Get("cursor"))
 	if err != nil {
-		fail(w, 500, "无法读取入站投递流水")
+		fail(w, 400, err.Error())
 		return
 	}
-	answer(w, 200, res)
+	more := false
+	entries := []ops.DeliveryEntry{}
+	if direction != "outbound" {
+		if api.Store == nil {
+			fail(w, 503, "索引尚未就绪")
+			return
+		}
+		res, err := api.Store.Search(r.Context(), inbox.Query{Cursor: cursor, MailboxIDs: ids, Owners: owners, Text: q.Get("q"), Folder: "all", Limit: limit})
+		if err != nil {
+			fail(w, 503, "无法读取入站流水")
+			return
+		}
+		more = res.HasMore
+		for _, m := range res.Items {
+			entries = append(entries, ops.DeliveryEntry{ID: m.ID, Direction: "inbound", Status: "delivered", Mailbox: m.MailboxID, From: m.From, To: m.To, Subject: m.Subject, Timestamp: m.ReceivedAt, HasAttachments: m.HasAttachments})
+		}
+	}
+	if direction != "inbound" {
+		if !api.requireOps(w) {
+			return
+		}
+		out, err := api.Ops.ListSentForAdmin(r.Context(), owners, q.Get("q"), limit+1, scope.senderScope, cursor)
+		if err != nil {
+			fail(w, 500, "无法读取出站流水")
+			return
+		}
+		entries = append(entries, out...)
+	}
+	key := func(e ops.DeliveryEntry) delivery.Cursor {
+		return delivery.Cursor{Timestamp: e.Timestamp, Direction: e.Direction, Mailbox: e.Mailbox, ID: e.ID}
+	}
+	slices.SortFunc(entries, func(a, b ops.DeliveryEntry) int { return delivery.Compare(key(a), key(b)) })
+	more = more || len(entries) > limit
+	entries = entries[:min(len(entries), limit)]
+	next := ""
+	if more {
+		next = key(entries[len(entries)-1]).Encode()
+	}
+	answer(w, 200, map[string]any{"entries": entries, "hasMore": more, "nextCursor": next})
+}
+
+func (api *API) adminRelaySend(w http.ResponseWriter, r *http.Request) {
+	scope, ok := api.authorizedMailboxes(w, r)
+	if !ok || !api.requireOps(w) {
+		return
+	}
+	id := routeParam(r, "id")
+	var f struct {
+		FromMailbox string `json:"fromMailbox"`
+		To          string `json:"to"`
+	}
+	if !readJSON(w, r, &f) {
+		return
+	}
+	if !has(scope.ids, f.FromMailbox) {
+		fail(w, 403, "不可使用该邮箱发信")
+		return
+	}
+	if !api.sends.acquire(scope.user.Name) {
+		fail(w, 429, "当前发信请求过多")
+		return
+	}
+	defer api.sends.release(scope.user.Name)
+	msg, err := api.Ops.SendMail(r.Context(), ops.SendMailInput{MailboxUID: scope.owners[f.FromMailbox], MailboxID: f.FromMailbox, FromAddress: f.FromMailbox, To: []string{f.To}, Subject: "MCMS 中继连通性测试", Text: "这是一封 MCMS 中继连通性测试邮件。", RelayID: id, Actor: scope.user.Name})
+	status := sendResponse(w, msg, err)
+	api.audit(r, scope.user.Name, "admin", "relay.test_send", "relay", id, "中继发信实测", status, map[string]any{"sentId": msg.ID})
 }

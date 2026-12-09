@@ -1,11 +1,11 @@
 import { composeBody, createDraftSubmission } from '../lib/mailDraft'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useBlocker, useNavigate } from 'react-router-dom'
 import { Paperclip, Send, X } from 'lucide-react'
 import { api, ApiError } from '../api/client'
 import { useSendCapabilities } from '../api/queries'
-import type { MailboxItem, SendAttachmentInput, SendMailPayload, SentMessage } from '../api/types'
+import type { MailboxItem, SavedDraft, SendAttachmentInput, SendMailPayload, SentMessage } from '../api/types'
 import { cn } from '../lib/cn'
 import { formatBytes } from '../lib/format'
 import { MailHtmlPreview } from './MailHtmlPreview'
@@ -15,6 +15,9 @@ import { Drawer } from './ui/Drawer'
 import { useToast } from './ui/Toast'
 
 export interface ComposeDraft extends Partial<Omit<SendMailPayload, 'attachments'>> {
+  id?: string
+  revision?: number
+  htmlMode?: boolean
   modeLabel?: string
 }
 
@@ -26,6 +29,7 @@ interface ComposeProps {
   initialDraft?: ComposeDraft
   isAdmin: boolean
   username: string
+  sessionKey: string
   onSent?: (message: SentMessage) => void
 }
 
@@ -81,10 +85,16 @@ function encodeAttachment(file: File): Promise<SendAttachmentInput> {
 }
 
 export function ComposeDrawer(props: ComposeProps) {
-  return props.open ? <ComposeForm {...props} /> : null
+  return props.open ? <OpenCompose {...props} /> : null
+}
+function OpenCompose(props: ComposeProps) {
+  const [loaded, setLoaded] = useState(props.initialDraft)
+  return <ComposeForm {...props} key={`${loaded?.id}:${loaded?.revision}`} initialDraft={loaded}
+    onReload={d => setLoaded({...d, fromMailbox:d.mailboxId})} />
 }
 
-function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes, isAdmin, username, onClose, onSent }: ComposeProps) {
+function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes, isAdmin, username, sessionKey: openingKey, onClose, onSent, onReload }: ComposeProps & { onReload: (draft: SavedDraft) => void }) {
+  const [sessionKey] = useState(openingKey)
   const cache = useQueryClient()
   const toast = useToast()
   const navigate = useNavigate()
@@ -93,7 +103,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const [alias, setAlias] = useState(draft.fromAddress || '')
   const mailbox = mailboxId ? mailboxes.find(box => box.id === mailboxId) : mailboxes[0]
   const aliases = mailbox?.aliases?.filter(a => a.enabled) ?? []
-  const fromAddress = alias || mailbox?.address || ''
+  const fromAddress = alias || mailbox?.address || mailboxId
   const aliasAllowed = fromAddress === mailbox?.address || aliases.some(a => a.address === fromAddress)
   const route = capabilities.data?.routes[fromAddress.split('@')[1]?.toLowerCase()]
   const [fromName, setFromName] = useState(draft.fromName || '')
@@ -104,16 +114,183 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const [subject, setSubject] = useState(draft.subject || '')
   const [text, setText] = useState(draft.text || '')
   const [html, setHtml] = useState(draft.html || '')
-  const [htmlMode, setHtmlMode] = useState(!!draft.html)
+  const [htmlMode, setHtmlMode] = useState(draft.htmlMode ?? !!draft.html)
   const [preview, setPreview] = useState(false)
   const [files, setFiles] = useState<File[]>([])
   const [busy, setBusy] = useState(false)
-  const [submission] = useState(createDraftSubmission)
+  const [submission] = useState(() => createDraftSubmission(draft.clientKey))
   const [warning, setWarning] = useState<{ status: string; id?: string; mailbox: string }>()
   const sending = useRef(false)
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
   const canSubmit = !!(mailbox && aliasAllowed && route?.available)
+
+  const draftId = useRef(draft.id)
+  const closing = useRef(false)
+  const [retryOf, setRetryOf] = useState(draft.retryOf)
+  const needsStoredKey = useRef(!!draft.id && !draft.clientKey)
+  const revision = useRef(draft.revision ?? 0)
+  const [createIdentity] = useState(() => createDraftSubmission())
+  const ambiguousCreate = useRef(false)
+  const [deleted, setDeleted] = useState(false)
+  const pendingWrites = useRef(0)
+  const firstCreate = useRef('')
+  const paused = useRef(false)
+  const [revisionConflict, setRevisionConflict] = useState(false)
+  const [sendConflict, setSendConflict] = useState(false)
+  const saveQueue = useRef(Promise.resolve())
+  const deleting = useRef(false)
+  const [saveStatus, setSaveStatus] = useState('')
+  const snapshot = JSON.stringify({ mailboxId: mailbox?.id || mailboxId, fromAddress, fromName, subject, text, html, htmlMode,
+    to: allAddresses(addresses.to), cc: allAddresses(addresses.cc), bcc: allAddresses(addresses.bcc),
+    inReplyTo: draft.inReplyTo, references: draft.references, retryOf, clientKey: submission.currentKey() })
+  const savedSnapshot = useRef(draft.id ? snapshot : '')
+  const hasContent = !!(subject || text || html || fromName || alias || htmlMode || addressFields.some(name => allAddresses(addresses[name]).length))
+
+  // Serialize writes so overlapping debounces share a single backing row.
+  function invalidateDrafts() {
+    for (const key of ['drafts', 'draft-count']) void cache.invalidateQueries({queryKey:[key, username]})
+  }
+  function pause() {
+    paused.current = true
+    setRevisionConflict(true)
+  }
+  function save(target = snapshot, forSend = false, forceCreate = false) {
+    pendingWrites.current++
+    const task = saveQueue.current.then(async () => {
+      if (paused.current) throw new Error('请先处理草稿版本冲突')
+      const storeKey = forSend && needsStoredKey.current
+      if (deleting.current || (!forceCreate && !hasContent && !draftId.current && !firstCreate.current) || (!storeKey && savedSnapshot.current === target)) return
+      if (!mailbox) throw new Error('请选择发件邮箱')
+      setSaveStatus('正在保存草稿…')
+      if (!draftId.current) {
+        // A lost POST can be replayed after further edits. Reconcile those edits with a PUT.
+        firstCreate.current ||= target
+        let saved: SavedDraft
+        try {
+          saved = await api<SavedDraft>('/api/v1/drafts', 'POST', {...JSON.parse(firstCreate.current), createKey: createIdentity.currentKey()}, undefined, sessionKey)
+          ambiguousCreate.current = false
+        } catch (err) {
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            firstCreate.current = ''
+            ambiguousCreate.current = false
+          } else {
+            ambiguousCreate.current = true
+          }
+          throw err
+        }
+        draftId.current = saved.id
+        revision.current = saved.revision
+        if (saved.revision !== 1) { pause(); throw new Error('草稿已在其他窗口更新') }
+        savedSnapshot.current = firstCreate.current
+      }
+      if (storeKey || savedSnapshot.current !== target) {
+        try {
+          const saved = await api<SavedDraft>(`/api/v1/drafts/${draftId.current}`, 'PUT', {...JSON.parse(target), revision:revision.current}, undefined, sessionKey)
+          revision.current = saved.revision
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            paused.current = true
+            setDeleted(true)
+          } else if (err instanceof ApiError && err.status === 409) pause()
+          throw err
+        }
+        needsStoredKey.current = false
+        savedSnapshot.current = target
+      }
+      setSaveStatus('草稿已保存')
+      invalidateDrafts()
+    }).finally(() => { pendingWrites.current-- })
+    saveQueue.current = task.catch((err: Error) => setSaveStatus(`草稿未保存：${err.message}`))
+    return task
+  }
+  useEffect(() => {
+    const timer = window.setTimeout(() => { if (!busy && !paused.current) void save().catch(() => {}) }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [snapshot, busy])
+
+  const unsaved = () => pendingWrites.current > 0 || ((hasContent || !!draftId.current || ambiguousCreate.current) && snapshot !== savedSnapshot.current)
+  const blocker = useBlocker(unsaved)
+  useEffect(() => {
+    function beforeUnload(event: BeforeUnloadEvent) {
+      if (unsaved()) { event.preventDefault(); event.returnValue = '' }
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => window.removeEventListener('beforeunload', beforeUnload)
+  })
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return
+    let current = true
+    void save().then(() => {
+      if (current && !deleting.current) { blocker.proceed(); onClose() }
+    }, err => {
+      if (current && !deleting.current) { blocker.reset(); toast.error('保存草稿失败', String(err)) }
+    })
+    return () => { current = false }
+  }, [blocker])
+
+  async function saveAsNew() {
+    setBusy(true)
+    draftId.current = undefined
+    revision.current = 0
+    firstCreate.current = ''
+    savedSnapshot.current = ''
+    createIdentity.rotate()
+    paused.current = false
+    setDeleted(false)
+    setSendConflict(false)
+    setRetryOf(undefined)
+    const clientKey = submission.rotate()
+    try { await save(JSON.stringify({...JSON.parse(snapshot), retryOf: undefined, clientKey}), false, true) }
+    catch (err) { toast.error('保存草稿失败', String(err)) }
+    finally { setBusy(false) }
+  }
+  async function closeDraft(destination?: string) {
+    if (sending.current || deleting.current || closing.current) return
+    closing.current = true
+    setBusy(true)
+    try { await save(); onClose(); if (destination) navigate(destination) }
+    catch (err) { closing.current = false; setBusy(false); toast.error('保存草稿失败', String(err)) }
+  }
+  async function removeDraft() {
+    deleting.current = true
+    await saveQueue.current
+    const path = draftId.current ? `/api/v1/drafts/${draftId.current}?revision=${revision.current}`
+      : ambiguousCreate.current ? `/api/v1/drafts?createKey=${encodeURIComponent(createIdentity.currentKey())}` : null
+    if (path) {
+      try { await api(path, 'DELETE', undefined, undefined, sessionKey) }
+      catch (err) { if (!(err instanceof ApiError && err.status === 404)) throw err }
+    }
+    invalidateDrafts()
+  }
+  async function discard() {
+    if (busy || sending.current || deleting.current) return
+    setBusy(true)
+    try { await removeDraft(); if (blocker.state === 'blocked') blocker.proceed(); onClose() }
+    catch (err) {
+      if (blocker.state === 'blocked') blocker.reset()
+      if (err instanceof ApiError && err.status === 409 && err.data?.code !== 'session_changed') pause()
+      deleting.current = false
+      setBusy(false)
+      toast.error('丢弃草稿失败', String(err))
+    }
+  }
+  async function reloadDraft() {
+    setBusy(true)
+    try { onReload(await api<SavedDraft>(`/api/v1/drafts/${draftId.current}`)) }
+    catch (err) { toast.error('读取草稿失败', String(err)) }
+    finally { setBusy(false) }
+  }
+  async function useNewKey() {
+    setBusy(true)
+    try {
+      const clientKey = submission.rotate()
+      setRetryOf(undefined)
+      await save(JSON.stringify({...JSON.parse(snapshot), retryOf: undefined, clientKey}))
+      setSendConflict(false); setError('')
+    } catch (err) { toast.error('保存草稿失败', String(err)) }
+    finally { setBusy(false) }
+  }
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -138,7 +315,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
 
   async function send(event: FormEvent) {
     event.preventDefault()
-    if (warning || sending.current || !canSubmit || !mailbox) return
+    if (busy || sendConflict || deleted || revisionConflict || warning || closing.current || deleting.current || sending.current || !canSubmit || !mailbox) return
     const to = allAddresses(addresses.to), cc = allAddresses(addresses.cc), bcc = allAddresses(addresses.bcc)
     setAddresses({ to: { chips: to, pending: '' }, cc: { chips: cc, pending: '' }, bcc: { chips: bcc, pending: '' } })
     if (!to.length && !cc.length && !bcc.length) { setError('请至少填写一个收件人。'); return }
@@ -150,23 +327,28 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     const clientKey = submission.keyFor(content)
     let submitted = false
     try {
-      const payload: SendMailPayload = { clientKey, retryOf: draft.retryOf, fromMailbox: mailbox.id, fromAddress, fromName, to, cc, bcc, subject, ...composeBody(htmlMode, text, html),
+      const payload: SendMailPayload = { clientKey, retryOf, fromMailbox: mailbox.id, fromAddress, fromName, to, cc, bcc, subject, ...composeBody(htmlMode, text, html),
         inReplyTo: draft.inReplyTo, references: draft.references,
         attachments: await Promise.all(files.map(encodeAttachment)) }
+      await save(JSON.stringify({...JSON.parse(snapshot), clientKey}), true)
       submitted = true
-      const res = await api<{ message: SentMessage }>('/api/v1/messages/send', 'POST', payload)
+      const res = await api<{ message: SentMessage }>('/api/v1/messages/send', 'POST', payload, undefined, sessionKey)
       void cache.invalidateQueries({ queryKey: ['overview', username] })
       void cache.invalidateQueries({ queryKey: ['ops', username, 'audit-logs'] })
       if (res.message.status !== 'sent') {
         setWarning({ status: res.message.status, id: res.message.id, mailbox: mailbox.id })
         return
       }
+      try { await removeDraft() } catch (err) { toast.error('邮件已发送，草稿清理失败', String(err)) }
       toast.success('邮件已发送', '可在「已发送」查看投递记录。')
       onSent?.(res.message)
       onClose()
     } catch (err) {
       const reason = err instanceof Error ? err.message : '发送失败，请稍后重试。'
-      if (submitted && (!(err instanceof ApiError) || err.status >= 500)) {
+      if (submitted && err instanceof ApiError && err.status === 409) {
+        setSendConflict(true)
+        setError('较早版本已提交或回执已变更。请先核实已发送记录，当前草稿已保留。')
+      } else if (submitted && (!(err instanceof ApiError) || err.status >= 500)) {
         const receipt = err instanceof ApiError ? err.data?.message : undefined
         setWarning({ status: receipt?.status || 'unknown', id: receipt?.id, mailbox: mailbox.id })
       } else {
@@ -181,23 +363,27 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     }
   }
 
-  return <Drawer open={open} width="lg" onClose={() => { if (!sending.current) onClose() }} title={draft.modeLabel || '写新邮件'} footer={<>
-    <span className="mr-auto text-xs text-zinc-500">Ctrl / ⌘ + Enter 发送</span>
-    <Button variant="outline" size="sm" disabled={busy} onClick={onClose}>取消</Button>
-    <Button size="sm" type="submit" form="mail-compose" loading={busy} disabled={!canSubmit || !!warning}><Send size={14} />发送</Button>
+  return <Drawer open={open} width="lg" onClose={() => void closeDraft()} title={draft.modeLabel || '写新邮件'} footer={<>
+    <span className="mr-auto text-xs text-zinc-500">{saveStatus || 'Ctrl / ⌘ + Enter 发送'}{files.length > 0 && ' · 附件不会保存到草稿'}</span>
+    <Button variant="outline" size="sm" disabled={busy} onClick={() => void discard()}>{deleted ? '放弃草稿' : '丢弃草稿'}</Button>
+    <Button variant="outline" size="sm" disabled={busy} onClick={() => void closeDraft()}>关闭</Button>
+    <Button size="sm" type="submit" form="mail-compose" loading={busy} disabled={!canSubmit || !!warning || sendConflict || deleted || revisionConflict}><Send size={14} />发送</Button>
   </>}>
     <form id="mail-compose" ref={form} onSubmit={send}>
+      {deleted && <div role="alert">该草稿已在其他窗口删除，自动保存已暂停。<Button type="button" disabled={busy} onClick={() => void saveAsNew()}>保存为新草稿</Button></div>}
+      {revisionConflict && <div role="alert">草稿已在其他窗口更新，自动保存已暂停。可以继续编辑，或放弃本地修改。{draftId.current ? <Button type="button" disabled={busy} onClick={() => void reloadDraft()}>重新载入最新草稿</Button> : <Button type="button" disabled={busy} onClick={onClose}>放弃本地修改</Button>}</div>}
+      {sendConflict && <Button disabled={busy || revisionConflict} onClick={() => void useNewKey()}>作为新邮件重新发送</Button>}
       {warning && <div role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">
         <p>投递回执状态：{warning.status}。请先核实已发送记录，以免重复投递。</p>
         {warning.id && <p>回执编号：{warning.id}</p>}
         <Button type="button" variant="outline" size="xs" onClick={() => {
           const params = new URLSearchParams({ folder: 'sent', mailbox: warning.mailbox })
           if (warning.id) params.set('message', warning.id)
-          onClose(); navigate(`/mail?${params}`)
+          void closeDraft(`/mail?${params}`)
         }}>查看已发送</Button>
-        <Button type="button" variant="ghost" size="xs" onClick={() => { onClose(); navigate('/mail?compose=1') }}>开始新草稿</Button>
+        <Button type="button" variant="ghost" size="xs" onClick={() => { void closeDraft('/mail?compose=1') }}>开始新草稿</Button>
       </div>}
-      <fieldset disabled={busy || !!warning} className="space-y-4 text-xs font-medium text-zinc-700 dark:text-zinc-300">
+      <fieldset disabled={busy || !!warning || blocker.state === 'blocked'} className="space-y-4 text-xs font-medium text-zinc-700 dark:text-zinc-300">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="space-y-1.5"><span>发件邮箱</span>
             <select className={field} value={mailbox?.id ?? ''} onChange={e => { setMailboxId(e.target.value); setAlias('') }}>
@@ -215,7 +401,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
         {capabilities.isError ? <div role="alert">读取发信配置失败。<Button variant="ghost" size="xs" onClick={() => void capabilities.refetch()}>重试</Button></div>
           : capabilities.data && !route?.available ? <div className="space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
             <p>{route?.reason || '当前发件域名没有可用路由。'}</p>
-            {isAdmin && <Button size="xs" variant="outline" onClick={() => { onClose(); navigate('/relays') }}>前往配置发信中继</Button>}
+            {isAdmin && <Button size="xs" variant="outline" onClick={() => { void closeDraft('/relays') }}>前往配置发信中继</Button>}
           </div> : route && mailbox && <Badge dot variant="success">将通过「{route.relayName}」发信</Badge>}
         <div className="space-y-3 border-y border-zinc-200 py-4 dark:border-white/[0.08]">
           {addressFields.map(name => (name === 'to' || visible[name]) && <div className="space-y-1.5" key={name}>

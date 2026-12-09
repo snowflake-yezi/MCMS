@@ -11,25 +11,33 @@ export class ApiError extends Error {
   }
 }
 
+let activeSessionKey = ''
+export function setActiveSessionKey(key: string) { activeSessionKey = key }
+export function getActiveSessionKey() { return activeSessionKey }
+
 export async function api<Result>(
   path: string,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET',
   value?: object,
   signal?: AbortSignal,
+  sessionKey = activeSessionKey,
 ): Promise<Result> {
+  const authenticatedWrite = method !== 'GET' && path.startsWith('/api/v1/') && path !== '/api/v1/login' && path !== '/api/v1/logout'
+  if (authenticatedWrite && sessionKey !== activeSessionKey) throw new ApiError('登录会话已变更', 409, { code: 'session_changed' })
   const response = await fetch(path, {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: value ? { 'Content-Type': 'application/json' } : undefined,
+    headers: { ...(value && { 'Content-Type': 'application/json' }), ...(authenticatedWrite && { 'X-MCMS-Session-Key': sessionKey }) },
     body: value ? JSON.stringify(value) : undefined,
     signal,
   })
   if (response.status === 401 && path !== '/api/v1/login') {
-    window.dispatchEvent(new Event('mcms-session-expired'))
+    window.dispatchEvent(new window.Event('mcms-session-expired'))
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null)
+    if (response.status === 409 && body?.code === 'session_changed') window.dispatchEvent(new window.Event('mcms-session-changed'))
     const msg =
       body?.error ||
       (response.status === 403

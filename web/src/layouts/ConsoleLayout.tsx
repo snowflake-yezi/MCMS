@@ -1,3 +1,4 @@
+import { sessionScope } from '../api/queries'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
 import {
@@ -70,9 +71,9 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
   const [paletteOpen, setPaletteOpen] = useState(false)
 
   const managesDomains = user.admin || !!user.domainAdmin
-  const boxesQuery = useMailboxes(user.name, true)
-  const domainsQuery = useDomains(user.name, managesDomains)
-  const overviewQuery = useOverview(user.name, managesDomains)
+  const boxesQuery = useMailboxes(sessionScope(user), true)
+  const domainsQuery = useDomains(sessionScope(user), managesDomains)
+  const overviewQuery = useOverview(sessionScope(user), managesDomains)
 
   const totalUnread = boxesQuery.data?.summary?.unread ?? 0
   const totalJunk = boxesQuery.data?.summary?.junk ?? 0

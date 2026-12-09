@@ -1,11 +1,13 @@
 package receive
 
 import (
+	"context"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"mcms/internal/inbox"
@@ -33,7 +35,20 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "找不到邮件")
 		return
 	}
-	client := api.clientForUID(box, scope.owners[box])
+	uid := scope.owners[box]
+	expected := r.URL.Query().Get("mailboxUid")
+	var form messagePatch
+	if r.Method == http.MethodPatch {
+		if !readJSON(w, r, &form) {
+			return
+		}
+		expected = form.MailboxUID
+	}
+	if expected != "" && expected != uid {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
+	client := api.clientForUID(box, uid)
 	if client == nil {
 		fail(w, 409, "邮箱身份已变更")
 		return
@@ -49,7 +64,7 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := messages[0]
 	if r.Method == http.MethodPatch {
-		api.updateMessage(w, r, client, box, id)
+		api.updateMessage(w, r, client, box, id, form)
 		return
 	}
 	part := routeParam(r, "part")
@@ -96,6 +111,8 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 	if len(msg.MessageID) > 0 {
 		mid = msg.MessageID[0]
 	}
+	item := inbox.Summarize(box, msg)
+	item.MailboxUID = uid
 	answer(w, 200, struct {
 		inbox.Item
 		ReplyTo     []string         `json:"replyTo"`
@@ -109,17 +126,17 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		HTML        string           `json:"html,omitempty"`
 		Truncated   bool             `json:"truncated"`
 		Attachments []map[string]any `json:"attachments"`
-	}{inbox.Summarize(box, msg), emails(msg.ReplyTo), emails(msg.To), emails(msg.Cc), mid, msg.InReplyTo, msg.References, msg.DeliveredTo, msg.Text, msg.HTML, msg.BodyTruncated, attachments})
+	}{item, emails(msg.ReplyTo), emails(msg.To), emails(msg.Cc), mid, msg.InReplyTo, msg.References, msg.DeliveredTo, msg.Text, msg.HTML, msg.BodyTruncated, attachments})
 }
-func (api *API) updateMessage(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, id string) {
-	var form struct {
-		Unread  *bool  `json:"unread"`
-		Starred *bool  `json:"starred"`
-		Folder  string `json:"folder"`
-	}
-	if !readJSON(w, r, &form) {
-		return
-	}
+
+type messagePatch struct {
+	MailboxUID string `json:"mailboxUid,omitempty"`
+	Unread     *bool  `json:"unread"`
+	Starred    *bool  `json:"starred"`
+	Folder     string `json:"folder"`
+}
+
+func (api *API) updateMessage(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, id string, form messagePatch) {
 	update := stalwart.Update{Flagged: form.Starred}
 	if form.Unread != nil {
 		seen := !*form.Unread
@@ -150,4 +167,112 @@ func (api *API) updateMessage(w http.ResponseWriter, r *http.Request, client *st
 		return
 	}
 	answer(w, 200, map[string]bool{"ok": true})
+}
+
+type bulkItem struct {
+	MailboxID  string `json:"mailboxId"`
+	MailboxUID string `json:"mailboxUid"`
+	ID         string `json:"id"`
+}
+type bulkResult struct {
+	bulkItem
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (api *API) bulkMessages(w http.ResponseWriter, r *http.Request) {
+	timeout := api.BulkTimeout
+	if timeout <= 0 {
+		timeout = 75 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	scope, ok := api.authorizedMailboxes(w, r)
+	if !ok {
+		return
+	}
+	var f struct {
+		Items  []bulkItem `json:"items"`
+		Action string     `json:"action"`
+	}
+	if !readJSON(w, r, &f) {
+		return
+	}
+	if len(f.Items) < 1 || len(f.Items) > 50 {
+		fail(w, 400, "请选择 1 至 50 封邮件")
+		return
+	}
+	var upd stalwart.Update
+	folder := ""
+	switch f.Action {
+	case "mark_read", "mark_unread":
+		seen := f.Action == "mark_read"
+		upd.Seen = &seen
+	case "star", "unstar":
+		flag := f.Action == "star"
+		upd.Flagged = &flag
+	case "inbox", "archive", "trash":
+		folder = f.Action
+	default:
+		fail(w, 400, "操作无效")
+		return
+	}
+	// Check the whole batch before mutating its first message.
+	for _, item := range f.Items {
+		if !has(scope.ids, item.MailboxID) || item.ID == "" {
+			fail(w, 404, "找不到邮件")
+			return
+		}
+		if item.MailboxUID == "" || item.MailboxUID != scope.owners[item.MailboxID] || api.clientForUID(item.MailboxID, item.MailboxUID) == nil {
+			fail(w, 409, "邮箱身份已变更")
+			return
+		}
+	}
+	if api.Store == nil {
+		fail(w, 503, "索引尚未就绪")
+		return
+	}
+	results := make([]bulkResult, 0, len(f.Items))
+	applied, pending, failed, unattempted := 0, 0, 0, 0
+	for i, item := range f.Items {
+		if ctx.Err() != nil {
+			for _, remaining := range f.Items[i:] {
+				results = append(results, bulkResult{remaining, "unattempted", "请求已取消"})
+				unattempted++
+			}
+			break
+		}
+		result := api.applyBulkItem(ctx, item, folder, upd)
+		results = append(results, result)
+		switch result.Status {
+		case "applied":
+			applied++
+		case "applied_refresh_pending":
+			pending++
+		case "failed":
+			failed++
+		}
+	}
+	answer(w, 200, map[string]any{"ok": failed+unattempted == 0, "appliedCount": applied + pending, "refreshPendingCount": pending, "failedCount": failed, "unattemptedCount": unattempted, "results": results})
+}
+func (api *API) applyBulkItem(ctx context.Context, item bulkItem, folder string, upd stalwart.Update) bulkResult {
+	client := api.clientForUID(item.MailboxID, item.MailboxUID)
+	if client == nil {
+		return bulkResult{item, "failed", "邮箱身份已变更"}
+	}
+	if folder != "" {
+		id, err := client.EnsureFolder(ctx, folder)
+		if err != nil {
+			return bulkResult{item, "failed", "无法获取文件夹"}
+		}
+		upd.FolderID = id
+	}
+	if err := client.Update(ctx, item.ID, upd); err != nil {
+		return bulkResult{item, "failed", "邮件更新失败"}
+	}
+	if err := api.Store.Refresh(ctx, item.MailboxID, client, item.ID); err != nil {
+		return bulkResult{item, "applied_refresh_pending", "索引正在同步"}
+	}
+	return bulkResult{item, "applied", ""}
 }

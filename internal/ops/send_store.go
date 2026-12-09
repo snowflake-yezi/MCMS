@@ -3,7 +3,9 @@ package ops
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"mcms/internal/delivery"
 	"mcms/internal/domain"
 )
 
@@ -32,6 +35,40 @@ func scanSent(row pgx.Row) (SentMessage, error) {
 	return m, err
 }
 
+// BindRequestHash fingerprints the effective payload. Open API callers supply their own hash.
+func (in *SendMailInput) BindRequestHash() error {
+	if in.ClientKey == "" || in.RequestHash != "" {
+		return nil
+	}
+	payload := *in
+	var err error
+	payload.MailboxID, err = NormalizeMailAddress(payload.MailboxID)
+	if err != nil {
+		return err
+	}
+	if err := payload.normalize(); err != nil {
+		return err
+	}
+	payload.Actor = ""
+	payload.ClientKey = ""
+	payload.Attachments = nil
+	for _, a := range in.Attachments {
+		data, err := base64.StdEncoding.DecodeString(a.ContentBase64)
+		if err != nil {
+			return invalidMail("附件 Base64 内容无效")
+		}
+		sum := sha256.Sum256(data)
+		a.ContentBase64 = hex.EncodeToString(sum[:])
+		payload.Attachments = append(payload.Attachments, a)
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	in.RequestHash = sentHash(string(encoded))
+	return nil
+}
+
 func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, error) {
 	var empty SentMessage
 	owner, err := NormalizeMailAddress(in.MailboxID)
@@ -42,32 +79,19 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 	if err = in.normalize(); err != nil {
 		return empty, err
 	}
+	if err := in.BindRequestHash(); err != nil {
+		return empty, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return empty, err
 	}
 	defer tx.Rollback(context.Background())
 	// Hold the managed row through reservation, including alias authorization.
-	var uid string
-	var aliases []domain.MailboxAlias
-	err = tx.QueryRow(ctx, `SELECT mailbox_uid,aliases FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid, &aliases)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := validateSender(ctx, tx, owner, in.MailboxUID, in.FromAddress); err != nil {
 		return empty, err
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid)
-		if errors.Is(err, pgx.ErrNoRows) {
-			uid = "static:" + owner
-		} else if err != nil {
-			return empty, err
-		}
-	}
-	if uid == "" || uid != in.MailboxUID {
-		return empty, ErrUnauthorizedSender
-	}
-	if in.FromAddress != owner && !slices.ContainsFunc(aliases, func(a domain.MailboxAlias) bool { return a.Enabled && strings.EqualFold(a.Address, in.FromAddress) }) {
-		return empty, ErrUnauthorizedSender
-	}
+	uid := in.MailboxUID
 	var keyHash string
 	if in.ClientKey != "" {
 		keyHash = sentHash(uid + "\x00" + in.ClientKey)
@@ -84,6 +108,9 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return empty, err
+		}
+		if deleted && !strings.HasPrefix(in.ClientKey, "open:") {
+			return empty, ErrDuplicateClientKey
 		}
 		if err == nil && in.RequestHash != "" && (hash == "" || hash != in.RequestHash) {
 			return empty, ErrIdempotencyMismatch
@@ -168,9 +195,19 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 }
 
 const currentOwner = `mailbox_uid<>'' AND mailbox_uid=coalesce((SELECT m.mailbox_uid FROM mcms_managed_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),(SELECT m.mailbox_uid FROM mcms_static_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),'static:'||mailbox_id)`
+
+var escapeSent = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+func sentPattern(query string) string {
+	if query == "" {
+		return ""
+	}
+	return "%" + escapeSent.Replace(query) + "%"
+}
+
 const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + currentOwner + ` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2)
  AND ($4::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($4::text[]))
- AND ($3='' OR subject ILIKE '%'||$3||'%' OR from_address ILIKE '%'||$3||'%' OR array_to_string(to_addresses||cc_addresses||bcc_addresses,',') ILIKE '%'||$3||'%' OR text_body ILIKE '%'||$3||'%' OR html_body ILIKE '%'||$3||'%')`
+ AND ($3='' OR search_text ILIKE $3 ESCAPE '!')`
 
 func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int, allowedSenderDomains ...string) (SentListResult, error) {
 	result := SentListResult{Items: []SentMessageSummary{}}
@@ -179,10 +216,10 @@ func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, 
 	}
 	offset = max(offset, 0)
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, query, allowedSenderDomains).Scan(&result.Total); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, sentPattern(query), allowedSenderDomains).Scan(&result.Total); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $5 OFFSET $6`, owners, mailboxFilter, query, allowedSenderDomains, limit, offset)
+		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $5 OFFSET $6`, owners, mailboxFilter, sentPattern(query), allowedSenderDomains, limit, offset)
 		if err != nil {
 			return err
 		}
@@ -287,4 +324,62 @@ func latestOutcomes(ctx context.Context, tx pgx.Tx, root, owner, uid string) (ma
 		}
 	}
 	return latest, rows.Err()
+}
+
+func (s *Store) CountSentMessages(ctx context.Context, owners map[string]string, mailbox string, domains ...string) (int64, error) {
+	var count int64
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3))`, owners, mailbox, domains).Scan(&count)
+	return count, err
+}
+
+func validateSender(ctx context.Context, tx pgx.Tx, owner, expectedUID, from string) error {
+	var uid string
+	var aliases []domain.MailboxAlias
+	err := tx.QueryRow(ctx, `SELECT mailbox_uid,aliases FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid, &aliases)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid)
+		if errors.Is(err, pgx.ErrNoRows) {
+			uid = "static:" + owner
+		} else if err != nil {
+			return err
+		}
+	}
+	if uid == "" || uid != expectedUID {
+		return ErrUnauthorizedSender
+	}
+	if from != owner && !slices.ContainsFunc(aliases, func(a domain.MailboxAlias) bool { return a.Enabled && strings.EqualFold(a.Address, from) }) {
+		return ErrUnauthorizedSender
+	}
+	return nil
+}
+
+type DeliveryEntry struct {
+	ID             string    `json:"id"`
+	Direction      string    `json:"direction"`
+	Status         string    `json:"status"`
+	Mailbox        string    `json:"mailbox"`
+	From           string    `json:"from"`
+	To             string    `json:"to"`
+	Subject        string    `json:"subject"`
+	Timestamp      time.Time `json:"timestamp"`
+	RelayName      string    `json:"relayName,omitempty"`
+	ErrorMessage   string    `json:"errorMessage,omitempty"`
+	HasAttachments bool      `json:"hasAttachments"`
+}
+
+func (s *Store) ListSentForAdmin(ctx context.Context, owners map[string]string, query string, limit int, domains []string, cursor *delivery.Cursor) ([]DeliveryEntry, error) {
+	args := []any{owners, "", sentPattern(query), domains, limit}
+	sql := `SELECT id,'outbound',status,mailbox_id,from_address,array_to_string(to_addresses||cc_addresses||bcc_addresses,', '),subject,sent_at,relay_name,error_message,jsonb_array_length(attachments)>0` + sentScope + ` AND ($4::text[] IS NULL OR lower(split_part(mailbox_id,'@',2))=ANY($4))`
+	if cursor != nil {
+		sql += ` AND (sent_at<$6 OR sent_at=$6 AND ('outbound'<$7 OR 'outbound'=$7 AND (mailbox_id COLLATE "C",id COLLATE "C")>($8,$9)))`
+		args = append(args, cursor.Timestamp, cursor.Direction, cursor.Mailbox, cursor.ID)
+	}
+	rows, err := s.pool.Query(ctx, sql+` ORDER BY sent_at DESC,mailbox_id COLLATE "C",id COLLATE "C" LIMIT $5`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[DeliveryEntry])
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/delivery"
 	"mcms/internal/stalwart"
 )
 
@@ -48,6 +49,7 @@ func (store *Store) Migrate(ctx context.Context) error {
 }
 
 type Item struct {
+	MailboxUID     string    `json:"mailboxUid,omitempty"`
 	ID             string    `json:"id"`
 	SyncSeq        int64     `json:"syncSeq"`
 	MailboxID      string    `json:"mailboxId"`
@@ -83,15 +85,17 @@ type MailboxStats struct {
 }
 
 type Query struct {
-	Owners             map[string]string
-	MailboxIDs         []string
-	Folder             string
-	Text               string
-	UnreadOnly         bool
-	StarredOnly        bool
-	HasAttachmentsOnly bool
-	Limit              int
-	Offset             int
+	Cursor                        *delivery.Cursor
+	Sender, Domain, After, Before string
+	Owners                        map[string]string
+	MailboxIDs                    []string
+	Folder                        string
+	Text                          string
+	UnreadOnly                    bool
+	StarredOnly                   bool
+	HasAttachmentsOnly            bool
+	Limit                         int
+	Offset                        int
 }
 
 type Result struct {
@@ -195,6 +199,33 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	if query.HasAttachmentsOnly {
 		filters = append(filters, "has_attachments = true")
 	}
+	if query.Sender != "" {
+		if utf8.RuneCountInString(query.Sender) > 320 || strings.ContainsRune(query.Sender, 0) {
+			return result, ErrInvalidQuery
+		}
+		args = append(args, "%"+escapePattern.Replace(query.Sender)+"%")
+		filters = append(filters, fmt.Sprintf("sender ILIKE $%d ESCAPE '!'", len(args)))
+	}
+	if query.Domain != "" {
+		args = append(args, strings.ToLower(query.Domain))
+		filters = append(filters, fmt.Sprintf("lower(split_part(mailbox_id,'@',2))=$%d", len(args)))
+	}
+	for _, bound := range []struct{ value, operator string }{{query.After, ">="}, {query.Before, "<"}} {
+		if bound.value == "" {
+			continue
+		}
+		date, err := time.Parse(time.DateOnly, bound.value)
+		if err != nil {
+			date, err = time.Parse(time.RFC3339Nano, bound.value)
+			if err != nil {
+				return result, ErrInvalidQuery
+			}
+		} else if bound.operator == "<" {
+			date = date.AddDate(0, 0, 1)
+		}
+		args = append(args, date)
+		filters = append(filters, fmt.Sprintf("received_at %s $%d", bound.operator, len(args)))
+	}
 	if len(query.MailboxIDs) == 0 {
 		return result, nil
 	}
@@ -209,10 +240,15 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		args = append(args, strings.Join(grams, " "))
 		filters = append(filters, fmt.Sprintf("search_vector @@ plainto_tsquery('simple', $%d)", len(args)))
 	}
+	if c := query.Cursor; c != nil {
+		n := len(args) + 1
+		filters = append(filters, fmt.Sprintf(`(received_at < $%[1]d OR received_at = $%[1]d AND ('inbound' < $%[2]d OR 'inbound' = $%[2]d AND (mailbox_id COLLATE "C",email_id COLLATE "C") > ($%[3]d,$%[4]d)))`, n, n+1, n+2, n+3))
+		args = append(args, c.Timestamp, c.Direction, c.Mailbox, c.ID)
+	}
 	args = append(args, query.Limit+1, query.Offset)
 	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
 		FROM mcms_inbox_message WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
-		" ORDER BY received_at DESC, mailbox_id, email_id LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+		" ORDER BY received_at DESC, mailbox_id COLLATE \"C\", email_id COLLATE \"C\" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 	var db interface {
 		Query(context.Context, string, ...any) (pgx.Rows, error)
 	} = store.pool
@@ -247,6 +283,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 			return result, err
 		}
 		item.Address = item.MailboxID
+		item.MailboxUID = query.Owners[item.MailboxID]
 		if len(result.Items) == query.Limit {
 			result.HasMore = true
 			break

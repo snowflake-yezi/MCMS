@@ -1,4 +1,5 @@
-import { replyFields } from '../lib/mailDraft'
+import { Modal } from '../components/ui/Modal'
+import { localDayBound, replyAllFields, replyFields } from '../lib/mailDraft'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
@@ -17,7 +18,7 @@ import {
   MailOpen,
   Paperclip,
   RefreshCw,
-  Reply,
+  Reply, ReplyAll, FileEdit,
   Forward,
   Send,
   PencilLine,
@@ -28,8 +29,8 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { messagePath, useMailboxes, useSentCount, useSentMessages } from '../api/queries'
-import type { FolderId, MailboxItem, MessageDetail, MessageItem, MessagesResponse, User } from '../api/types'
+import { messagePath, sessionScope, useDrafts, useDraftCountQuery, useMailboxes, useSentCount, useSentMessages } from '../api/queries'
+import type { FolderId, MailboxItem, MessageDetail, MessageItem, MessagesResponse, SavedDraft, User } from '../api/types'
 import { ComposeDrawer, type ComposeDraft } from '../components/ComposeDrawer'
 import { SentDetail, SentRow } from '../components/SentHistory'
 import { MailHtmlPreview } from '../components/MailHtmlPreview'
@@ -51,6 +52,7 @@ const PAGE_SIZE = 30
 
 const folderDefs: { id: FolderId; label: string; icon: typeof Inbox }[] = [
   { id: 'inbox', label: '收件箱', icon: Inbox },
+  { id: 'drafts', label: '草稿箱', icon: FileEdit },
   { id: 'sent', label: '已发送', icon: Send },
   { id: 'starred', label: '星标邮件', icon: Star },
   { id: 'archive', label: '归档', icon: Archive },
@@ -58,6 +60,12 @@ const folderDefs: { id: FolderId; label: string; icon: typeof Inbox }[] = [
   { id: 'trash', label: '回收站', icon: Trash2 },
   { id: 'all', label: '所有邮件', icon: Layers },
 ]
+
+function highlighted(text: string, query: string) {
+  const words = query.trim().split(/\s+/).filter(Boolean).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (!words.length) return text
+  return text.split(new RegExp(`(${words.join('|')})`, 'ig')).map((part, i) => i % 2 ? <mark key={i} className="rounded bg-amber-200 text-zinc-900">{part}</mark> : part)
+}
 
 function quotedDraft(detail: MessageDetail, reply: boolean, mailbox?: MailboxItem): ComposeDraft {
   const subject = detail.subject || ''
@@ -72,6 +80,7 @@ function quotedDraft(detail: MessageDetail, reply: boolean, mailbox?: MailboxIte
 }
 
 export function MailWorkspacePage({ user }: { user: User }) {
+  const scope = sessionScope(user)
   const cache = useQueryClient()
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -88,7 +97,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const [attachmentsOnly, setAttachmentsOnly] = useState(false)
   const [offset, setOffset] = useState(0)
 
-  const [selectedRef, setSelectedRef] = useState<{ mailboxId: string; id: string } | null>(() => {
+  const [selectedRef, setSelectedRef] = useState<Pick<MessageItem, 'mailboxId' | 'mailboxUid' | 'id'> | null>(() => {
     const m = searchParams.get('mailbox')
     const id = searchParams.get('message')
     return m && id ? { mailboxId: m, id } : null
@@ -130,7 +139,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
-  const boxesQuery = useMailboxes(user.name, true)
+  const boxesQuery = useMailboxes(scope, true)
   const mailboxes = boxesQuery.data?.mailboxes ?? []
   const summary = boxesQuery.data?.summary
 
@@ -169,27 +178,33 @@ export function MailWorkspacePage({ user }: { user: User }) {
     }
   }, [selectedBox, mailboxes, summary])
 
+  const [help, setHelp] = useState(false)
+  const [filters, setFilters] = useState({ sender: '', after: '', before: '' })
+  const [checked, setChecked] = useState<string[]>([])
+  const isDrafts = folder === 'drafts'
+  const draftsQuery = useDrafts(scope, selectedBox, isDrafts)
+  const draftCount = useDraftCountQuery(scope, selectedBox)
   const isSent = folder === 'sent'
-  const sentCountQuery = useSentCount(user.name, selectedBox, mailboxes.length > 0)
-  const sentQuery = useSentMessages(user.name, selectedBox, query, offset, PAGE_SIZE, isSent && mailboxes.length > 0)
+  const sentCountQuery = useSentCount(scope, selectedBox, mailboxes.length > 0)
+  const sentQuery = useSentMessages(scope, selectedBox, query, offset, PAGE_SIZE, isSent && mailboxes.length > 0)
   const messagesQuery = useQuery({
     queryKey: [
       'messages',
-      user.name,
+      scope,
       selectedBox,
       folder,
       query,
       unreadOnly,
-      attachmentsOnly,
+      attachmentsOnly, filters,
       offset,
     ],
-    enabled: !isSent && mailboxes.length > 0,
+    enabled: !isDrafts && !isSent && mailboxes.length > 0,
     refetchInterval: 8_000,
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({
         mailbox: selectedBox,
         folder,
-        q: query,
+        q: query, sender: filters.sender, after: localDayBound(filters.after), before: localDayBound(filters.before, true),
         offset: String(offset),
         limit: String(PAGE_SIZE),
       })
@@ -200,11 +215,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
   })
 
   const detailQuery = useQuery({
-    queryKey: ['mail', user.name, selectedRef?.mailboxId, selectedRef?.id],
-    enabled: !isSent && !!selectedRef,
+    queryKey: ['mail', scope, selectedRef?.mailboxId, selectedRef?.id, selectedRef?.mailboxUid],
+    enabled: !isDrafts && !isSent && !!selectedRef,
     queryFn: ({ signal }) =>
       api<MessageDetail>(
-        messagePath(selectedRef!.mailboxId, selectedRef!.id),
+        messagePath(selectedRef!.mailboxId, selectedRef!.id, selectedRef!.mailboxUid),
         'GET',
         undefined,
         signal,
@@ -212,19 +227,19 @@ export function MailWorkspacePage({ user }: { user: User }) {
   })
 
   async function mutateMessage(
-    mailboxId: string,
-    id: string,
+    { mailboxId, id, mailboxUid }: Pick<MessageItem, 'mailboxId' | 'mailboxUid' | 'id'>,
     payload: { unread?: boolean; starred?: boolean; folder?: string },
     toastMsg?: string,
   ) {
     setWorking(true)
     try {
-      await api(messagePath(mailboxId, id), 'PATCH', payload)
+      if (!mailboxUid) throw new Error('请刷新邮箱身份后重试')
+      await api(messagePath(mailboxId, id), 'PATCH', { ...payload, mailboxUid })
       await Promise.all([
-        cache.invalidateQueries({ queryKey: ['messages', user.name] }),
-        cache.invalidateQueries({ queryKey: ['mail', user.name, mailboxId, id] }),
-        cache.invalidateQueries({ queryKey: ['boxes', user.name] }),
-        cache.invalidateQueries({ queryKey: ['overview', user.name] }),
+        cache.invalidateQueries({ queryKey: ['messages', scope] }),
+        cache.invalidateQueries({ queryKey: ['mail', scope, mailboxId, id] }),
+        cache.invalidateQueries({ queryKey: ['boxes', scope] }),
+        cache.invalidateQueries({ queryKey: ['overview', scope] }),
       ])
       if ('folder' in payload && selectedRef?.id === id && selectedRef?.mailboxId === mailboxId) {
         setSelectedRef(null)
@@ -239,16 +254,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   // Auto mark read when opened
   useEffect(() => {
-    if (isSent || !selectedRef) {
+    if (isSent || isDrafts || !selectedRef) {
       markedReadRef.current = ''
       return
     }
     if (!detailQuery.data || detailQuery.isError || detailQuery.isFetching) return
-    const key = `${selectedRef.mailboxId}:${selectedRef.id}`
+    const key = JSON.stringify([selectedRef.mailboxId, detailQuery.data.mailboxUid, selectedRef.id])
     if (markedReadRef.current === key) return
     markedReadRef.current = key
     if (detailQuery.data.unread) {
-      void mutateMessage(selectedRef.mailboxId, selectedRef.id, { unread: false })
+      void mutateMessage(detailQuery.data, { unread: false })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSent, selectedRef, detailQuery.data, detailQuery.isError, detailQuery.isFetching])
@@ -281,7 +296,58 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   const items = messagesQuery.data?.items ?? []
   const detail = detailQuery.data
-  const listQuery = isSent ? sentQuery : messagesQuery
+  const downloadQuery = detail?.mailboxUid ? `?mailboxUid=${encodeURIComponent(detail.mailboxUid)}` : ''
+  const listQuery = isDrafts ? draftsQuery : isSent ? sentQuery : messagesQuery
+
+  const keyOf = (m: { mailboxId: string; mailboxUid?: string; id: string }) => JSON.stringify([m.mailboxId, m.mailboxUid, m.id])
+  const draftItems = draftsQuery.data?.items.filter(d => [d.subject, d.snippet, ...d.to].join(' ').toLowerCase().includes(query.toLowerCase())) ?? []
+  const selectedItems = items.filter(m => checked.includes(keyOf(m)))
+  useEffect(() => { setChecked([]) }, [folder, selectedBox, offset, query, filters, unreadOnly, attachmentsOnly])
+  function replyAll(message: MessageDetail) {
+    const box = mailboxes.find(b => b.id === message.mailboxId)
+    setDraft({ ...quotedDraft(message, true, box), ...replyAllFields(message, box, parseSender(message.from).email), modeLabel: '全部回复' })
+  }
+  async function bulk(action: string) {
+    setWorking(true)
+    try {
+      const result = await api<{appliedCount:number;refreshPendingCount:number;failedCount:number;unattemptedCount:number;results:{mailboxId:string;mailboxUid:string;id:string;status:string}[]}>('/api/v1/messages/bulk', 'POST', { action, items: selectedItems.map(({mailboxId,mailboxUid,id}) => ({mailboxId,mailboxUid,id})) })
+      setChecked(result.results.filter(r => r.status === 'failed' || r.status === 'unattempted').map(keyOf)); setSelectedRef(null)
+      toast.info(`已处理 ${result.appliedCount} 封，${result.refreshPendingCount} 封索引同步中，${result.failedCount} 封失败，${result.unattemptedCount} 封未尝试`)
+    } catch (err) { toast.error('批量操作失败', String(err)) }
+    finally {
+      for (const key of ['messages','mail','boxes','overview']) void cache.invalidateQueries({queryKey:[key,scope]})
+      setWorking(false)
+    }
+  }
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      const target = document.activeElement
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.ctrlKey || e.altKey || e.metaKey || draft || target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return
+      if (help) { if (e.key === '?') setHelp(false); return }
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return
+      if (e.key === '?') setHelp(true)
+      else if (e.key === 'c') setDraft({})
+      else if (isDrafts || working) return
+      else if (['j','k'].includes(e.key)) {
+        const rows = isSent ? sentQuery.data?.items ?? [] : items
+        const current = selectedRef ? rows.findIndex(m => m.id === selectedRef.id && m.mailboxId === selectedRef.mailboxId) : -1
+        const next = rows[Math.min(rows.length-1, Math.max(0, current + (e.key === 'j' ? 1 : -1)))]
+        if (next) setSelectedRef({id:next.id, mailboxId:next.mailboxId, mailboxUid:'mailboxUid' in next ? next.mailboxUid : undefined})
+      } else if (!isSent && selectedRef && detail) {
+        switch (e.key) {
+          case 'a': replyAll(detail); break
+          case 'r': case 'f': setDraft(quotedDraft(detail,e.key==='r',mailboxes.find(b=>b.id===detail.mailboxId))); break
+          case 'e': case '#': void mutateMessage(detail,{folder:e.key==='e'?'archive':'trash'}); break
+          case 's': void mutateMessage(detail,{starred:!detail.starred}); break
+          case 'u': void mutateMessage(detail,{unread:!detail.unread}); break
+          default: return
+        }
+      } else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown',shortcut)
+    return () => window.removeEventListener('keydown',shortcut)
+  })
 
   return (
     <div className="grid h-full min-h-0 grid-cols-1 md:grid-cols-[224px_minmax(0,1fr)] xl:grid-cols-[232px_372px_minmax(0,1fr)]">
@@ -296,7 +362,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
           <div className="space-y-0.5">
             {folderDefs.map((f) => {
               const Icon = f.icon
-              const count = f.id === 'sent' ? sentCountQuery.data?.total ?? 0 : activeCounts[f.id]
+              const count = f.id === 'drafts' ? draftCount.data?.count ?? 0 : f.id === 'sent' ? sentCountQuery.data?.total ?? 0 : activeCounts[f.id]
               const active = folder === f.id
               return (
                 <button
@@ -482,45 +548,17 @@ export function MailWorkspacePage({ user }: { user: User }) {
             </Button>
           </form>
 
-          {/* Filter Chips */}
-          <div className="flex items-center justify-between gap-2">
-            {isSent ? <Badge>全部发信记录</Badge> : <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setUnreadOnly((v) => !v)
-                  setOffset(0)
-                }}
-                className={cn(
-                  'h-6 rounded-full border px-2.5 text-[11px] font-medium transition-all cursor-pointer',
-                  unreadOnly
-                    ? 'border-indigo-500/80 bg-indigo-600 text-white dark:bg-indigo-500'
-                    : 'border-zinc-200/80 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:bg-white/[0.07]',
-                )}
-              >
-                仅未读
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAttachmentsOnly((v) => !v)
-                  setOffset(0)
-                }}
-                className={cn(
-                  'inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-all cursor-pointer',
-                  attachmentsOnly
-                    ? 'border-indigo-500/80 bg-indigo-600 text-white dark:bg-indigo-500'
-                    : 'border-zinc-200/80 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:bg-white/[0.07]',
-                )}
-              >
-                <Paperclip className="h-3 w-3" />
-                含附件
-              </button>
-            </div>}
-            <span className="truncate font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
-              {selectedBox || '全部邮箱'}
-            </span>
-          </div>
+          {!isDrafts && !isSent && <details className="space-y-2 text-xs"><summary className="cursor-pointer font-semibold text-zinc-500">筛选条件</summary>
+            <div className="grid grid-cols-2 gap-2">{(['sender','after','before'] as const).map((field,i) => <label key={field} className={i===0?'col-span-2':''}>{['发件人','起始日期','截止日期'][i]}
+              <input className="block w-full rounded border p-1" type={i===0?'text':'date'} value={filters[field]} onChange={e=>{setFilters({...filters,[field]:e.target.value});setOffset(0)}} /></label>)}
+              <label><input type="checkbox" checked={unreadOnly} onChange={e=>{setUnreadOnly(e.target.checked);setOffset(0)}} /> 仅未读</label>
+              <label><input type="checkbox" checked={attachmentsOnly} onChange={e=>{setAttachmentsOnly(e.target.checked);setOffset(0)}} /> 仅含附件</label>
+              <Button size="xs" variant="ghost" onClick={()=>{setFilters({sender:'',after:'',before:''});setUnreadOnly(false);setAttachmentsOnly(false);clearSearch()}}>重置</Button>
+            </div></details>}
+          {selectedItems.length>0 && !isDrafts && !isSent && <div className="flex flex-wrap items-center gap-1 rounded-lg bg-indigo-500/10 p-2 text-xs">
+            <label><input type="checkbox" checked={selectedItems.length===items.length} onChange={e=>setChecked(e.target.checked?items.map(keyOf):[])} /> 全选</label>
+            {Object.entries({mark_read:'标为已读',mark_unread:'标为未读',star:'星标',archive:'归档',trash:'移至回收站'}).map(([action,label])=><Button key={action} disabled={working} size="xs" variant="ghost" onClick={()=>void bulk(action)}>{label}</Button>)}
+            <Button size="xs" variant="ghost" onClick={()=>setChecked([])}>取消选择</Button></div>}
         </div>
 
         {/* Scrollable List */}
@@ -556,6 +594,19 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <div className="p-5 text-center text-xs text-rose-600 dark:text-rose-400">
               {listQuery.error.message}
             </div>
+          ) : isDrafts ? (
+            draftItems.length ? draftItems.map(d => <div key={d.id} className="flex items-center gap-2 rounded-lg p-3 hover:bg-indigo-500/5">
+              <button className="min-w-0 flex-1 text-left" disabled={working} onClick={async () => {
+                setWorking(true)
+                try {
+                  const full = await cache.fetchQuery({ queryKey: ['draft', scope, d.id], staleTime: 0,
+                    queryFn: ({signal}) => api<SavedDraft>(`/api/v1/drafts/${d.id}`, 'GET', undefined, signal) })
+                  setDraft({...full, fromMailbox: full.mailboxId})
+                } catch (err) { toast.error('读取草稿失败', String(err)); void draftsQuery.refetch() }
+                finally { setWorking(false) }
+              }}><strong className="block truncate text-sm">{d.subject || '（无主题）'}</strong><span className="block truncate text-xs text-zinc-500">{d.to.join(', ')} · {formatRelativeTime(d.updatedAt)}</span></button>
+              <Button variant="ghost" size="xs" onClick={async()=>{try{await api(`/api/v1/drafts/${d.id}?revision=${d.revision}`,'DELETE');void cache.invalidateQueries({queryKey:['drafts',scope]});void cache.invalidateQueries({queryKey:['draft-count',scope]})}catch(err){toast.error('删除失败',String(err))}}}>丢弃草稿</Button>
+            </div>) : <EmptyState icon={<FileEdit size={20}/>} title="暂无匹配草稿" />
           ) : isSent ? (
             sentQuery.data?.items.length ? sentQuery.data.items.map(item => (
               <SentRow key={item.id} item={item} selected={selectedRef?.id === item.id}
@@ -583,11 +634,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     key={`${item.mailboxId}:${item.id}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => setSelectedRef({ mailboxId: item.mailboxId, id: item.id })}
+                    onClick={() => setSelectedRef({ mailboxId: item.mailboxId, mailboxUid: item.mailboxUid, id: item.id })}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
-                        setSelectedRef({ mailboxId: item.mailboxId, id: item.id })
+                        setSelectedRef({ mailboxId: item.mailboxId, mailboxUid: item.mailboxUid, id: item.id })
                       }
                     }}
                     className={cn(
@@ -597,6 +648,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                         : 'hover:bg-zinc-100/75 dark:hover:bg-white/[0.035]',
                     )}
                   >
+                    <input aria-label={`选择邮件 ${item.subject}`} type="checkbox" checked={checked.includes(keyOf(item))} onClick={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()} onChange={e=>setChecked(e.target.checked?[...checked,keyOf(item)]:checked.filter(key=>key!==keyOf(item)))} />
                     {item.unread && !isSelected && (
                       <span className="absolute top-3.5 left-1 h-1.5 w-1.5 rounded-full bg-indigo-500 shadow-[0_0_6px_rgba(99,102,241,0.7)]" />
                     )}
@@ -632,10 +684,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
                             : 'text-zinc-700 dark:text-zinc-200',
                         )}
                       >
-                        {item.subject || '（无主题）'}
+                        {highlighted(item.subject || '（无主题）',query)}
                       </p>
                       <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
-                        {item.snippet || '（无正文预览）'}
+                        {highlighted(item.snippet || '（无正文预览）',query)}
                       </p>
                       <div className="mt-1.5 flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
@@ -654,7 +706,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                           aria-label={item.starred ? '取消星标' : '加星标'}
                           onClick={(e) => {
                             e.stopPropagation()
-                            void mutateMessage(item.mailboxId, item.id, { starred: !item.starred })
+                            void mutateMessage(item, { starred: !item.starred })
                           }}
                           className={cn(
                             'rounded p-0.5 transition-opacity cursor-pointer',
@@ -689,7 +741,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
           <Button
             variant="ghost"
             size="xs"
-            disabled={!listQuery.data?.hasMore}
+            disabled={isDrafts || !(isSent ? sentQuery : messagesQuery).data?.hasMore}
             onClick={() => setOffset(offset + PAGE_SIZE)}
           >
             下一页
@@ -714,7 +766,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
             />
           </div>
         ) : isSent ? (
-          <SentDetail key={selectedRef.id} id={selectedRef.id} username={user.name} onBack={() => setSelectedRef(null)} onEdit={setDraft}
+          <SentDetail key={selectedRef.id} id={selectedRef.id} username={scope} onBack={() => setSelectedRef(null)} onEdit={setDraft}
             onDeleted={() => { setSelectedRef(null); if (sentQuery.data?.items.length === 1) setOffset(Math.max(0, offset - PAGE_SIZE)) }} />
         ) : detailQuery.isPending ? (
           <div className="space-y-4 p-6">
@@ -747,15 +799,14 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   列表
                 </Button>
                 <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, true, mailboxes.find(box => box.id === detail.mailboxId)))}><Reply size={14} />回复</Button>
+                {(detail.toAddresses.length > 1 || detail.cc.length > 0) && <Button size="xs" variant="outline" onClick={()=>replyAll(detail)}><ReplyAll size={14}/>全部回复</Button>}
                 <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, false))}><Forward size={14} />转发</Button>
                 <Button
                   variant="outline"
                   size="xs"
                   disabled={working}
                   onClick={() =>
-                    void mutateMessage(
-                      selectedRef.mailboxId,
-                      selectedRef.id,
+                    void mutateMessage(detail,
                       { unread: !detail.unread },
                       detail.unread ? '已标为已读' : '已标为未读',
                     )
@@ -769,7 +820,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   size="xs"
                   disabled={working}
                   onClick={() =>
-                    void mutateMessage(selectedRef.mailboxId, selectedRef.id, {
+                    void mutateMessage(detail, {
                       starred: !detail.starred,
                     })
                   }
@@ -791,9 +842,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     size="xs"
                     disabled={working}
                     onClick={() =>
-                      void mutateMessage(
-                        selectedRef.mailboxId,
-                        selectedRef.id,
+                      void mutateMessage(detail,
                         { folder: 'archive' },
                         '已移至归档',
                       )
@@ -809,9 +858,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     size="xs"
                     disabled={working}
                     onClick={() =>
-                      void mutateMessage(
-                        selectedRef.mailboxId,
-                        selectedRef.id,
+                      void mutateMessage(detail,
                         { folder: 'junk' },
                         '已移至垃圾邮件',
                       )
@@ -827,9 +874,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     size="xs"
                     disabled={working}
                     onClick={() =>
-                      void mutateMessage(
-                        selectedRef.mailboxId,
-                        selectedRef.id,
+                      void mutateMessage(detail,
                         { folder: 'trash' },
                         '已移入回收站',
                       )
@@ -845,9 +890,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     size="xs"
                     disabled={working}
                     onClick={() =>
-                      void mutateMessage(
-                        selectedRef.mailboxId,
-                        selectedRef.id,
+                      void mutateMessage(detail,
                         { folder: 'inbox' },
                         '已恢复到收件箱',
                       )
@@ -889,7 +932,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   </div>
                 )}
                 <a
-                  href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw`}
+                  href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw${downloadQuery}`}
                   download
                   className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-white/[0.03] dark:text-zinc-200 dark:hover:bg-white/[0.07]"
                 >
@@ -949,7 +992,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                 {/* Message Body */}
                 <div className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-[0_1px_2px_rgba(9,9,11,0.04)] dark:border-white/[0.08] dark:bg-[#0d0f14]">
                   {richHtml && detail.html ? (
-                    <MailHtmlPreview html={detail.html} />
+                    <MailHtmlPreview key={keyOf(detail)} html={detail.html} />
                   ) : (
                     <pre className="whitespace-pre-wrap break-words p-5 font-sans text-sm leading-7 text-zinc-800 dark:text-zinc-200">
                       {detail.text || '（无文本正文）'}
@@ -959,7 +1002,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     <div className="flex items-center justify-between border-t border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
                       <span>正文超过预览上限已截断，可下载原始 .eml 查看完整内容。</span>
                       <a
-                        href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw`}
+                        href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw${downloadQuery}`}
                         download
                         className="font-semibold underline"
                       >
@@ -980,7 +1023,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                       {detail.attachments.map((file) => (
                         <a
                           key={file.id}
-                          href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/attachments/${encodeURIComponent(file.id)}`}
+                          href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/attachments/${encodeURIComponent(file.id)}${downloadQuery}`}
                           download
                           className="group flex items-center gap-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 transition-all hover:border-indigo-500/40 hover:bg-indigo-500/[0.05] dark:border-white/[0.07] dark:bg-white/[0.02] dark:hover:border-indigo-400/40 dark:hover:bg-indigo-500/[0.08]"
                         >
@@ -1006,8 +1049,9 @@ export function MailWorkspacePage({ user }: { user: User }) {
           </>
         )}
       </article>
-      <ComposeDrawer open={draft !== null} initialDraft={draft ?? undefined} onClose={() => setDraft(null)}
-        defaultMailbox={selectedBox} mailboxes={mailboxes} isAdmin={user.admin} username={user.name} />
+      <Modal open={help} onClose={()=>setHelp(false)} size="sm" title="键盘快捷键"><dl className="grid grid-cols-2 gap-2 text-sm">{Object.entries({'j / k':'下一封 / 上一封',c:'写邮件',r:'回复',a:'全部回复',f:'转发',e:'归档','#':'移至回收站',s:'切换星标',u:'切换已读状态','?':'快捷键帮助'}).map(([key,label])=><div className="flex items-center gap-2" key={key}><dt><kbd className="rounded border px-1.5">{key}</kbd></dt><dd>{label}</dd></div>)}</dl></Modal>
+      <ComposeDrawer sessionKey={user.sessionKey} open={draft !== null} initialDraft={draft ?? undefined} onClose={() => setDraft(null)}
+        defaultMailbox={selectedBox} mailboxes={mailboxes} isAdmin={user.admin} username={scope} />
     </div>
   )
 }

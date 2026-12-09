@@ -33,7 +33,11 @@ type session struct {
 	user        receiveconfig.User
 	expires     time.Time
 }
+
+func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
+
 type API struct {
+	BulkTimeout               time.Duration
 	Auth                      *auth.Store
 	openRates                 openRateLimiter
 	OpenReadRPM, OpenWriteRPM int
@@ -127,7 +131,7 @@ func (api *API) loadSession(r *http.Request) (session, bool) {
 	api.mutex.Lock()
 	defer api.mutex.Unlock()
 	saved, ok := api.sessions[key]
-	if !ok || time.Now().After(saved.expires) {
+	if !ok || time.Now().After(saved.expires) || (saved.identity.AuthSource == auth.ConfigUser && api.principal(saved) == "") {
 		delete(api.sessions, key)
 		return session{}, false
 	}
@@ -148,11 +152,18 @@ func (api *API) Register(router chi.Router) {
 	// Cache one live authorization snapshot for the duration of this request only.
 	group = group.With(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if api.Auth != nil && r.URL.Path != "/api/v1/login" && r.URL.Path != "/api/v1/logout" {
+			if r.URL.Path != "/api/v1/login" && r.URL.Path != "/api/v1/logout" {
 				active, ok := api.loadSession(r)
 				if ok && active.identity.Refreshed {
 					cookie, _ := r.Cookie("mcms_session")
 					api.cookie(w, cookie.Value, 12*3600)
+				}
+				switch r.Method {
+				case "POST", "PUT", "PATCH", "DELETE":
+					if keys := r.Header.Values("X-MCMS-Session-Key"); keys != nil && (!ok || len(keys) != 1 || keys[0] != active.publicKey()) {
+						answer(w, http.StatusConflict, map[string]string{"code": "session_changed", "error": "登录会话已变更，请重新确认当前账号"})
+						return
+					}
 				}
 				r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, active))
 			}
@@ -162,7 +173,7 @@ func (api *API) Register(router chi.Router) {
 	group.Get("/api/v1/session", func(w http.ResponseWriter, r *http.Request) {
 		var identity any
 		if active, ok := api.currentSession(r); ok {
-			identity = active.publicUser()
+			identity = api.publicUser(active)
 		}
 		answer(w, 200, map[string]any{"user": identity, "configured": len(api.Config.Users) > 0 || api.Auth != nil || api.JMAPURL != ""})
 	})
@@ -187,6 +198,15 @@ func (api *API) Register(router chi.Router) {
 	group.Get("/api/v1/messages", api.listMessages)
 	group.Get("/api/v1/send/capabilities", api.sendCapabilities)
 	group.Post("/api/v1/messages/send", api.sendMessage)
+	group.Post("/api/v1/messages/bulk", api.bulkMessages)
+	group.Get("/api/v1/drafts", api.drafts)
+	group.Get("/api/v1/drafts/count", api.draftCount)
+	group.Get("/api/v1/drafts/{id}", api.drafts)
+	group.Post("/api/v1/drafts", api.drafts)
+	group.Put("/api/v1/drafts/{id}", api.drafts)
+	group.Delete("/api/v1/drafts", api.drafts)
+	group.Delete("/api/v1/drafts/{id}", api.drafts)
+	group.Get("/api/v1/sent/count", api.countSent)
 	group.Get("/api/v1/sent", api.listSent)
 	group.Get("/api/v1/sent/{id}", api.getSent)
 	group.Delete("/api/v1/sent/{id}", api.deleteSent)
@@ -398,7 +418,7 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 	}
 	api.cookie(w, token, 12*3600)
 	api.audit(r, matched.Name, "admin", "auth.login", "session", matched.Name, "控制台登录成功", "ok", map[string]any{"admin": matched.Admin, "principalId": principalID(rec), "authSource": rec.AuthSource})
-	answer(w, 200, map[string]any{"user": active.publicUser()})
+	answer(w, 200, map[string]any{"user": api.publicUser(active)})
 }
 func (api *API) mailboxRecords(r *http.Request) (map[string]domain.MailboxRecord, error) {
 	records := map[string]domain.MailboxRecord{}
@@ -449,6 +469,7 @@ func (api *API) bindingsMatch(active session, records map[string]domain.MailboxR
 
 // The address list, bound UIDs and alias records come from one directory snapshot.
 type mailboxScope struct {
+	draftOwner  string
 	senderScope []string
 	ids         []string
 	owners      map[string]string
@@ -470,6 +491,11 @@ func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mai
 	}
 	scope.records = records
 	scope.user = active.user
+	scope.draftOwner = api.principal(active)
+	if scope.draftOwner == "" {
+		fail(w, 403, "登录身份已变更")
+		return scope, false
+	}
 	if active.role() == auth.DomainAdmin {
 		scope.senderScope = append([]string{}, active.identity.DomainGrants...)
 	}
@@ -627,7 +653,7 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := api.Store.Search(r.Context(), inbox.Query{
 		MailboxIDs: ids, Owners: scope.owners,
-		Text:               params.Get("q"),
+		Sender: params.Get("sender"), Domain: params.Get("domain"), After: params.Get("after"), Before: params.Get("before"), Text: params.Get("q"),
 		Folder:             params.Get("folder"),
 		UnreadOnly:         params.Get("unread") == "true",
 		StarredOnly:        params.Get("starred") == "true",
@@ -669,13 +695,40 @@ func addressDomain(addr string) string {
 	_, name, _ := strings.Cut(strings.ToLower(strings.TrimSpace(addr)), "@")
 	return name
 }
-func (s session) publicUser() any {
+func configPrincipalKey(u receiveconfig.User) string {
+	tuple, _ := json.Marshal([]string{"mcms/config-principal/v1", strings.ToLower(strings.TrimSpace(u.Name)), u.ID, u.Hash})
+	return auth.TokenHash(string(tuple))
+}
+func (api *API) principal(s session) string {
+	switch s.identity.AuthSource {
+	case auth.DBUser:
+		if s.identity.UserID != "" {
+			return "user:" + s.identity.UserID
+		}
+	case auth.Mailbox:
+		if uid := s.MailboxUIDs[s.user.Name]; uid != "" {
+			return "mailbox:" + uid
+		}
+	case auth.ConfigUser:
+		for _, u := range api.Config.Users {
+			if u.Name == s.user.Name && configVersion(u) == s.identity.TokenVersion {
+				return "config:" + configPrincipalKey(u)
+			}
+		}
+	}
+	return ""
+}
+func (api *API) publicUser(s session) any {
+	owner := api.principal(s)
+	if owner == "" {
+		return nil
+	}
 	domains := s.identity.DomainGrants
 	if domains == nil {
 		domains = []string{}
 	}
 	return map[string]any{
-		"id": s.identity.UserID, "name": s.user.Name, "displayName": s.identity.DisplayName,
+		"principalKey": auth.TokenHash("principal:" + owner), "sessionKey": s.publicKey(), "id": s.identity.UserID, "name": s.user.Name, "displayName": s.identity.DisplayName,
 		"role": s.role(), "admin": s.role() == auth.SuperAdmin, "superAdmin": s.role() == auth.SuperAdmin,
 		"domainAdmin": s.role() == auth.DomainAdmin, "authSource": s.identity.AuthSource, "allowedDomains": domains,
 	}

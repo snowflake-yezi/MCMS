@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"mcms/internal/testpg"
 	"os"
 	"testing"
 	"time"
@@ -79,7 +80,7 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
-	if _, err := connection.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"); err != nil {
+	if err := testpg.EnsureTrigram(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
 	config.ConnConfig.RuntimeParams["search_path"] = name + ",public"
@@ -189,7 +190,7 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
-	if _, err := connection.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"); err != nil {
+	if err := testpg.EnsureTrigram(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
 	config.ConnConfig.RuntimeParams["search_path"] = name + ",public"

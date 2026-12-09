@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
+	"mcms/internal/testpg"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +43,9 @@ func openAPITestDB(t *testing.T) *pgxpool.Pool {
 	}
 	conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig.Copy())
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testpg.EnsureTrigram(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	name := pgx.Identifier{"mcms_openapi_test_" + strings.ToLower(rand.Text()[:10])}.Sanitize()

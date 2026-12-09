@@ -20,6 +20,8 @@ import {
   User,
   Webhook,
 } from 'lucide-react'
+import { broadcastSession } from '../lib/sessionSync'
+import type { User as SessionUser } from '../api/types'
 import { api } from '../api/client'
 import { Button } from '../components/ui/Button'
 import { cn } from '../lib/cn'
@@ -45,7 +47,8 @@ export function LoginPage({ configured, notice, onSuccess }: LoginPageProps) {
     setBusy(true)
     setError('')
     try {
-      await api('/api/v1/login', 'POST', { username: username.trim(), password })
+      const { user } = await api<{ user: SessionUser }>('/api/v1/login', 'POST', { username: username.trim(), password })
+      broadcastSession(user.sessionKey)
       await onSuccess()
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败，请检查账号和密码。')

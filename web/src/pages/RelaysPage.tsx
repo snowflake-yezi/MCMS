@@ -15,14 +15,14 @@ import {
   XCircle,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useDomains, useRelays } from '../api/queries'
-import type { OutboundRelay, RelayTestResult } from '../api/types'
+import { useDomains, useMailboxes, useRelays } from '../api/queries'
+import type { OutboundRelay, RelayTestResult, SentMessage } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Drawer } from '../components/ui/Drawer'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
-import { ConfirmDialog } from '../components/ui/Modal'
+import { Modal, ConfirmDialog } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
@@ -339,6 +339,15 @@ export function RelaysPage({ username }: { username: string }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [editing, setEditing] = useState<OutboundRelay | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<OutboundRelay | null>(null)
+  const [testRelay, setTestRelay] = useState<OutboundRelay | null>(null)
+  const [sender, setSender] = useState('')
+  const [target, setTarget] = useState('')
+  const boxes = useMailboxes(username, !!testRelay)
+  const testSend = useMutation({
+    mutationFn: () => api<{ message: SentMessage }>(`/api/v1/admin/relays/${encodeURIComponent(testRelay!.id)}/test-send`, 'POST', { fromMailbox: sender, to: target }),
+    onSuccess: ({ message }) => { toast.success('测试邮件已发送', `${message.relayName} · ${message.id}`); void client.invalidateQueries({queryKey:['sent',username]}) },
+    onError: (error: Error) => toast.error('测试投递失败', error.message),
+  })
   const [testingId, setTestingId] = useState<string | null>(null)
 
   const relays = relaysQuery.data?.relays ?? []
@@ -557,6 +566,7 @@ export function RelaysPage({ username }: { username: string }) {
                     <span className="text-[11px] text-zinc-400">
                       {r.dailyLimit > 0 ? `日上限 ${r.dailyLimit} 封` : '无日发信限制'}
                     </span>
+                    {r.enabled && <Button size="xs" variant="outline" onClick={() => {testSend.reset(); setTarget(''); setSender(''); setTestRelay(r)}}>发信实测</Button>}
                     <Button
                       variant="outline"
                       size="xs"
@@ -652,6 +662,14 @@ export function RelaysPage({ username }: { username: string }) {
         </div>
       </Card>
 
+      <Modal open={!!testRelay} onClose={() => {if (!testSend.isPending) setTestRelay(null)}} size="sm" title={`发信实测 · ${testRelay?.name ?? ''}`}>
+        <form className="grid gap-3 text-sm" onSubmit={e => {e.preventDefault(); testSend.mutate()}}>
+          <label>发件邮箱<select className="block w-full border p-2" required value={sender} onChange={e => setSender(e.target.value)}><option value="">请选择邮箱</option>{boxes.data?.mailboxes.map(b => <option key={b.id} value={b.id}>{b.address}</option>)}</select></label>
+          <label>收件邮箱<input required type="email" className="block w-full border p-2" value={target} onChange={e => setTarget(e.target.value)} /></label>
+          <Button type="submit" loading={testSend.isPending}>发送测试邮件</Button>
+          {testSend.data && <p>{testSend.data.message.status} · {testSend.data.message.id}</p>}{testSend.error && <p role="alert">{testSend.error.message}</p>}
+        </form>
+      </Modal>
       <RelayEditorDrawer
         key={editing ? `edit-${editing.id}` : `new-${drawerOpen}`}
         open={drawerOpen}

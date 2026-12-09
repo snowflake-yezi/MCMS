@@ -23,7 +23,7 @@ func TestSendAPI(t *testing.T) {
 	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "owner@example.org"}}}, Ops: ops.New(nil)}
 	api.Register(router)
 	token := "mail-session"
-	api.sessions[sha256.Sum256([]byte(token))] = session{MailboxUIDs: map[string]string{"owner@example.org": "static:owner@example.org"}, user: receiveconfig.User{Name: "member", Mailboxes: []string{"owner@example.org"}}, expires: time.Now().Add(time.Hour)}
+	installTestSession(api, token, session{MailboxUIDs: map[string]string{"owner@example.org": "static:owner@example.org"}, user: receiveconfig.User{Name: "member", Mailboxes: []string{"owner@example.org"}}, expires: time.Now().Add(time.Hour)})
 	const send = "/api/v1/messages/send"
 	for _, tc := range []struct {
 		name, method, path, body string
@@ -163,7 +163,7 @@ func TestManagedMailboxSessionBinding(t *testing.T) {
 	}
 	key := sha256.Sum256([]byte("bound"))
 	active := session{user: receiveconfig.User{Name: "member", Mailboxes: []string{addr}}, MailboxUIDs: map[string]string{addr: "first"}, expires: time.Now().Add(time.Hour)}
-	api.sessions[key] = active
+	installTestSession(api, "bound", active)
 	if !api.bindingsMatch(active, records) || api.bindingsMatch(active, nil) {
 		t.Fatal("managed row must exist even for a configured address")
 	}
@@ -210,7 +210,7 @@ func TestSendBodyLimits(t *testing.T) {
 	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: owner}}}}
 	router := chi.NewRouter()
 	api.Register(router)
-	api.sessions[sha256.Sum256([]byte("static"))] = session{user: receiveconfig.User{Mailboxes: []string{owner}}, MailboxUIDs: map[string]string{owner: "static:" + owner}, expires: time.Now().Add(time.Hour)}
+	installTestSession(api, "static", session{user: receiveconfig.User{Mailboxes: []string{owner}}, MailboxUIDs: map[string]string{owner: "static:" + owner}, expires: time.Now().Add(time.Hour)})
 	for _, attachments := range []string{`[{},{},{},{},{},{}]`, `[{"contentBase64":"` + strings.Repeat("A", 7<<20) + `"},{"contentBase64":"` + strings.Repeat("A", 7<<20) + `A"}]`} {
 		req := httptest.NewRequest("POST", "/api/v1/messages/send", strings.NewReader(`{"attachments":`+attachments+`}`))
 		req.Header.Set("Content-Type", "application/json")

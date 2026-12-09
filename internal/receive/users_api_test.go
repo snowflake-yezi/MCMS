@@ -51,10 +51,34 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 		}
 		return w
 	}
+	sessions := map[string]string{}
 	login := func(name, pwd string) *http.Cookie {
 		t.Helper()
 		body, _ := json.Marshal(map[string]string{"username": name, "password": pwd})
-		return request(nil, "POST", "/login", string(body), 200).Result().Cookies()[0]
+		response := request(nil, "POST", "/login", string(body), 200)
+		cookie := response.Result().Cookies()[0]
+		keys := func(w *httptest.ResponseRecorder) [2]string {
+			var envelope struct {
+				User struct{ PrincipalKey, SessionKey string }
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if len(envelope.User.PrincipalKey) != 64 || len(envelope.User.SessionKey) != 64 || strings.Contains(w.Body.String(), cookie.Value) || strings.Contains(w.Body.String(), config.Users[0].Hash) {
+				t.Fatal("missing or unsafe public identity")
+			}
+			return [2]string{envelope.User.PrincipalKey, envelope.User.SessionKey}
+		}
+		loginKeys := keys(response)
+		sessionKeys := keys(request(cookie, "GET", "/session", "", 200))
+		if loginKeys != sessionKeys {
+			t.Fatal("login and session identity differ")
+		}
+		if previous, ok := sessions[loginKeys[0]]; ok && previous == loginKeys[1] {
+			t.Fatal("session key reused")
+		}
+		sessions[loginKeys[0]] = loginKeys[1]
+		return cookie
 	}
 	super := login("BOOTSTRAP", "bootstrap-pass")
 	create := func(body string) string {
@@ -169,14 +193,24 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 	makeBox()
 	check(false)
 	other := login("member", "member-password")
+	rotate := func(path, body string) *http.Cookie {
+		t.Helper()
+		w := request(member, "POST", path, body, 200)
+		next := w.Result().Cookies()[0]
+		var res struct{ User struct{ SessionKey string } }
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || next.Value == member.Value || res.User.SessionKey != auth.TokenHash("session:"+auth.TokenHash(next.Value)) {
+			t.Fatal("incorrect rotated session", err)
+		}
+		return next
+	}
 	old := member
-	member = request(member, "POST", "/account/password", `{"currentPassword":"member-password","newPassword":"changed-password"}`, 200).Result().Cookies()[0]
+	member = rotate("/account/password", `{"currentPassword":"member-password","newPassword":"changed-password"}`)
 	request(old, "GET", "/mailboxes", "", 401)
 	check(false)
 	request(other, "GET", "/mailboxes", "", 401)
 	other = login("member", "changed-password")
 	old = member
-	member = request(member, "POST", "/account/sessions/revoke-others", "{}", 200).Result().Cookies()[0]
+	member = rotate("/account/sessions/revoke-others", "{}")
 	request(old, "GET", "/mailboxes", "", 401)
 	request(other, "GET", "/mailboxes", "", 401)
 	request(super, "PATCH", "/admin/users/"+id+"/password", `{"password":"reset-password"}`, 200)

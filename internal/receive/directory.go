@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -35,6 +36,8 @@ func (api *API) clientForUID(addr, uid string) *stalwart.Client {
 	return e.client
 }
 func (api *API) AddStaticClient(address string, c *stalwart.Client) {
+	api.boxesMutex.Lock()
+	defer api.boxesMutex.Unlock()
 	if api.Clients == nil {
 		api.Clients = map[string]clientEntry{}
 	}
@@ -85,16 +88,17 @@ func (api *API) mailboxLogin(ctx context.Context, address, password, expectedID 
 func (api *API) ManagedClients(ctx context.Context, username, password string) func(map[string]domain.MailboxRecord) {
 	// At startup Clients contains the credentials from receive.json. Keep these
 	// available if an overlapping managed account is later removed.
-	staticClients := maps.Clone(api.Clients)
-	clear(api.Clients)
+	api.boxesMutex.Lock()
+	staticClients := api.Clients
+	api.Clients = map[string]clientEntry{}
+	api.boxesMutex.Unlock()
 	type worker struct {
 		uid    string
 		cancel context.CancelFunc
 	}
 	workers := map[string]worker{}
-	if api.Clients == nil {
-		api.Clients = map[string]clientEntry{}
-	}
+	// Serialize probe and reconciliation work. Readers only need boxesMutex.
+	var staticProbeMu sync.Mutex
 	managed := map[string]domain.MailboxRecord{}
 	refresh := func(probeCtx context.Context) error {
 		for addr, template := range staticClients {
@@ -114,7 +118,9 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 						w.cancel()
 						delete(workers, addr)
 					}
+					api.boxesMutex.Lock()
 					delete(api.Clients, addr)
+					api.boxesMutex.Unlock()
 					continue
 				}
 				uid, err = api.Auth.StaticIdentity(probeCtx, addr, accountID)
@@ -124,7 +130,9 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 						w.cancel()
 						delete(workers, addr)
 					}
+					api.boxesMutex.Lock()
 					delete(api.Clients, addr)
+					api.boxesMutex.Unlock()
 					continue
 				}
 				c.PinAccount(accountID, uid)
@@ -135,7 +143,9 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 				}
 				w.cancel()
 			}
+			api.boxesMutex.Lock()
 			api.Clients[addr] = clientEntry{c, uid, accountID, true}
+			api.boxesMutex.Unlock()
 			work, cancel := context.WithCancel(ctx)
 			workers[addr] = worker{uid, cancel}
 			if api.Store != nil {
@@ -145,8 +155,8 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		return nil
 	}
 	api.refreshStatic = func(ctx context.Context) error {
-		api.boxesMutex.Lock()
-		defer api.boxesMutex.Unlock()
+		staticProbeMu.Lock()
+		defer staticProbeMu.Unlock()
 		return refresh(ctx)
 	}
 	if len(staticClients) > 0 && api.Auth != nil && api.JMAPURL != "" {
@@ -166,8 +176,8 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		}()
 	}
 	return func(records map[string]domain.MailboxRecord) {
-		api.boxesMutex.Lock()
-		defer api.boxesMutex.Unlock()
+		staticProbeMu.Lock()
+		defer staticProbeMu.Unlock()
 		managed = maps.Clone(records)
 		if err := refresh(ctx); err != nil {
 			slog.Error("static mailbox refresh failed", "error", err)
@@ -180,11 +190,13 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		}
 		api.mutex.Unlock()
 		wanted := map[string]string{}
+		api.boxesMutex.RLock()
 		for addr := range staticClients {
 			if entry := api.Clients[addr]; entry.static && entry.uid != "" {
 				wanted[addr] = entry.uid
 			}
 		}
+		api.boxesMutex.RUnlock()
 		for addr, rec := range records {
 			wanted[addr] = rec.MailboxUID
 		}
@@ -200,6 +212,8 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 				slog.Error("revoke stale mailbox sessions", "error", err)
 			}
 		}
+		api.boxesMutex.Lock()
+		defer api.boxesMutex.Unlock()
 		for addr, w := range workers {
 			uid, ok := wanted[addr]
 			if !ok || uid != w.uid {

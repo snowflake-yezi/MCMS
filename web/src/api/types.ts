@@ -11,6 +11,8 @@ export interface PlatformUser {
   lastLoginAt: string | null
 }
 export interface User {
+  principalKey: string
+  sessionKey: string
   id?: string
   displayName?: string
   role?: Role
@@ -126,7 +128,7 @@ export interface MailboxesResponse {
   summary?: MailboxesSummary
 }
 
-export type FolderId = 'inbox' | 'sent' | 'starred' | 'archive' | 'junk' | 'trash' | 'all'
+export type FolderId = 'drafts' | 'inbox' | 'sent' | 'starred' | 'archive' | 'junk' | 'trash' | 'all'
 
 export interface SendCapabilities {
   canSend: boolean
@@ -205,6 +207,7 @@ export interface SentListResponse {
 }
 
 export interface MessageItem {
+  mailboxUid?: string
   id: string
   syncSeq?: number
   mailboxId: string
@@ -462,4 +465,28 @@ export interface AuditEntry {
   ipAddress: string
   metadata: Record<string, unknown>
   createdAt: string
+}
+
+export interface SavedDraft extends Omit<SendMailPayload, 'fromMailbox' | 'attachments'> {
+  id: string
+  mailboxId: string
+  htmlMode: boolean
+  revision: number
+  updatedAt: string
+}
+
+export type DraftSummary = Pick<SavedDraft, 'id'|'mailboxId'|'fromAddress'|'fromName'|'to'|'cc'|'bcc'|'subject'|'htmlMode'|'revision'|'updatedAt'> & { snippet: string }
+
+export interface DeliveryEntry {
+  id: string
+  direction: 'inbound' | 'outbound'
+  mailbox: string
+  from: string
+  to: string
+  timestamp: string
+  status: string
+  subject: string
+  relayName?: string
+  errorMessage?: string
+  hasAttachments: boolean
 }

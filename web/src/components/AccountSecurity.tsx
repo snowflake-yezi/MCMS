@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { broadcastSession } from '../lib/sessionSync'
+import type { User } from '../api/types'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { Button } from './ui/Button'
 import { Modal } from './ui/Modal'
@@ -8,12 +10,17 @@ import { useToast } from './ui/Toast'
 export function AccountSecurity() {
   const [open, setOpen] = useState(false)
   const toast = useToast()
+  const cache = useQueryClient()
   const change = useMutation({
     mutationFn: (passwords: { currentPassword: string; newPassword: string } | null) =>
       passwords
-        ? api('/api/v1/account/password', 'POST', passwords)
-        : api('/api/v1/account/sessions/revoke-others', 'POST', {}),
-    onSuccess: (_, passwords) => {
+        ? api<{ user: User }>('/api/v1/account/password', 'POST', passwords)
+        : api<{ user: User }>('/api/v1/account/sessions/revoke-others', 'POST', {}),
+    onSuccess: async ({ user }, passwords) => {
+      broadcastSession(user.sessionKey)
+      await cache.cancelQueries({ queryKey: ['session'] })
+      cache.setQueryData(['session'], { user, configured: true })
+      void cache.refetchQueries({ queryKey: ['session'] })
       setOpen(false)
       toast.success(passwords ? '密码已修改，其他设备已退出' : '其他设备已退出')
       change.reset()

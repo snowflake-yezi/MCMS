@@ -51,6 +51,9 @@ CREATE OR REPLACE TRIGGER mcms_mailbox_uid_insert BEFORE INSERT ON mcms_managed_
 CREATE OR REPLACE FUNCTION mcms_scrub_mailbox_history() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.mailbox_uid = OLD.mailbox_uid THEN RETURN NULL; END IF;
+    IF to_regclass('mcms_draft') IS NOT NULL THEN
+        DELETE FROM mcms_draft WHERE mailbox_id=OLD.address AND mailbox_uid=OLD.mailbox_uid;
+    END IF;
     IF to_regclass('mcms_sent_message') IS NOT NULL THEN
         UPDATE mcms_sent_message SET deleted_at=now(),mailbox_id='',mailbox_uid='',from_address='',from_name='',to_addresses='{}',cc_addresses='{}',bcc_addresses='{}',subject='',text_body='',html_body='',message_id='',in_reply_to='',references_header='',client_key='',actor='',error_message='',attachments='[]',deliveries='[]'
         WHERE mailbox_id=OLD.address OR (OLD.mailbox_uid <> '' AND mailbox_uid=OLD.mailbox_uid);
@@ -62,3 +65,13 @@ CREATE INDEX IF NOT EXISTS mcms_managed_mailbox_domain ON mcms_managed_mailbox(d
 
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS cred_version bigint NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS mcms_static_mailbox(address text PRIMARY KEY, account_id text NOT NULL, mailbox_uid text NOT NULL DEFAULT gen_random_uuid()::text);
+
+CREATE OR REPLACE FUNCTION mcms_clear_static_drafts() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.mailbox_uid = OLD.mailbox_uid THEN RETURN NULL; END IF;
+    IF to_regclass('mcms_draft') IS NOT NULL THEN
+        DELETE FROM mcms_draft WHERE mailbox_id=OLD.address AND mailbox_uid=OLD.mailbox_uid;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER mcms_static_draft_cleanup AFTER DELETE OR UPDATE OF mailbox_uid ON mcms_static_mailbox FOR EACH ROW EXECUTE FUNCTION mcms_clear_static_drafts();

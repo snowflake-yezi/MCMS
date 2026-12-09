@@ -32,22 +32,23 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
   const tab = superAdmin ? selectedTab : 'deliveries'
   const [actorType, setActorType] = useState('all')
   const [auditSearch, setAuditSearch] = useState('')
+  const [direction, setDirection] = useState('all')
   const [deliveryDomain, setDeliveryDomain] = useState('')
   const [deliverySearch, setDeliverySearch] = useState('')
 
   const domainsQuery = useDomains(username, true)
   const auditQuery = useAuditLogs(username, actorType, auditSearch, tab === 'audit')
-  const deliveryQuery = useDeliveryLogs(username, deliveryDomain, deliverySearch, tab === 'deliveries')
+  const deliveryQuery = useDeliveryLogs(username, deliveryDomain, deliverySearch, tab === 'deliveries', direction)
 
   const domains = domainsQuery.data?.domains ?? []
   const auditEntries = auditQuery.data?.entries ?? []
-  const deliveries = deliveryQuery.data?.items ?? []
+  const deliveries = deliveryQuery.data?.pages.flatMap(p => p.entries) ?? []
 
   return (
     <div className="animate-mcms-fade-up space-y-5">
       <PageHeader
-        title="操作审计与入站投递日志"
-        description="集中追溯管理员后台操作、第三方 Open API 调用、规则自动命中与入站邮件投递流水。"
+        title="操作审计与投递日志"
+        description="集中追溯管理员后台操作、第三方 Open API 调用、规则自动命中与收发邮件投递流水。"
         actions={
           <Button
             variant="outline"
@@ -66,7 +67,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
         {(
           [
             ['audit', '操作审计日志', ScrollText],
-            ['deliveries', '入站投递流水', Terminal],
+            ['deliveries', '投递流水', Terminal],
           ] as const
         ).filter(([key]) => superAdmin || key === 'deliveries').map(([key, label, Icon]) => {
           const active = tab === key
@@ -214,6 +215,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
       ) : (
         <Card className="overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
+            <div className="flex gap-1">{[['all','全部'],['inbound','入站收信'],['outbound','出站发信']].map(([value,label]) => <Button key={value} size="xs" variant={direction === value ? 'primary' : 'outline'} onClick={() => setDirection(value)}>{label}</Button>)}</div>
             <select
               value={deliveryDomain}
               onChange={(e) => setDeliveryDomain(e.target.value)}
@@ -244,11 +246,11 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                 <Skeleton key={i} className="h-10 w-full" />
               ))}
             </div>
-          ) : deliveries.length === 0 ? (
+          ) : deliveryQuery.isError ? <p role="alert" className="p-4">{deliveryQuery.error.message}</p> : deliveries.length === 0 ? (
             <EmptyState
               icon={<Terminal className="h-5 w-5" />}
-              title="暂无入站投递流水"
-              description="每封进入 Stalwart 并完成索引的邮件都会按时间倒序展示在此流水表中。"
+              title="暂无投递流水"
+              description="当前筛选范围内没有投递记录。"
             />
           ) : (
             <div className="overflow-x-auto">
@@ -259,24 +261,23 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                     <th className="px-3 py-2.5">收件箱 (RCPT)</th>
                     <th className="px-3 py-2.5">发件人 (FROM)</th>
                     <th className="px-3 py-2.5">主题</th>
-                    <th className="px-3 py-2.5">落点文件夹</th>
+                    <th className="px-3 py-2.5">状态 / 中继</th>
                     <th className="px-4 py-2.5 text-right">阅读</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                   {deliveries.map((msg) => {
                     const sender = parseSender(msg.from)
-                    const folder = msg.folderRoles?.[0] || 'inbox'
                     return (
                       <tr
-                        key={`${msg.mailboxId}:${msg.id}`}
+                        key={`${msg.direction}:${msg.mailbox}:${msg.id}`}
                         className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.035]"
                       >
                         <td className="px-4 py-2.5 whitespace-nowrap font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
-                          {formatFullTime(msg.receivedAt)}
+                          {formatFullTime(msg.timestamp)}
                         </td>
                         <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
-                          {msg.mailboxId}
+                          {msg.mailbox}
                         </td>
                         <td className="px-3 py-2.5 max-w-[200px] truncate font-mono text-[11px] text-zinc-600 dark:text-zinc-300">
                           {sender.email}
@@ -292,19 +293,8 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                           </div>
                         </td>
                         <td className="px-3 py-2.5">
-                          <Badge
-                            variant={
-                              folder === 'junk'
-                                ? 'danger'
-                                : folder === 'trash'
-                                  ? 'warning'
-                                  : folder === 'archive'
-                                    ? 'neutral'
-                                    : 'success'
-                            }
-                          >
-                            {folder}
-                          </Badge>
+                          <Badge variant={['sent', 'delivered'].includes(msg.status) ? 'success' : 'warning'}>{msg.direction === 'outbound' ? '出站' : '入站'} · {msg.status}</Badge>
+                          <div>{msg.relayName}</div><div className="text-rose-600">{msg.errorMessage}</div>
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <Button
@@ -312,7 +302,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                             size="xs"
                             onClick={() =>
                               navigate(
-                                `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=all`,
+                                `/mail?mailbox=${encodeURIComponent(msg.mailbox)}&message=${encodeURIComponent(msg.id)}&folder=${msg.direction === 'outbound' ? 'sent' : 'all'}`,
                               )
                             }
                           >
@@ -327,6 +317,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
               </table>
             </div>
           )}
+          {deliveryQuery.hasNextPage && <Button disabled={deliveryQuery.isFetching} onClick={() => void deliveryQuery.fetchNextPage()}>加载更多</Button>}
         </Card>
       )}
     </div>

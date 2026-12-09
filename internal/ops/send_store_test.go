@@ -6,6 +6,7 @@ import (
 	"errors"
 	"mcms/internal/domain"
 	"mcms/internal/domaincore"
+	"mcms/internal/testpg"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,9 @@ func outboundDB(t *testing.T) *Store {
 	}
 	conn, err := pgx.ConnectConfig(ctx, cfg.ConnConfig.Copy())
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testpg.EnsureTrigram(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	name := pgx.Identifier{randomID("outbound_test_", 10)}.Sanitize()
@@ -178,6 +182,13 @@ func TestOutboundUpgradeAndSubmission(t *testing.T) {
 	replay, err := s.SendMail(ctx, in)
 	if err != nil || replay.ID != pending || replay.Status != "pending" || replay.Text != "正文" || replay.References != in.References {
 		t.Fatal(replay, err)
+	}
+	for _, edit := range []func(*SendMailInput){func(i *SendMailInput) { i.To = []string{"changed@example.net"} }, func(i *SendMailInput) { i.Text = "edited" }} {
+		changed := in
+		edit(&changed)
+		if _, err := s.SendMail(ctx, changed); !errors.Is(err, ErrIdempotencyMismatch) {
+			t.Fatal("changed payload replay", err)
+		}
 	}
 	in.ClientKey = "draft-2"
 	revoked := in

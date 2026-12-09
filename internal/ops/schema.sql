@@ -111,3 +111,53 @@ WHERE mailbox_uid<>'' AND client_key<>'' AND client_key_hash='';
 CREATE UNIQUE INDEX IF NOT EXISTS mcms_sent_client_key_hash_uidx ON mcms_sent_message(client_key_hash) WHERE client_key_hash<>'';
 
 ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS request_hash text NOT NULL DEFAULT '';
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- array_to_string is stable for arbitrary types; text elements need no conversion.
+CREATE OR REPLACE FUNCTION mcms_search_addresses(text[]) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$ SELECT array_to_string($1, ',') $$;
+ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS search_text text GENERATED ALWAYS AS (
+    subject || E'\n' || from_address || E'\n' || mcms_search_addresses(to_addresses || cc_addresses || bcc_addresses)
+    || E'\n' || text_body || E'\n' || html_body
+) STORED;
+DO $$
+DECLARE ext_schema text;
+BEGIN
+ SELECT n.nspname INTO STRICT ext_schema FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm';
+ EXECUTE format('CREATE INDEX IF NOT EXISTS mcms_sent_search_idx ON mcms_sent_message USING gin(search_text %I.gin_trgm_ops) WHERE deleted_at IS NULL', ext_schema);
+END $$;
+CREATE INDEX IF NOT EXISTS mcms_sent_live_owner_idx ON mcms_sent_message(mailbox_id,mailbox_uid,sent_at DESC,id DESC) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS mcms_draft_canceled_key (
+    owner_key text NOT NULL,
+    create_key text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (owner_key, create_key)
+);
+
+CREATE TABLE IF NOT EXISTS mcms_draft (
+    id text PRIMARY KEY,
+    owner_key text NOT NULL,
+    mailbox_id text NOT NULL,
+    mailbox_uid text NOT NULL
+);
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS from_address text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS from_name text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS to_addresses text[] NOT NULL DEFAULT '{}';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS cc_addresses text[] NOT NULL DEFAULT '{}';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS bcc_addresses text[] NOT NULL DEFAULT '{}';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS subject text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS text_body text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS html_body text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS html_mode boolean NOT NULL DEFAULT false;
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS in_reply_to text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS references_header text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS mcms_draft_owner_idx ON mcms_draft(owner_key,mailbox_id,mailbox_uid,updated_at DESC);
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS retry_of text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS client_key text NOT NULL DEFAULT '';
+
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS create_key text NOT NULL DEFAULT '';
+ALTER TABLE mcms_draft ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1;
+CREATE UNIQUE INDEX IF NOT EXISTS mcms_draft_owner_create_key_uidx ON mcms_draft(owner_key,create_key) WHERE create_key <> '';

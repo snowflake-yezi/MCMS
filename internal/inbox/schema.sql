@@ -34,4 +34,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS mcms_inbox_sync_seq_uidx ON mcms_inbox_message
 CREATE INDEX IF NOT EXISTS mcms_inbox_by_mailbox_date ON mcms_inbox_message (mailbox_id, received_at DESC, email_id);
 CREATE INDEX IF NOT EXISTS mcms_inbox_by_date ON mcms_inbox_message (received_at DESC, mailbox_id, email_id);
 CREATE INDEX IF NOT EXISTS mcms_inbox_terms ON mcms_inbox_message USING gin (search_vector);
-CREATE INDEX IF NOT EXISTS mcms_inbox_substrings ON mcms_inbox_message USING gin (search_text gin_trgm_ops);
+DO $$
+DECLARE ext_schema text;
+BEGIN
+ SELECT n.nspname INTO STRICT ext_schema FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm';
+ EXECUTE format('CREATE INDEX IF NOT EXISTS mcms_inbox_substrings ON mcms_inbox_message USING gin (search_text %I.gin_trgm_ops)', ext_schema);
+END $$;

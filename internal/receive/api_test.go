@@ -2,6 +2,7 @@ package receive
 
 import (
 	"crypto/sha256"
+	"mcms/internal/auth"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +18,7 @@ func TestMemberCanOnlyAccessGrantedMailbox(t *testing.T) {
 	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "team@example.org"}, {Address: "private@example.org"}}}}
 	api.Register(router)
 	token := "member-session"
-	api.sessions[sha256.Sum256([]byte(token))] = session{MailboxUIDs: map[string]string{"team@example.org": "static:team@example.org"}, user: receiveconfig.User{Name: "member", Mailboxes: []string{"team@example.org"}}, expires: time.Now().Add(time.Hour)}
+	installTestSession(api, token, session{MailboxUIDs: map[string]string{"team@example.org": "static:team@example.org"}, user: receiveconfig.User{Name: "member", Mailboxes: []string{"team@example.org"}}, expires: time.Now().Add(time.Hour)})
 	for _, test := range []struct {
 		path   string
 		status int
@@ -90,4 +91,10 @@ func TestAuthWindowsIsolateSourceAndAccount(t *testing.T) {
 	if _, ok := api.failures["stale"]; ok {
 		t.Fatal("stale window retained")
 	}
+}
+
+func installTestSession(api *API, token string, s session) {
+	api.Config.Users = append(api.Config.Users, s.user)
+	s.identity = auth.SessionRecord{AuthSource: auth.ConfigUser, TokenHash: auth.TokenHash(token), TokenVersion: configVersion(s.user)}
+	api.sessions[sha256.Sum256([]byte(token))] = s
 }

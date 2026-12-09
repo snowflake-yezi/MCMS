@@ -90,10 +90,109 @@ func TestStaticAccountReplacement(t *testing.T) {
 	if _, err = sent.GetSentMessage(ctx, bindings, "prior"); !errors.Is(err, ops.ErrNotFound) {
 		t.Fatal(err)
 	}
-	active := sessionFromRecord(auth.SessionRecord{Role: auth.Member, AuthSource: auth.DBUser, MailboxBindings: bindings, ExpiresAt: time.Now().Add(time.Hour)})
+	active := sessionFromRecord(auth.SessionRecord{Role: auth.Member, UserID: "member", AuthSource: auth.DBUser, MailboxBindings: bindings, ExpiresAt: time.Now().Add(time.Hour)})
 	scope, ok := api.authorizedMailboxes(httptest.NewRecorder(), req.WithContext(context.WithValue(ctx, sessionKey{}, active)))
 	if !ok || len(scope.ids) != 0 {
 		t.Fatal("old grant survived replacement")
+	}
+}
+
+func TestBulkContinuesDuringStaticProbe(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const box = "static@example.test"
+	api := API{Auth: auth.New(pool), BulkTimeout: 2 * time.Second, Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: box}}}}
+	index := inbox.New(pool)
+	if err := index.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Auth.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.New(pool).Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	firstUpdated := make(chan struct{})
+	probing := make(chan struct{})
+	release := make(chan struct{})
+	var stallProbe, firstRefresh atomic.Bool
+	firstRefresh.Store(true)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			if stallProbe.CompareAndSwap(true, false) {
+				close(probing)
+				<-release
+			}
+			fmt.Fprint(w, `{"apiUrl":"/api","downloadUrl":"/{accountId}/{blobId}","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct"}}`)
+			return
+		}
+		var call struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+			t.Error(err)
+			return
+		}
+		if string(call.MethodCalls[0][0]) == `"Email/set"` {
+			fmt.Fprint(w, `{"methodResponses":[["Email/set",{"accountId":"acct","updated":{"one":null,"two":null}},"mcms"]]}`)
+			return
+		}
+		// The first mutation has succeeded. Hold its index refresh until discovery stalls.
+		if firstRefresh.CompareAndSwap(true, false) {
+			close(firstUpdated)
+			select {
+			case <-probing:
+			case <-r.Context().Done():
+			}
+		}
+		http.Error(w, "index offline", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = oldTransport }()
+	api.JMAPURL = srv.URL
+	client, err := stalwart.New(srv.URL, box, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.AddStaticClient(box, client)
+	api.ManagedClients(ctx, "", "")(nil)
+	// Install the index after initialization to exercise only request-driven refreshes.
+	api.Store = index
+	pinned := api.client(box)
+	if pinned == nil {
+		t.Fatal("static client missing after initial probe")
+	}
+	uid := pinned.MailboxUID()
+	active := sessionFromRecord(auth.SessionRecord{Role: auth.SuperAdmin, AuthSource: auth.DBUser, UserID: "operator", ExpiresAt: time.Now().Add(time.Hour)})
+	body := fmt.Sprintf(`{"action":"star","items":[{"mailboxId":%q,"mailboxUid":%q,"id":"one"},{"mailboxId":%q,"mailboxUid":%q,"id":"two"}]}`, box, uid, box, uid)
+	r := httptest.NewRequest("POST", "/", strings.NewReader(body)).WithContext(context.WithValue(ctx, sessionKey{}, active))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	start := time.Now()
+	go func() { defer close(done); api.bulkMessages(w, r) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-firstUpdated:
+	case <-done:
+		t.Fatalf("first mutation failed: %s", w.Body)
+	case <-time.After(api.BulkTimeout):
+		t.Fatal("first mutation timed out")
+	}
+	stallProbe.Store(true)
+	probeDone := make(chan struct{})
+	go func() { defer close(probeDone); api.refreshStatic(ctx) }()
+	defer func() { close(release); <-probeDone }()
+	select {
+	case <-done:
+		var result struct{ AppliedCount int }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.AppliedCount != 2 || time.Since(start) >= api.BulkTimeout {
+			t.Fatalf("bulk during probe: %s", w.Body)
+		}
+	case <-time.After(api.BulkTimeout):
+		t.Fatal("static probe blocked bulk client lookup")
 	}
 }
 
