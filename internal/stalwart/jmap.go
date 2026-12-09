@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const coreCapability = "urn:ietf:params:jmap:core"
@@ -40,6 +42,9 @@ type Attachment struct {
 	Size               int64
 }
 type Message struct {
+	ReplyTo                                  []Address
+	MessageID, InReplyTo, References         []string
+	DeliveredTo                              []string
 	ID, BlobID, Subject, Preview, Text, HTML string
 	From, To, Cc                             []Address
 	ReceivedAt                               time.Time
@@ -132,6 +137,14 @@ func (client *Client) discover(ctx context.Context) (discovery, error) {
 	client.expires = time.Now().Add(3 * time.Minute)
 	return session, nil
 }
+func (client *Client) AccountID(ctx context.Context) (string, error) {
+	session, err := client.discover(ctx)
+	if err != nil {
+		return "", err
+	}
+	return session.Primary[mailCapability], nil
+}
+
 func (client *Client) call(ctx context.Context, method string, args map[string]any, target any) error {
 	return client.callUsing(ctx, []string{coreCapability, mailCapability}, method, args, target)
 }
@@ -231,17 +244,31 @@ type part struct {
 	Size       int64
 }
 type email struct {
-	ID, BlobID, Subject, Preview    string
-	ReceivedAt                      time.Time
-	From, To, Cc                    []Address
-	MailboxIDs, Keywords            map[string]bool
-	Attachments, TextBody, HTMLBody []part
-	BodyValues                      map[string]struct {
+	ReplyTo                          []Address
+	MessageID, InReplyTo, References []string
+	DeliveredTo                      string `json:"header:Delivered-To:asText"`
+	OriginalTo                       string `json:"header:X-Original-To:asText"`
+	ID, BlobID, Subject, Preview     string
+	ReceivedAt                       time.Time
+	From, To, Cc                     []Address
+	MailboxIDs, Keywords             map[string]bool
+	Attachments, TextBody, HTMLBody  []part
+	BodyValues                       map[string]struct {
 		Value       string
 		IsTruncated bool
 	}
 }
 
+func threadIDs(ids []string) []string {
+	out := []string{}
+	for _, v := range ids {
+		id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(v), "<"), ">")
+		if id != "" && len(id) <= 254 && !strings.ContainsAny(id, "<> \t\r\n") && strings.IndexFunc(id, unicode.IsControl) < 0 {
+			out = append(out, "<"+id+">")
+		}
+	}
+	return out
+}
 func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyBudget int, properties []string) ([]Message, []string, error) {
 	var data struct {
 		List     []email
@@ -260,6 +287,9 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 		args["fetchHTMLBodyValues"] = true
 		args["maxBodyValueBytes"] = partBudget
 	}
+	if bodyBudget > indexBodyBudget {
+		properties = append(properties, "replyTo", "messageId", "inReplyTo", "references", "header:Delivered-To:asText", "header:X-Original-To:asText")
+	}
 	args["properties"] = properties
 	err := client.call(ctx, "Email/get", args, &data)
 	if err != nil {
@@ -268,6 +298,15 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 	messages := make([]Message, 0, len(data.List))
 	for _, item := range data.List {
 		msg := Message{ID: item.ID, BlobID: item.BlobID, Subject: item.Subject, Preview: item.Preview, ReceivedAt: item.ReceivedAt, From: item.From, To: item.To, Cc: item.Cc, Seen: item.Keywords["$seen"], Flagged: item.Keywords["$flagged"]}
+		msg.ReplyTo = item.ReplyTo
+		msg.MessageID = threadIDs(item.MessageID)
+		msg.InReplyTo = threadIDs(item.InReplyTo)
+		msg.References = threadIDs(item.References)
+		for _, header := range []string{item.DeliveredTo, item.OriginalTo} {
+			if addr, err := mail.ParseAddress(header); err == nil {
+				msg.DeliveredTo = append(msg.DeliveredTo, addr.Address)
+			}
+		}
 		for id, in := range item.MailboxIDs {
 			if in {
 				msg.FolderIDs = append(msg.FolderIDs, id)

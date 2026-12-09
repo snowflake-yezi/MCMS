@@ -14,6 +14,9 @@ import type {
   OverviewData,
   ServiceStatusData,
   SessionData,
+  SendCapabilities,
+  SentListResponse,
+  SentMessage,
   WebhookDelivery,
   WebhookSubscription,
 } from './types'
@@ -63,6 +66,39 @@ export function useDomains(username: string, enabled = true) {
     enabled,
     retry: false,
     queryFn: ({ signal }) => api<{ domains: Domain[] }>(domainEndpoint, 'GET', undefined, signal),
+  })
+}
+
+export function useSendCapabilities(username: string, enabled = true) {
+  return useQuery({
+    queryKey: ['send-capabilities', username],
+    enabled,
+    queryFn: ({ signal }) => api<SendCapabilities>('/api/v1/send/capabilities', 'GET', undefined, signal),
+  })
+}
+
+export function useSentMessages(username: string, mailbox: string, q: string, offset: number, limit: number, enabled: boolean) {
+  return useQuery({
+    queryKey: ['sent', username, mailbox, q, offset, limit],
+    enabled,
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ mailbox, q, offset: String(offset), limit: String(limit) })
+      return api<SentListResponse>(`/api/v1/sent?${params}`, 'GET', undefined, signal)
+    },
+  })
+}
+
+export function useSentCount(username: string, mailbox: string, enabled: boolean) {
+  return useSentMessages(username, mailbox, '', 0, 1, enabled)
+}
+
+export const sentPath = (id: string) => `/api/v1/sent/${encodeURIComponent(id)}`
+
+export function useSentDetail(username: string, id: string | null) {
+  return useQuery({
+    queryKey: ['sent-detail', username, id],
+    enabled: !!id,
+    queryFn: ({ signal }) => api<{ message: SentMessage }>(sentPath(id!), 'GET', undefined, signal),
   })
 }
 

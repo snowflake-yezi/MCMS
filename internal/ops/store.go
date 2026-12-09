@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/domain"
 )
 
 //go:embed schema.sql
@@ -38,8 +39,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(78321940511209)`); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, opsSchema)
-		return err
+		if _, err := tx.Exec(ctx, opsSchema); err != nil {
+			return err
+		}
+		return domain.Migrate(ctx, tx)
 	})
 }
 

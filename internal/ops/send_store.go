@@ -1,0 +1,275 @@
+package ops
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"mcms/internal/domain"
+)
+
+const sentColumns = `id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,message_id,in_reply_to,relay_id,relay_name,status,error_message,attachments,size_bytes,actor,sent_at,deliveries,references_header,retry_of`
+const snippetSQL = `left(coalesce(nullif(text_body,''),html_body),160)`
+
+var ErrDeletePending = errors.New("邮件正在投递中，暂不可删除")
+var ErrDuplicateClientKey = errors.New("该发信草稿已提交过，原记录已删除，请新建草稿后再发")
+
+func sentHash(value string) string {
+	h := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(h[:])
+}
+
+func scanSent(row pgx.Row) (SentMessage, error) {
+	var m SentMessage
+	err := row.Scan(&m.ID, &m.MailboxID, &m.FromAddress, &m.FromName, &m.To, &m.Cc, &m.Bcc, &m.Subject, &m.Text, &m.HTML, &m.MessageID, &m.InReplyTo, &m.RelayID, &m.RelayName, &m.Status, &m.ErrorMessage, &m.Attachments, &m.SizeBytes, &m.Actor, &m.SentAt, &m.Deliveries, &m.References, &m.RetryOf, &m.Snippet)
+	return m, err
+}
+
+func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, error) {
+	var empty SentMessage
+	owner, err := NormalizeMailAddress(in.MailboxID)
+	if err != nil {
+		return empty, err
+	}
+	in.MailboxID = owner
+	if err = in.normalize(); err != nil {
+		return empty, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return empty, err
+	}
+	defer tx.Rollback(context.Background())
+	// Hold the managed row through reservation, including alias authorization.
+	var uid string
+	var aliases []domain.MailboxAlias
+	err = tx.QueryRow(ctx, `SELECT mailbox_uid,aliases FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid, &aliases)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return empty, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		uid = "static:" + owner
+	}
+	if uid == "" || uid != in.MailboxUID {
+		return empty, ErrUnauthorizedSender
+	}
+	if in.FromAddress != owner && !slices.ContainsFunc(aliases, func(a domain.MailboxAlias) bool { return a.Enabled && strings.EqualFold(a.Address, in.FromAddress) }) {
+		return empty, ErrUnauthorizedSender
+	}
+	var keyHash string
+	if in.ClientKey != "" {
+		keyHash = sentHash(uid + "\x00" + in.ClientKey)
+		// Serialize the missing-key case as well as replay of an existing row.
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,1))`, keyHash); err != nil {
+			return empty, err
+		}
+		saved, err := scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE mailbox_id=$1 AND mailbox_uid=$2 AND client_key_hash=$3 AND deleted_at IS NULL`, owner, uid, keyHash))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return saved, err
+		}
+		var deleted bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mcms_sent_message WHERE client_key_hash=$1 AND deleted_at IS NOT NULL)`, keyHash).Scan(&deleted); err != nil {
+			return empty, err
+		}
+		if deleted {
+			return empty, ErrDuplicateClientKey
+		}
+	}
+	if in.RetryOf != "" {
+		var root string
+		err = tx.QueryRow(ctx, `SELECT root.id FROM mcms_sent_message attempt JOIN mcms_sent_message root ON root.id=coalesce(nullif(attempt.retry_of,''),attempt.id) WHERE attempt.id=$1 AND attempt.mailbox_id=$2 AND attempt.mailbox_uid=$3 AND attempt.deleted_at IS NULL AND root.mailbox_id=$2 AND root.mailbox_uid=$3 AND root.deleted_at IS NULL FOR UPDATE OF root`, in.RetryOf, owner, uid).Scan(&root)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return empty, ErrRetryConflict
+		}
+		if err != nil {
+			return empty, err
+		}
+		latest, err := latestOutcomes(ctx, tx, root, owner, uid)
+		if err != nil {
+			return empty, err
+		}
+		for _, addr := range slices.Concat(in.To, in.Cc, in.Bcc) {
+			if latest[sentHash(addr)] != "failed" {
+				return empty, ErrRetryConflict
+			}
+		}
+		in.RetryOf = root
+	}
+	_, domain, _ := strings.Cut(in.FromAddress, "@")
+	relay, password, err := resolveRelay(ctx, tx, domain, in.RelayID)
+	if err != nil {
+		return empty, err
+	}
+	raw, mid, attachments, err := buildNormalizedMessage(in, relay)
+	if err != nil {
+		return empty, err
+	}
+	if relay.DailyLimit > 0 {
+		// Serialize the count and insertion across all MCMS instances for this relay.
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, relay.ID); err != nil {
+			return empty, err
+		}
+		var count int64
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM mcms_sent_message WHERE relay_id=$1 AND status IN ('pending','sent','partial','unknown') AND sent_at >= date_trunc('day',clock_timestamp(),'UTC')`, relay.ID).Scan(&count); err != nil {
+			return empty, err
+		}
+		if count >= int64(relay.DailyLimit) {
+			return empty, fmt.Errorf("%w（%s，每日 %d 封）", ErrDailyLimitReached, relay.Name, relay.DailyLimit)
+		}
+	}
+	hashes := []string{}
+	for _, addr := range slices.Concat(in.To, in.Cc, in.Bcc) {
+		hashes = append(hashes, sentHash(addr))
+	}
+	id := randomID("sent_", 16)
+	saved, err := scanSent(tx.QueryRow(ctx, `INSERT INTO mcms_sent_message (`+sentColumns+`,mailbox_uid,client_key,client_key_hash,recipient_hashes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'pending','',$15,$16,$17,clock_timestamp(),$18,$19,$20,$21,$22,$23,$24) RETURNING `+sentColumns+`,`+snippetSQL, id, owner, in.FromAddress, in.FromName, in.To, in.Cc, in.Bcc, in.Subject, in.Text, in.HTML, mid, in.InReplyTo, relay.ID, relay.Name, attachments, len(raw), in.Actor, planDelivery(relay, in), in.References, in.RetryOf, uid, in.ClientKey, keyHash, hashes))
+	if err != nil {
+		return empty, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return empty, err
+	}
+	report, deliveryErr := DeliverSMTP(ctx, relay, password, in, raw)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	detail := ""
+	if deliveryErr != nil {
+		detail = deliveryErr.Error()
+	}
+	// Deletion during SMTP may erase the envelope. Only finalize quota status in that case.
+	tag, err := s.pool.Exec(saveCtx, `UPDATE mcms_sent_message SET status=$2,deliveries=CASE WHEN deleted_at IS NULL THEN $3::jsonb ELSE '[]'::jsonb END,error_message=CASE WHEN deleted_at IS NULL THEN $4 ELSE '' END WHERE id=$1 AND ((mailbox_id=$5 AND mailbox_uid=$6) OR deleted_at IS NOT NULL)`, id, report.Status, report.Deliveries, detail, owner, uid)
+	if err != nil || tag.RowsAffected() != 1 {
+		return saved, errors.New("投递结果未能保存，请核实后再重试")
+	}
+	saved.Status = report.Status
+	saved.Deliveries = report.Deliveries
+	saved.ErrorMessage = detail
+	return saved, deliveryErr
+}
+
+const currentOwner = `mailbox_uid<>'' AND mailbox_uid=coalesce((SELECT m.mailbox_uid FROM mcms_managed_mailbox m WHERE m.address=mcms_sent_message.mailbox_id),'static:'||mailbox_id)`
+const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + currentOwner + ` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2)
+ AND ($3='' OR subject ILIKE '%'||$3||'%' OR from_address ILIKE '%'||$3||'%' OR array_to_string(to_addresses||cc_addresses||bcc_addresses,',') ILIKE '%'||$3||'%' OR text_body ILIKE '%'||$3||'%' OR html_body ILIKE '%'||$3||'%')`
+
+func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int) (SentListResult, error) {
+	result := SentListResult{Items: []SentMessageSummary{}}
+	if limit < 1 || limit > 100 {
+		limit = 30
+	}
+	offset = max(offset, 0)
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, query).Scan(&result.Total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $4 OFFSET $5`, owners, mailboxFilter, query, limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var m SentMessageSummary
+			if err = rows.Scan(&m.ID, &m.MailboxID, &m.FromAddress, &m.FromName, &m.To, &m.Cc, &m.Subject, &m.Snippet, &m.RelayID, &m.RelayName, &m.Status, &m.ErrorMessage, &m.AttachmentCount, &m.SizeBytes, &m.SentAt, &m.Deliveries); err != nil {
+				return err
+			}
+			m.HasAttachments = m.AttachmentCount > 0
+			result.Items = append(result.Items, m)
+		}
+		result.HasMore = result.Total-int64(offset) > int64(len(result.Items))
+		return rows.Err()
+	})
+	return result, err
+}
+func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id string) (SentMessage, error) {
+	var m SentMessage
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var err error
+		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id)`, id, owners))
+		if err != nil {
+			return err
+		}
+		root := m.RetryOf
+		if root == "" {
+			root = m.ID
+		}
+		latest, err := latestOutcomes(ctx, tx, root, m.MailboxID, owners[m.MailboxID])
+		if err != nil {
+			return err
+		}
+		filter := func(addrs []string) []string {
+			result := []string{}
+			for _, addr := range addrs {
+				if latest[sentHash(addr)] == "failed" {
+					result = append(result, addr)
+				}
+			}
+			return result
+		}
+		m.RetryableRecipients = &RetryRecipients{filter(m.To), filter(m.Cc), filter(m.Bcc)}
+		return nil
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return m, err
+}
+func (s *Store) DeleteSentMessage(ctx context.Context, owners map[string]string, id string) error {
+	// Keep a quota receipt while erasing message contents and personal details.
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var status string
+		err := tx.QueryRow(ctx, `SELECT status FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) FOR UPDATE`, id, owners).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status == "pending" {
+			return ErrDeletePending
+		}
+		_, err = tx.Exec(ctx, `UPDATE mcms_sent_message SET deleted_at=now(),mailbox_id='',mailbox_uid='',deliveries='[]',from_address='',from_name='',to_addresses='{}',cc_addresses='{}',bcc_addresses='{}',subject='',text_body='',html_body='',message_id='',in_reply_to='',references_header='',client_key='',actor='',error_message='',attachments='[]' WHERE id=$1`, id)
+		return err
+	})
+}
+
+// Key outcomes by recipient hash so scrubbed attempts retain their claims.
+func latestOutcomes(ctx context.Context, tx pgx.Tx, root, owner, uid string) (map[string]string, error) {
+	rows, err := tx.Query(ctx, `SELECT id,deleted_at IS NOT NULL,deliveries,recipient_hashes FROM mcms_sent_message WHERE (id=$1 OR retry_of=$1) AND (deleted_at IS NOT NULL OR (mailbox_id=$2 AND mailbox_uid=$3)) ORDER BY sent_at,id`, root, owner, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	latest := map[string]string{}
+	for rows.Next() {
+		var id string
+		var deleted bool
+		var outcomes []DeliveryOutcome
+		var hashes []string
+		if err := rows.Scan(&id, &deleted, &outcomes, &hashes); err != nil {
+			return nil, err
+		}
+		if deleted {
+			if id == root {
+				return map[string]string{}, nil
+			}
+			if len(hashes) == 0 {
+				clear(latest)
+			} // Pre-migration tombstone with unknown targets.
+			for _, hash := range hashes {
+				latest[hash] = "unknown"
+			}
+			continue
+		}
+		for _, d := range outcomes {
+			for _, addr := range d.Recipients {
+				latest[sentHash(addr)] = d.Status
+			}
+		}
+	}
+	return latest, rows.Err()
+}

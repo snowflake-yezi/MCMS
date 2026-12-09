@@ -112,7 +112,6 @@ func run() error {
 				return err
 			}
 			receiver.Clients[box.Address] = client
-			go receiver.Store.Run(ctx, box.Address, client, 4*time.Second)
 		}
 	}
 	if directoryConfig := os.Getenv("MCMS_DIRECTORY_CONFIG"); directoryConfig != "" {
@@ -148,6 +147,8 @@ func run() error {
 				slog.Warn("could not refresh mail directory; retry through the management console", "error", err)
 			}
 		}()
+	} else {
+		receiver.ManagedClients(ctx, "", "")(nil)
 	}
 	if endpoint := os.Getenv("MCMS_STALWART_HEALTH_URL"); endpoint != "" {
 		checks["stalwart"] = httpserver.HTTPCheck(endpoint)

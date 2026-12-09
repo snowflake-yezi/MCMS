@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -40,51 +41,76 @@ func (api *API) addresses() []string {
 	return list
 }
 
-func (api *API) mailboxLogin(ctx context.Context, address, password string) bool {
+func (api *API) mailboxLogin(ctx context.Context, address, password, expectedID string) error {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 	client, err := stalwart.New(api.JMAPURL, address, password)
 	if err != nil {
-		return false
+		return err
+	}
+	id, err := client.AccountID(ctx)
+	if err != nil {
+		return err
+	}
+	if expectedID != "" && expectedID != id {
+		return domain.ErrChanged
 	}
 	_, err = client.State(ctx)
-	return err == nil
+	return err
 }
 
-func (api *API) ManagedClients(ctx context.Context, username, password string) func([]string) {
-	workers := make(map[string]context.CancelFunc)
-	return func(addresses []string) {
+func (api *API) ManagedClients(ctx context.Context, username, password string) func(map[string]domain.MailboxRecord) {
+	// At startup Clients contains the credentials from receive.json. Keep these
+	// available if an overlapping managed account is later removed.
+	staticClients := maps.Clone(api.Clients)
+	type worker struct {
+		uid    string
+		cancel context.CancelFunc
+	}
+	workers := map[string]worker{}
+	return func(records map[string]domain.MailboxRecord) {
 		api.boxesMutex.Lock()
 		defer api.boxesMutex.Unlock()
-		wanted := make(map[string]bool, len(addresses))
-		for _, address := range addresses {
-			wanted[address] = true
-			if api.Clients[address] != nil {
+		api.mutex.Lock()
+		for key, active := range api.sessions {
+			if !active.user.Admin && !api.bindingsMatch(active, records) {
+				delete(api.sessions, key)
+			}
+		}
+		api.mutex.Unlock()
+		wanted := map[string]string{}
+		for addr := range staticClients {
+			wanted[addr] = ""
+		}
+		for addr, rec := range records {
+			wanted[addr] = rec.MailboxUID
+		}
+		for addr, w := range workers {
+			uid, ok := wanted[addr]
+			if !ok || uid != w.uid {
+				w.cancel()
+				delete(workers, addr)
+				delete(api.Clients, addr)
+			}
+		}
+		for addr, uid := range wanted {
+			if _, running := workers[addr]; running {
 				continue
 			}
-			client, err := stalwart.New(api.JMAPURL, address+"%"+username, password)
-			if err != nil {
-				slog.Error("could not configure mailbox sync", "mailbox", address)
-				continue
+			client := staticClients[addr]
+			if _, managed := records[addr]; managed {
+				var err error
+				client, err = stalwart.New(api.JMAPURL, addr+"%"+username, password)
+				if err != nil {
+					delete(api.Clients, addr)
+					slog.Error("could not configure mailbox sync", "mailbox", addr)
+					continue
+				}
 			}
 			work, cancel := context.WithCancel(ctx)
-			api.Clients[address] = client
-			workers[address] = cancel
-			go api.Store.Run(work, address, client, 4*time.Second)
-		}
-		for address, cancel := range workers {
-			if !wanted[address] {
-				cancel()
-				delete(workers, address)
-				delete(api.Clients, address)
-				api.mutex.Lock()
-				for key, active := range api.sessions {
-					if active.user.Name == address && !active.user.Admin {
-						delete(api.sessions, key)
-					}
-				}
-				api.mutex.Unlock()
-			}
+			workers[addr] = worker{uid, cancel}
+			api.Clients[addr] = client
+			go api.Store.Run(work, addr, client, 4*time.Second)
 		}
 	}
 }

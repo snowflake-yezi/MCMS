@@ -23,4 +23,39 @@ ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS used_bytes bigint NOT 
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS quota_bytes bigint NOT NULL DEFAULT 0;
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS aliases jsonb NOT NULL DEFAULT '[]';
+ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
+-- An address alone cannot establish ownership of pre-UID history.
+DO $$ BEGIN
+    IF to_regclass('mcms_sent_message') IS NOT NULL THEN
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deliveries jsonb NOT NULL DEFAULT '[]';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS references_header text NOT NULL DEFAULT '';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS client_key text NOT NULL DEFAULT '';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS retry_of text NOT NULL DEFAULT '';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS recipient_hashes text[] NOT NULL DEFAULT '{}';
+        ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS client_key_hash text NOT NULL DEFAULT '';
+        UPDATE mcms_sent_message s SET retry_of='',recipient_hashes='{}',client_key_hash='',relay_name='',size_bytes=0, deleted_at=now(),mailbox_id='',mailbox_uid='',from_address='',from_name='',to_addresses='{}',cc_addresses='{}',bcc_addresses='{}',subject='',text_body='',html_body='',message_id='',in_reply_to='',references_header='',client_key='',actor='',error_message='',attachments='[]',deliveries='[]'
+        WHERE s.mailbox_uid='' AND s.deleted_at IS NULL;
+    END IF;
+    UPDATE mcms_managed_mailbox SET mailbox_uid='mbx_'||replace(gen_random_uuid()::text,'-','') WHERE mailbox_uid='';
+END $$;
+-- Generate the UID on every insert, including ON CONFLICT proposals.
+CREATE OR REPLACE FUNCTION mcms_new_mailbox_uid() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.mailbox_uid := 'mbx_'||replace(gen_random_uuid()::text,'-','');
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER mcms_mailbox_uid_insert BEFORE INSERT ON mcms_managed_mailbox FOR EACH ROW EXECUTE FUNCTION mcms_new_mailbox_uid();
+-- Cascaded domain deletes and reconciliation use the same receipt scrub.
+CREATE OR REPLACE FUNCTION mcms_scrub_mailbox_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.mailbox_uid = OLD.mailbox_uid THEN RETURN NULL; END IF;
+    IF to_regclass('mcms_sent_message') IS NOT NULL THEN
+        UPDATE mcms_sent_message SET deleted_at=now(),mailbox_id='',mailbox_uid='',from_address='',from_name='',to_addresses='{}',cc_addresses='{}',bcc_addresses='{}',subject='',text_body='',html_body='',message_id='',in_reply_to='',references_header='',client_key='',actor='',error_message='',attachments='[]',deliveries='[]'
+        WHERE mailbox_id=OLD.address OR (OLD.mailbox_uid <> '' AND mailbox_uid=OLD.mailbox_uid);
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER mcms_mailbox_history_delete AFTER DELETE OR UPDATE OF mailbox_uid ON mcms_managed_mailbox FOR EACH ROW EXECUTE FUNCTION mcms_scrub_mailbox_history();
 CREATE INDEX IF NOT EXISTS mcms_managed_mailbox_domain ON mcms_managed_mailbox(domain_id);

@@ -22,10 +22,12 @@ import (
 )
 
 type session struct {
-	user    receiveconfig.User
-	expires time.Time
+	MailboxUIDs map[string]string
+	user        receiveconfig.User
+	expires     time.Time
 }
 type API struct {
+	sends        sendLimiter
 	Config       receiveconfig.Config
 	Store        *inbox.Store
 	Clients      map[string]*stalwart.Client
@@ -55,23 +57,35 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	answer(w, status, map[string]string{"error": msg})
 }
 func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
+	return readLimitedJSON(w, r, into, 16<<10)
+}
+
+func readLimitedJSON(w http.ResponseWriter, r *http.Request, into any, limit int64) bool {
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mediaType != "application/json" {
 		fail(w, 415, "请使用 JSON 请求")
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil || decoder.Decode(new(any)) != io.EOF {
+	if err := decoder.Decode(into); err != nil {
+		fail(w, 400, "请求格式无效")
+		return false
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		fail(w, 400, "请求格式无效")
 		return false
 	}
 	return true
 }
 func (api *API) current(r *http.Request) (receiveconfig.User, bool) {
+	s, ok := api.currentSession(r)
+	return s.user, ok
+}
+func (api *API) currentSession(r *http.Request) (session, bool) {
 	cookie, err := r.Cookie("mcms_session")
 	if err != nil {
-		return receiveconfig.User{}, false
+		return session{}, false
 	}
 	key := sha256.Sum256([]byte(cookie.Value))
 	api.mutex.Lock()
@@ -79,12 +93,14 @@ func (api *API) current(r *http.Request) (receiveconfig.User, bool) {
 	saved, ok := api.sessions[key]
 	if !ok || time.Now().After(saved.expires) {
 		delete(api.sessions, key)
-		return receiveconfig.User{}, false
+		return session{}, false
 	}
-	return saved.user, true
+	return saved, true
 }
 func (api *API) Register(router chi.Router) {
+	api.mutex.Lock()
 	api.sessions = make(map[[32]byte]session)
+	api.mutex.Unlock()
 	api.loginSlots = make(chan struct{}, 2)
 	group := router.With(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +128,11 @@ func (api *API) Register(router chi.Router) {
 	})
 	group.Get("/api/v1/mailboxes", api.listBoxes)
 	group.Get("/api/v1/messages", api.listMessages)
+	group.Get("/api/v1/send/capabilities", api.sendCapabilities)
+	group.Post("/api/v1/messages/send", api.sendMessage)
+	group.Get("/api/v1/sent", api.listSent)
+	group.Get("/api/v1/sent/{id}", api.getSent)
+	group.Delete("/api/v1/sent/{id}", api.deleteSent)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}", api.message)
 	group.Patch("/api/v1/mailboxes/{mailbox}/messages/{id}", api.message)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/raw", api.message)
@@ -166,12 +187,30 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	// Capture identities before checking credentials. A concurrent replacement must
+	// invalidate the resulting session, never bind old credentials to the new UID.
+	var records map[string]domain.MailboxRecord
+	if matched == nil || !matched.Admin {
+		var err error
+		records, err = api.mailboxRecords(r)
+		if err != nil {
+			fail(w, 503, "读取邮箱身份失败")
+			return
+		}
+	}
 	valid := receiveconfig.Verify(form.Password, hash) && matched != nil
 	if matched == nil {
 		address := strings.ToLower(strings.TrimSpace(form.Username))
-		if api.JMAPURL != "" && api.client(address) != nil && api.mailboxLogin(r.Context(), address, form.Password) {
-			matched = &receiveconfig.User{Name: address, Mailboxes: []string{address}}
-			valid = true
+		if api.JMAPURL != "" && api.client(address) != nil {
+			err := api.mailboxLogin(r.Context(), address, form.Password, records[address].AccountID)
+			if errors.Is(err, domain.ErrChanged) {
+				fail(w, 503, "邮箱身份已变更，请在目录同步后重试")
+				return
+			}
+			if err == nil {
+				matched = &receiveconfig.User{Name: address, Mailboxes: []string{address}}
+				valid = true
+			}
 		}
 	}
 	if !valid {
@@ -181,6 +220,17 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "账号或密码错误")
 		return
 	}
+	active := session{user: *matched, expires: time.Now().Add(12 * time.Hour), MailboxUIDs: map[string]string{}}
+	if !matched.Admin {
+		for _, addr := range matched.Mailboxes {
+			uid, ok := api.mailboxIdentity(addr, records)
+			if !ok {
+				fail(w, 403, "邮箱身份不可用")
+				return
+			}
+			active.MailboxUIDs[addr] = uid
+		}
+	}
 	token := receiveconfig.RandomString(32)
 	api.mutex.Lock()
 	now := time.Now()
@@ -189,22 +239,83 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			delete(api.sessions, key)
 		}
 	}
-	api.sessions[sha256.Sum256([]byte(token))] = session{*matched, now.Add(12 * time.Hour)}
+	api.sessions[sha256.Sum256([]byte(token))] = active
 	api.mutex.Unlock()
 	api.cookie(w, token, 12*3600)
 	api.audit(r, matched.Name, "admin", "auth.login", "session", matched.Name, "控制台登录成功", "ok", map[string]any{"admin": matched.Admin})
 	answer(w, 200, map[string]any{"user": map[string]any{"name": matched.Name, "admin": matched.Admin}})
 }
 func (api *API) allowed(w http.ResponseWriter, r *http.Request) ([]string, bool) {
-	user, ok := api.current(r)
+	scope, ok := api.authorizedMailboxes(w, r)
+	return scope.ids, ok
+}
+func (api *API) mailboxRecords(r *http.Request) (map[string]domain.MailboxRecord, error) {
+	if api.Directory == nil {
+		return nil, nil
+	}
+	return api.Directory.ListMailboxRecords(r.Context())
+}
+func (api *API) mailboxIdentity(addr string, records map[string]domain.MailboxRecord) (string, bool) {
+	if rec, ok := records[addr]; ok {
+		return rec.MailboxUID, rec.MailboxUID != ""
+	}
+	for _, box := range api.Config.Mailboxes {
+		if box.Address == addr {
+			return "static:" + addr, true
+		}
+	}
+	return "", false
+}
+func (api *API) bindingsMatch(active session, records map[string]domain.MailboxRecord) bool {
+	for _, addr := range active.user.Mailboxes {
+		uid, ok := api.mailboxIdentity(addr, records)
+		bound, exists := active.MailboxUIDs[addr]
+		if !ok || !exists || bound != uid {
+			return false
+		}
+	}
+	return true
+}
+
+// The address list, bound UIDs and alias records come from one directory snapshot.
+type mailboxScope struct {
+	ids     []string
+	owners  map[string]string
+	records map[string]domain.MailboxRecord
+	user    receiveconfig.User
+}
+
+func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
+	var scope mailboxScope
+	active, ok := api.currentSession(r)
 	if !ok {
 		fail(w, 401, "请先登录")
-		return nil, false
+		return scope, false
 	}
-	if !user.Admin {
-		return user.Mailboxes, true
+	records, err := api.mailboxRecords(r)
+	if err != nil {
+		fail(w, 503, "读取邮箱身份失败")
+		return scope, false
 	}
-	return api.addresses(), true
+	scope.records = records
+	scope.user = active.user
+	if !active.user.Admin {
+		if !api.bindingsMatch(active, records) {
+			fail(w, 403, "邮箱身份已变更，请重新登录")
+			return scope, false
+		}
+		scope.ids = active.user.Mailboxes
+		scope.owners = active.MailboxUIDs
+		return scope, true
+	}
+	scope.owners = map[string]string{}
+	for _, addr := range api.addresses() {
+		if uid, ok := api.mailboxIdentity(addr, records); ok {
+			scope.owners[addr] = uid
+			scope.ids = append(scope.ids, addr)
+		}
+	}
+	return scope, true
 }
 func has(values []string, value string) bool {
 	for _, item := range values {
@@ -215,7 +326,8 @@ func has(values []string, value string) bool {
 	return false
 }
 func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
-	ids, ok := api.allowed(w, r)
+	scope, ok := api.authorizedMailboxes(w, r)
+	ids, records := scope.ids, scope.records
 	if !ok {
 		return
 	}
@@ -223,12 +335,6 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 	if api.Store != nil && len(ids) > 0 {
 		if loaded, err := api.Store.Stats(r.Context(), ids); err == nil {
 			stats = loaded
-		}
-	}
-	var records map[string]domain.MailboxRecord
-	if api.Directory != nil {
-		if loaded, err := api.Directory.ListMailboxRecords(r.Context()); err == nil {
-			records = loaded
 		}
 	}
 	type mailboxSummary struct {

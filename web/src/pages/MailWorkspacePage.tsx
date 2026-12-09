@@ -1,3 +1,4 @@
+import { replyFields } from '../lib/mailDraft'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
@@ -16,6 +17,10 @@ import {
   MailOpen,
   Paperclip,
   RefreshCw,
+  Reply,
+  Forward,
+  Send,
+  PencilLine,
   Search,
   ShieldAlert,
   Star,
@@ -23,8 +28,11 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { messagePath, useMailboxes } from '../api/queries'
+import { messagePath, useMailboxes, useSentCount, useSentMessages } from '../api/queries'
 import type { FolderId, MailboxItem, MessageDetail, MessageItem, MessagesResponse, User } from '../api/types'
+import { ComposeDrawer, type ComposeDraft } from '../components/ComposeDrawer'
+import { SentDetail, SentRow } from '../components/SentHistory'
+import { MailHtmlPreview } from '../components/MailHtmlPreview'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { EmptyState, Skeleton } from '../components/ui/EmptyState'
@@ -43,6 +51,7 @@ const PAGE_SIZE = 30
 
 const folderDefs: { id: FolderId; label: string; icon: typeof Inbox }[] = [
   { id: 'inbox', label: '收件箱', icon: Inbox },
+  { id: 'sent', label: '已发送', icon: Send },
   { id: 'starred', label: '星标邮件', icon: Star },
   { id: 'archive', label: '归档', icon: Archive },
   { id: 'junk', label: '垃圾邮件', icon: ShieldAlert },
@@ -50,15 +59,16 @@ const folderDefs: { id: FolderId; label: string; icon: typeof Inbox }[] = [
   { id: 'all', label: '所有邮件', icon: Layers },
 ]
 
-function buildSandboxedHtml(rawHtml: string): string {
-  return (
-    '<!doctype html><html><head><meta charset="utf-8">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
-    '<style>html,body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei UI",sans-serif;font-size:14px;line-height:1.65;color:#1e293b;background:#ffffff;word-break:break-word;}img{max-width:100%;height:auto;}a{color:#2563eb;}pre{white-space:pre-wrap;}</style>' +
-    '</head><body>' +
-    rawHtml +
-    '</body></html>'
-  )
+function quotedDraft(detail: MessageDetail, reply: boolean, mailbox?: MailboxItem): ComposeDraft {
+  const subject = detail.subject || ''
+  const hasPrefix = (reply ? /^re:/i : /^fwd?:/i).test(subject)
+  return {
+    ...(reply ? replyFields(detail, mailbox, parseSender(detail.from).email) : { to: [] }),
+    modeLabel: reply ? '回复邮件' : '转发邮件',
+    fromMailbox: detail.mailboxId,
+    subject: hasPrefix ? subject : `${reply ? 'Re' : 'Fwd'}: ${subject}`,
+    text: `\n\n--- ${reply ? '原始邮件' : '转发邮件'} ---\n发件人：${detail.from}\n时间：${formatFullDateTime(detail.receivedAt)}\n主题：${subject}\n\n${detail.text || detail.snippet || ''}`,
+  }
 }
 
 export function MailWorkspacePage({ user }: { user: User }) {
@@ -66,6 +76,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
 
+  const [draft, setDraft] = useState<ComposeDraft | null>(null)
   const [selectedBox, setSelectedBox] = useState(() => searchParams.get('mailbox') || '')
   const [folder, setFolder] = useState<FolderId>(() => {
     const f = searchParams.get('folder') as FolderId | null
@@ -88,11 +99,18 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   // Keep synced if URL params change externally (e.g. clicking global search or dashboard row)
   useEffect(() => {
+    if (searchParams.get('compose') === '1') {
+      const next = new URLSearchParams(searchParams)
+      setDraft({ to: next.getAll('to').flatMap(v => v.split(/[\s,;]+/).filter(Boolean)), subject: next.get('subject') || '' })
+      for (const key of ['compose', 'to', 'subject']) next.delete(key)
+      setSearchParams(next, { replace: true })
+    }
     const paramBox = searchParams.get('mailbox')
     const paramQ = searchParams.get('q')
     const paramMsg = searchParams.get('message')
     const paramFolder = searchParams.get('folder') as FolderId | null
     if (paramBox !== null && paramBox !== selectedBox) {
+      setSelectedRef(null)
       setSelectedBox(paramBox)
       setOffset(0)
     }
@@ -102,6 +120,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       setOffset(0)
     }
     if (paramFolder && folderDefs.some((d) => d.id === paramFolder) && paramFolder !== folder) {
+      setSelectedRef(null)
       setFolder(paramFolder)
       setOffset(0)
     }
@@ -150,6 +169,9 @@ export function MailWorkspacePage({ user }: { user: User }) {
     }
   }, [selectedBox, mailboxes, summary])
 
+  const isSent = folder === 'sent'
+  const sentCountQuery = useSentCount(user.name, selectedBox, mailboxes.length > 0)
+  const sentQuery = useSentMessages(user.name, selectedBox, query, offset, PAGE_SIZE, isSent && mailboxes.length > 0)
   const messagesQuery = useQuery({
     queryKey: [
       'messages',
@@ -161,7 +183,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       attachmentsOnly,
       offset,
     ],
-    enabled: mailboxes.length > 0,
+    enabled: !isSent && mailboxes.length > 0,
     refetchInterval: 8_000,
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({
@@ -179,7 +201,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   const detailQuery = useQuery({
     queryKey: ['mail', user.name, selectedRef?.mailboxId, selectedRef?.id],
-    enabled: !!selectedRef,
+    enabled: !isSent && !!selectedRef,
     queryFn: ({ signal }) =>
       api<MessageDetail>(
         messagePath(selectedRef!.mailboxId, selectedRef!.id),
@@ -217,7 +239,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   // Auto mark read when opened
   useEffect(() => {
-    if (!selectedRef) {
+    if (isSent || !selectedRef) {
       markedReadRef.current = ''
       return
     }
@@ -229,7 +251,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       void mutateMessage(selectedRef.mailboxId, selectedRef.id, { unread: false })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRef, detailQuery.data, detailQuery.isError, detailQuery.isFetching])
+  }, [isSent, selectedRef, detailQuery.data, detailQuery.isError, detailQuery.isFetching])
 
   function switchScope(nextBox: string, nextFolder: FolderId) {
     setSelectedBox(nextBox)
@@ -259,20 +281,22 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   const items = messagesQuery.data?.items ?? []
   const detail = detailQuery.data
+  const listQuery = isSent ? sentQuery : messagesQuery
 
   return (
-    <div className="grid h-full min-h-0 grid-cols-1 md:grid-cols-[216px_minmax(0,1fr)] xl:grid-cols-[228px_360px_minmax(0,1fr)]">
+    <div className="grid h-full min-h-0 grid-cols-1 md:grid-cols-[224px_minmax(0,1fr)] xl:grid-cols-[232px_372px_minmax(0,1fr)]">
       {/* PANE 1: Folders & Domain-Grouped Mailbox Rail */}
-      <aside className="hidden h-full min-h-0 flex-col overflow-y-auto border-r border-slate-200/90 bg-slate-50/80 dark:border-slate-800 dark:bg-[#0c1220] md:flex">
+      <aside className="hidden h-full min-h-0 flex-col overflow-y-auto border-r border-zinc-200/80 bg-[#f6f7fa] dark:border-white/[0.07] dark:bg-[#08090d] md:flex">
         {/* Folders */}
         <div className="p-3">
-          <p className="mb-1.5 px-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+          <Button size="sm" className="mb-4 w-full" onClick={() => setDraft({})}><PencilLine size={15} />写邮件</Button>
+          <p className="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-wider text-zinc-400 uppercase dark:text-zinc-500">
             文件夹
           </p>
           <div className="space-y-0.5">
             {folderDefs.map((f) => {
               const Icon = f.icon
-              const count = activeCounts[f.id]
+              const count = f.id === 'sent' ? sentCountQuery.data?.total ?? 0 : activeCounts[f.id]
               const active = folder === f.id
               return (
                 <button
@@ -280,23 +304,28 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   type="button"
                   onClick={() => switchScope(selectedBox, f.id)}
                   className={cn(
-                    'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs font-medium transition-colors cursor-pointer',
+                    'flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs font-medium transition-all cursor-pointer',
                     active
-                      ? 'bg-blue-600/10 text-blue-700 font-semibold dark:bg-blue-500/15 dark:text-blue-300'
-                      : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100',
+                      ? 'bg-white text-zinc-950 font-semibold shadow-[0_1px_2px_rgba(9,9,11,0.06)] ring-1 ring-zinc-200/85 dark:bg-white/[0.08] dark:text-white dark:shadow-none dark:ring-white/[0.09]'
+                      : 'text-zinc-600 hover:bg-zinc-200/55 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.045] dark:hover:text-zinc-100',
                   )}
                 >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <Icon
+                    className={cn(
+                      'h-3.5 w-3.5 shrink-0',
+                      active ? 'text-indigo-600 dark:text-indigo-400' : 'opacity-75',
+                    )}
+                  />
                   <span className="flex-1 truncate text-left">{f.label}</span>
                   {count > 0 && (
                     <span
                       className={cn(
-                        'rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums',
+                        'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums',
                         f.id === 'inbox' && active
-                          ? 'bg-blue-600 text-white'
+                          ? 'bg-indigo-600 text-white dark:bg-indigo-500'
                           : f.id === 'inbox'
-                            ? 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
-                            : 'text-slate-400',
+                            ? 'bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300'
+                            : 'text-zinc-400 dark:text-zinc-500',
                       )}
                     >
                       {count}
@@ -309,24 +338,31 @@ export function MailWorkspacePage({ user }: { user: User }) {
         </div>
 
         {/* Mailboxes Scope Tree */}
-        <div className="flex-1 border-t border-slate-200/80 p-3 dark:border-slate-800/80">
-          <p className="mb-1.5 px-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+        <div className="flex-1 border-t border-zinc-200/80 p-3 dark:border-white/[0.06]">
+          <p className="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-wider text-zinc-400 uppercase dark:text-zinc-500">
             邮箱范围 ({mailboxes.length})
           </p>
           <button
             type="button"
             onClick={() => switchScope('', folder)}
             className={cn(
-              'mb-2 flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-xs font-medium transition-colors cursor-pointer',
+              'mb-2.5 flex h-8.5 w-full items-center gap-2 rounded-lg px-2.5 text-xs font-medium transition-all cursor-pointer',
               selectedBox === ''
-                ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                : 'text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800/70',
+                ? 'bg-zinc-900 text-white shadow-xs dark:bg-zinc-100 dark:text-zinc-950'
+                : 'text-zinc-700 hover:bg-zinc-200/60 dark:text-zinc-300 dark:hover:bg-white/[0.05]',
             )}
           >
             <Globe className="h-3.5 w-3.5 shrink-0" />
             <span className="flex-1 truncate text-left">全部已授权邮箱</span>
             {(summary?.unread ?? 0) > 0 && (
-              <span className="rounded-full bg-blue-500/25 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums">
+              <span
+                className={cn(
+                  'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tabular-nums',
+                  selectedBox === ''
+                    ? 'bg-white/20 text-white dark:bg-zinc-950/15 dark:text-zinc-950'
+                    : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300',
+                )}
+              >
                 {summary?.unread}
               </span>
             )}
@@ -335,7 +371,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
           <div className="space-y-3">
             {groupedMailboxes.map(([domName, boxes]) => (
               <div key={domName}>
-                <p className="mb-1 truncate px-2 font-mono text-[10px] font-semibold text-slate-400">
+                <p className="mb-1 truncate px-2.5 font-mono text-[10px] font-semibold text-zinc-400 dark:text-zinc-500">
                   {domName}
                 </p>
                 <div className="space-y-0.5">
@@ -349,10 +385,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
                         onClick={() => switchScope(box.id, folder)}
                         title={box.address}
                         className={cn(
-                          'flex h-7 w-full items-center gap-2 rounded-md px-2 text-xs transition-colors cursor-pointer',
+                          'flex h-7.5 w-full items-center gap-2 rounded-lg px-2.5 text-xs transition-all cursor-pointer',
                           active
-                            ? 'bg-blue-600/12 font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300'
-                            : 'text-slate-600 hover:bg-slate-200/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100',
+                            ? 'bg-indigo-500/12 font-semibold text-indigo-700 ring-1 ring-indigo-500/20 dark:bg-indigo-500/18 dark:text-indigo-300 dark:ring-indigo-400/25'
+                            : 'text-zinc-600 hover:bg-zinc-200/55 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.045] dark:hover:text-zinc-100',
                         )}
                       >
                         <Mail className="h-3 w-3 shrink-0 opacity-65" />
@@ -360,7 +396,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                           {local}
                         </span>
                         {(box.unreadCount ?? 0) > 0 && (
-                          <span className="rounded-full bg-blue-100 px-1.5 text-[10px] font-semibold text-blue-700 tabular-nums dark:bg-blue-500/20 dark:text-blue-300">
+                          <span className="rounded-full bg-indigo-500/15 px-1.5 font-mono text-[10px] font-semibold text-indigo-700 tabular-nums dark:bg-indigo-500/20 dark:text-indigo-300">
                             {box.unreadCount}
                           </span>
                         )}
@@ -377,18 +413,18 @@ export function MailWorkspacePage({ user }: { user: User }) {
       {/* PANE 2: Message List */}
       <section
         className={cn(
-          'flex h-full min-h-0 flex-col border-r border-slate-200/90 bg-white dark:border-slate-800 dark:bg-[#111827]',
+          'flex h-full min-h-0 flex-col border-r border-zinc-200/80 bg-white dark:border-white/[0.07] dark:bg-[#0b0d12]',
           selectedRef ? 'hidden xl:flex' : 'flex',
         )}
       >
         {/* Sticky Search & Filter Header */}
-        <div className="space-y-2.5 border-b border-slate-200/80 p-3 dark:border-slate-800">
+        <div className="space-y-2.5 border-b border-zinc-200/75 bg-white/85 p-3 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#0b0d12]/85">
           {/* Mobile Mailbox & Folder selectors */}
           <div className="flex gap-2 md:hidden">
             <select
               value={selectedBox}
               onChange={(e) => switchScope(e.target.value, folder)}
-              className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2 font-mono text-xs dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="">全部邮箱</option>
               {mailboxes.map((b) => (
@@ -400,7 +436,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <select
               value={folder}
               onChange={(e) => switchScope(selectedBox, e.target.value as FolderId)}
-              className="h-8 rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+              className="h-8 rounded-lg border border-zinc-200 bg-zinc-50 px-2 text-xs dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               {folderDefs.map((f) => (
                 <option key={f.id} value={f.id}>
@@ -411,21 +447,22 @@ export function MailWorkspacePage({ user }: { user: User }) {
           </div>
 
           <form onSubmit={submitSearch} className="flex items-center gap-1.5">
+            <Button size="sm" className="md:hidden" onClick={() => setDraft({})}><PencilLine size={14} />写邮件</Button>
             <div className="relative flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
               <input
                 type="text"
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="搜主题、正文、发件人或附件…"
-                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                placeholder={isSent ? '搜主题、正文或收发件人…' : '搜主题、正文、发件人或附件…'}
+                className="h-8.5 w-full rounded-lg border border-zinc-200/90 bg-zinc-50/90 pr-7 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 transition-all focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-3 focus:ring-indigo-500/12 dark:border-white/[0.09] dark:bg-white/[0.035] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-indigo-400/70 dark:focus:bg-white/[0.05]"
               />
               {(searchInput || query) && (
                 <button
                   type="button"
                   onClick={clearSearch}
                   aria-label="清空搜索"
-                  className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -434,19 +471,20 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => void messagesQuery.refetch()}
+              onClick={() => { void listQuery.refetch(); if (isSent) void sentCountQuery.refetch() }}
               title="刷新邮件列表"
               aria-label="刷新邮件列表"
+              className="h-8.5 w-8.5"
             >
               <RefreshCw
-                className={cn('h-3.5 w-3.5', messagesQuery.isFetching && 'animate-spin')}
+                className={cn('h-3.5 w-3.5', listQuery.isFetching && 'animate-spin')}
               />
             </Button>
           </form>
 
           {/* Filter Chips */}
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            {isSent ? <Badge>全部发信记录</Badge> : <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => {
@@ -454,10 +492,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   setOffset(0)
                 }}
                 className={cn(
-                  'h-6 rounded-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer',
+                  'h-6 rounded-full border px-2.5 text-[11px] font-medium transition-all cursor-pointer',
                   unreadOnly
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-300',
+                    ? 'border-indigo-500/80 bg-indigo-600 text-white dark:bg-indigo-500'
+                    : 'border-zinc-200/80 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:bg-white/[0.07]',
                 )}
               >
                 仅未读
@@ -469,24 +507,24 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   setOffset(0)
                 }}
                 className={cn(
-                  'inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer',
+                  'inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-all cursor-pointer',
                   attachmentsOnly
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-300',
+                    ? 'border-indigo-500/80 bg-indigo-600 text-white dark:bg-indigo-500'
+                    : 'border-zinc-200/80 bg-zinc-50 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:bg-white/[0.07]',
                 )}
               >
                 <Paperclip className="h-3 w-3" />
                 含附件
               </button>
-            </div>
-            <span className="truncate font-mono text-[10px] text-slate-400">
+            </div>}
+            <span className="truncate font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
               {selectedBox || '全部邮箱'}
             </span>
           </div>
         </div>
 
         {/* Scrollable List */}
-        <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+        <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
           {boxesQuery.isError ? (
             <EmptyState
               icon={<Mail className="h-5 w-5" />}
@@ -504,8 +542,8 @@ export function MailWorkspacePage({ user }: { user: User }) {
               title="暂无授权邮箱"
               description="请先在「邮箱账号」创建邮箱，或联系管理员分配邮箱访问权限。"
             />
-          ) : messagesQuery.isPending ? (
-            <div className="space-y-3 p-3.5">
+          ) : listQuery.isPending ? (
+            <div className="space-y-3 p-3">
               {[0, 1, 2, 3, 4, 5].map((i) => (
                 <div key={i} className="space-y-1.5">
                   <Skeleton className="h-3.5 w-32" />
@@ -514,10 +552,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
                 </div>
               ))}
             </div>
-          ) : messagesQuery.isError ? (
+          ) : listQuery.isError ? (
             <div className="p-5 text-center text-xs text-rose-600 dark:text-rose-400">
-              {messagesQuery.error.message}
+              {listQuery.error.message}
             </div>
+          ) : isSent ? (
+            sentQuery.data?.items.length ? sentQuery.data.items.map(item => (
+              <SentRow key={item.id} item={item} selected={selectedRef?.id === item.id}
+                onClick={() => setSelectedRef({ mailboxId: item.mailboxId, id: item.id })} />
+            )) : <EmptyState icon={<Send size={20} />} title={query ? '没有匹配的发信记录' : '暂无发信记录'}
+              description={query ? '试试其他主题或收件地址。' : '邮件发送后，可在这里查看投递结果。'} />
           ) : items.length === 0 ? (
             <EmptyState
               icon={<Inbox className="h-5 w-5" />}
@@ -529,107 +573,109 @@ export function MailWorkspacePage({ user }: { user: User }) {
               }
             />
           ) : (
-            items.map((item: MessageItem) => {
-              const isSelected =
-                selectedRef?.id === item.id && selectedRef?.mailboxId === item.mailboxId
-              const sender = parseSender(item.from)
-              return (
-                <div
-                  key={`${item.mailboxId}:${item.id}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedRef({ mailboxId: item.mailboxId, id: item.id })}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setSelectedRef({ mailboxId: item.mailboxId, id: item.id })
-                    }
-                  }}
-                  className={cn(
-                    'group relative flex gap-3 px-3.5 py-3 transition-colors cursor-pointer outline-none focus-visible:bg-blue-50/70',
-                    isSelected
-                      ? 'bg-blue-50/80 shadow-[inset_3px_0_0_#2563eb] dark:bg-blue-500/15'
-                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/40',
-                  )}
-                >
-                  {item.unread && !isSelected && (
-                    <span className="absolute top-3 bottom-3 left-0.5 w-1 rounded-r bg-blue-600" />
-                  )}
+            <div className="space-y-0.5">
+              {items.map((item: MessageItem) => {
+                const isSelected =
+                  selectedRef?.id === item.id && selectedRef?.mailboxId === item.mailboxId
+                const sender = parseSender(item.from)
+                return (
                   <div
+                    key={`${item.mailboxId}:${item.id}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedRef({ mailboxId: item.mailboxId, id: item.id })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelectedRef({ mailboxId: item.mailboxId, id: item.id })
+                      }
+                    }}
                     className={cn(
-                      'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
-                      avatarStyle(sender.email),
+                      'group relative flex gap-3 rounded-xl px-3 py-2.5 transition-all cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40',
+                      isSelected
+                        ? 'bg-indigo-500/[0.09] ring-1 ring-indigo-500/25 dark:bg-indigo-500/15 dark:ring-indigo-400/30'
+                        : 'hover:bg-zinc-100/75 dark:hover:bg-white/[0.035]',
                     )}
                   >
-                    {avatarInitial(item.from)}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={cn(
-                          'truncate text-xs',
-                          item.unread
-                            ? 'font-bold text-slate-900 dark:text-white'
-                            : 'font-medium text-slate-700 dark:text-slate-300',
-                        )}
-                      >
-                        {sender.name}
-                      </span>
-                      <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
-                        {formatRelativeTime(item.receivedAt)}
-                      </span>
-                    </div>
-                    <p
+                    {item.unread && !isSelected && (
+                      <span className="absolute top-3.5 left-1 h-1.5 w-1.5 rounded-full bg-indigo-500 shadow-[0_0_6px_rgba(99,102,241,0.7)]" />
+                    )}
+                    <div
                       className={cn(
-                        'mt-0.5 truncate text-[13px]',
-                        item.unread
-                          ? 'font-semibold text-slate-900 dark:text-white'
-                          : 'text-slate-700 dark:text-slate-200',
+                        'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
+                        avatarStyle(sender.email),
                       )}
                     >
-                      {item.subject || '（无主题）'}
-                    </p>
-                    <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
-                      {item.snippet || '（无正文预览）'}
-                    </p>
-                    <div className="mt-1.5 flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        {!selectedBox && (
-                          <span className="max-w-[180px] truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                            {item.address}
-                          </span>
-                        )}
-                        {item.hasAttachments && (
-                          <Paperclip className="h-3 w-3 shrink-0 text-slate-400" />
-                        )}
+                      {avatarInitial(item.from)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={cn(
+                            'truncate text-xs',
+                            item.unread
+                              ? 'font-bold text-zinc-950 dark:text-white'
+                              : 'font-medium text-zinc-700 dark:text-zinc-300',
+                          )}
+                        >
+                          {sender.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-zinc-400 tabular-nums dark:text-zinc-500">
+                          {formatRelativeTime(item.receivedAt)}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        title={item.starred ? '取消星标' : '加星标'}
-                        aria-label={item.starred ? '取消星标' : '加星标'}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void mutateMessage(item.mailboxId, item.id, { starred: !item.starred })
-                        }}
+                      <p
                         className={cn(
-                          'rounded p-0.5 transition-opacity cursor-pointer',
-                          item.starred
-                            ? 'text-amber-400 opacity-100'
-                            : 'text-slate-300 opacity-0 hover:text-amber-400 group-hover:opacity-100 dark:text-slate-600',
+                          'mt-0.5 truncate text-[13px]',
+                          item.unread
+                            ? 'font-semibold text-zinc-950 dark:text-white'
+                            : 'text-zinc-700 dark:text-zinc-200',
                         )}
                       >
-                        <Star className={cn('h-3.5 w-3.5', item.starred && 'fill-amber-400')} />
-                      </button>
+                        {item.subject || '（无主题）'}
+                      </p>
+                      <p className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
+                        {item.snippet || '（无正文预览）'}
+                      </p>
+                      <div className="mt-1.5 flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {!selectedBox && (
+                            <span className="max-w-[180px] truncate rounded-md border border-zinc-200/80 bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-zinc-300">
+                              {item.address}
+                            </span>
+                          )}
+                          {item.hasAttachments && (
+                            <Paperclip className="h-3 w-3 shrink-0 text-zinc-400" />
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          title={item.starred ? '取消星标' : '加星标'}
+                          aria-label={item.starred ? '取消星标' : '加星标'}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void mutateMessage(item.mailboxId, item.id, { starred: !item.starred })
+                          }}
+                          className={cn(
+                            'rounded p-0.5 transition-opacity cursor-pointer',
+                            item.starred
+                              ? 'text-amber-400 opacity-100'
+                              : 'text-zinc-300 opacity-0 hover:text-amber-400 group-hover:opacity-100 dark:text-zinc-600',
+                          )}
+                        >
+                          <Star className={cn('h-3.5 w-3.5', item.starred && 'fill-amber-400')} />
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )
-            })
+                )
+              })}
+            </div>
           )}
         </div>
 
         {/* Sticky Pagination Footer */}
-        <div className="flex items-center justify-between border-t border-slate-200/80 bg-slate-50/70 px-3.5 py-2 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+        <div className="flex items-center justify-between border-t border-zinc-200/75 bg-zinc-50/75 px-3 py-2 text-xs text-zinc-500 dark:border-white/[0.07] dark:bg-white/[0.015] dark:text-zinc-400">
           <Button
             variant="ghost"
             size="xs"
@@ -639,11 +685,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <ChevronLeft className="h-3.5 w-3.5" />
             上一页
           </Button>
-          <span className="tabular-nums">第 {Math.floor(offset / PAGE_SIZE) + 1} 页</span>
+          <span className="font-mono text-[11px] tabular-nums">第 {Math.floor(offset / PAGE_SIZE) + 1} 页</span>
           <Button
             variant="ghost"
             size="xs"
-            disabled={!messagesQuery.data?.hasMore}
+            disabled={!listQuery.data?.hasMore}
             onClick={() => setOffset(offset + PAGE_SIZE)}
           >
             下一页
@@ -655,7 +701,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       {/* PANE 3: Reading Viewport */}
       <article
         className={cn(
-          'flex h-full min-h-0 flex-col bg-slate-50/40 dark:bg-[#0b101d]',
+          'flex h-full min-h-0 flex-col bg-[#f8f9fb] dark:bg-[#06070a]',
           selectedRef ? 'flex' : 'hidden xl:flex',
         )}
       >
@@ -664,9 +710,12 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <EmptyState
               icon={<MailOpen className="h-6 w-6" />}
               title="选择一封邮件开始阅读"
-              description="支持跨多域名多邮箱按中文正文、主题、发件人与附件名检索，点击左侧列表即可安全阅读正文并导出附件或原始 .eml。"
+              description={isSent ? '选择一条发信记录，查看正文和投递结果。' : '支持跨多域名多邮箱按中文正文、主题、发件人与附件名检索，点击左侧列表即可安全阅读正文并导出附件或原始 .eml。'}
             />
           </div>
+        ) : isSent ? (
+          <SentDetail key={selectedRef.id} id={selectedRef.id} username={user.name} onBack={() => setSelectedRef(null)} onEdit={setDraft}
+            onDeleted={() => { setSelectedRef(null); if (sentQuery.data?.items.length === 1) setOffset(Math.max(0, offset - PAGE_SIZE)) }} />
         ) : detailQuery.isPending ? (
           <div className="space-y-4 p-6">
             <Skeleton className="h-8 w-2/3" />
@@ -679,14 +728,14 @@ export function MailWorkspacePage({ user }: { user: User }) {
               <ArrowLeft className="h-3.5 w-3.5" />
               返回列表
             </Button>
-            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+            <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">
               无法读取邮件正文：{detailQuery.error?.message || '请稍后重试'}
             </div>
           </div>
         ) : (
           <>
             {/* Sticky Action Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/90 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-[#111827]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-white/85 px-4 py-2.5 backdrop-blur-md dark:border-white/[0.07] dark:bg-[#0c0e14]/85">
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   variant="ghost"
@@ -697,6 +746,8 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   <ArrowLeft className="h-3.5 w-3.5" />
                   列表
                 </Button>
+                <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, true, mailboxes.find(box => box.id === detail.mailboxId)))}><Reply size={14} />回复</Button>
+                <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, false))}><Forward size={14} />转发</Button>
                 <Button
                   variant="outline"
                   size="xs"
@@ -732,7 +783,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   {detail.starred ? '取消星标' : '加星标'}
                 </Button>
 
-                <span className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-700" />
+                <span className="mx-1 h-4 w-px bg-zinc-200 dark:bg-white/[0.1]" />
 
                 {folder !== 'archive' && (
                   <Button
@@ -810,15 +861,15 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
               <div className="flex items-center gap-1.5">
                 {detail.html && (
-                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-800">
+                  <div className="inline-flex rounded-lg border border-zinc-200/85 bg-zinc-100/80 p-0.5 text-[11px] dark:border-white/[0.09] dark:bg-white/[0.04]">
                     <button
                       type="button"
                       onClick={() => setRichHtml(true)}
                       className={cn(
-                        'rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer',
+                        'rounded-md px-2 py-0.5 font-medium transition-all cursor-pointer',
                         richHtml
-                          ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
-                          : 'text-slate-500 dark:text-slate-400',
+                          ? 'bg-white text-zinc-950 shadow-2xs dark:bg-white/[0.12] dark:text-white'
+                          : 'text-zinc-500 dark:text-zinc-400',
                       )}
                     >
                       HTML
@@ -827,10 +878,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
                       type="button"
                       onClick={() => setRichHtml(false)}
                       className={cn(
-                        'rounded-md px-2 py-0.5 font-medium transition-colors cursor-pointer',
+                        'rounded-md px-2 py-0.5 font-medium transition-all cursor-pointer',
                         !richHtml
-                          ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
-                          : 'text-slate-500 dark:text-slate-400',
+                          ? 'bg-white text-zinc-950 shadow-2xs dark:bg-white/[0.12] dark:text-white'
+                          : 'text-zinc-500 dark:text-zinc-400',
                       )}
                     >
                       纯文本
@@ -840,7 +891,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                 <a
                   href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw`}
                   download
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2.5 text-xs font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-white/[0.03] dark:text-zinc-200 dark:hover:bg-white/[0.07]"
                 >
                   <Code2 className="h-3.5 w-3.5" />
                   .eml
@@ -850,11 +901,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
             {/* Scrollable Email Content */}
             <div className="min-h-0 flex-1 overflow-y-auto p-5 lg:p-6">
-              <div className="mx-auto max-w-4xl space-y-5">
+              <div className="mx-auto max-w-4xl space-y-4">
                 {/* Subject & Envelope Header Card */}
-                <div className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-[#111827]">
+                <div className="rounded-2xl border border-zinc-200/85 bg-white p-5 shadow-[0_1px_2px_rgba(9,9,11,0.04)] dark:border-white/[0.08] dark:bg-[#0d0f14] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <h1 className="text-lg font-bold leading-snug text-slate-900 dark:text-white">
+                    <h1 className="text-lg font-bold leading-snug tracking-tight text-zinc-950 dark:text-white">
                       {detail.subject || '（无主题）'}
                     </h1>
                     <Badge variant="info" className="font-mono text-[11px]">
@@ -862,7 +913,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     </Badge>
                   </div>
 
-                  <div className="mt-4 flex items-start gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
+                  <div className="mt-4 flex items-start gap-3 border-t border-zinc-100 pt-4 dark:border-white/[0.06]">
                     <div
                       className={cn(
                         'flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold',
@@ -874,20 +925,20 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     <div className="min-w-0 flex-1 space-y-1 text-xs">
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                         <div className="flex flex-wrap items-baseline gap-1.5">
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          <span className="font-semibold text-zinc-950 dark:text-zinc-100">
                             {parseSender(detail.from).name}
                           </span>
-                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                             &lt;{parseSender(detail.from).email}&gt;
                           </span>
                         </div>
-                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        <span className="font-mono text-[11px] text-zinc-400 tabular-nums dark:text-zinc-500">
                           {formatFullDateTime(detail.receivedAt)}
                         </span>
                       </div>
-                      <p className="text-slate-500 dark:text-slate-400">
-                        <span className="mr-1.5 text-slate-400">收件人：</span>
-                        <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                      <p className="text-zinc-500 dark:text-zinc-400">
+                        <span className="mr-1.5 text-zinc-400 dark:text-zinc-500">收件人：</span>
+                        <span className="font-mono text-[11px] text-zinc-700 break-all dark:text-zinc-300">
                           {detail.to || detail.address}
                         </span>
                       </p>
@@ -896,22 +947,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
                 </div>
 
                 {/* Message Body */}
-                <div className="overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-[#111827]">
+                <div className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-[0_1px_2px_rgba(9,9,11,0.04)] dark:border-white/[0.08] dark:bg-[#0d0f14]">
                   {richHtml && detail.html ? (
-                    <iframe
-                      title="安全沙箱邮件正文"
-                      sandbox=""
-                      referrerPolicy="no-referrer"
-                      srcDoc={buildSandboxedHtml(detail.html)}
-                      className="block h-[540px] w-full border-0 bg-white"
-                    />
+                    <MailHtmlPreview html={detail.html} />
                   ) : (
-                    <pre className="whitespace-pre-wrap break-words p-5 font-sans text-sm leading-7 text-slate-800 dark:text-slate-200">
+                    <pre className="whitespace-pre-wrap break-words p-5 font-sans text-sm leading-7 text-zinc-800 dark:text-zinc-200">
                       {detail.text || '（无文本正文）'}
                     </pre>
                   )}
                   {detail.truncated && (
-                    <div className="flex items-center justify-between border-t border-amber-200/80 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
+                    <div className="flex items-center justify-between border-t border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
                       <span>正文超过预览上限已截断，可下载原始 .eml 查看完整内容。</span>
                       <a
                         href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/raw`}
@@ -926,9 +971,9 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
                 {/* Attachments */}
                 {detail.attachments && detail.attachments.length > 0 && (
-                  <div className="rounded-xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-slate-800 dark:bg-[#111827]">
-                    <div className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                  <div className="rounded-2xl border border-zinc-200/85 bg-white p-4.5 shadow-[0_1px_2px_rgba(9,9,11,0.04)] dark:border-white/[0.08] dark:bg-[#0d0f14]">
+                    <div className="mb-3 flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                      <Paperclip className="h-3.5 w-3.5 text-zinc-400" />
                       附件（{detail.attachments.length}）
                     </div>
                     <div className="grid gap-2.5 sm:grid-cols-2">
@@ -937,20 +982,20 @@ export function MailWorkspacePage({ user }: { user: User }) {
                           key={file.id}
                           href={`${messagePath(selectedRef.mailboxId, selectedRef.id)}/attachments/${encodeURIComponent(file.id)}`}
                           download
-                          className="group flex items-center gap-3 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 transition-colors hover:border-blue-300 hover:bg-blue-50/50 dark:border-slate-800 dark:bg-slate-900/50 dark:hover:border-blue-500/40"
+                          className="group flex items-center gap-3 rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 transition-all hover:border-indigo-500/40 hover:bg-indigo-500/[0.05] dark:border-white/[0.07] dark:bg-white/[0.02] dark:hover:border-indigo-400/40 dark:hover:bg-indigo-500/[0.08]"
                         >
-                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-blue-600 shadow-2xs ring-1 ring-slate-200/80 dark:bg-slate-800 dark:text-blue-400 dark:ring-slate-700">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-200/80 bg-white text-indigo-600 shadow-2xs dark:border-white/[0.09] dark:bg-white/[0.05] dark:text-indigo-400">
                             <FileText className="h-4 w-4" />
                           </div>
                           <div className="min-w-0 flex-1">
-                            <p className="truncate text-xs font-semibold text-slate-900 group-hover:text-blue-700 dark:text-slate-100 dark:group-hover:text-blue-300">
+                            <p className="truncate text-xs font-semibold text-zinc-900 group-hover:text-indigo-700 dark:text-zinc-100 dark:group-hover:text-indigo-300">
                               {file.name || '未命名附件'}
                             </p>
-                            <p className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            <p className="font-mono text-[11px] text-zinc-400 tabular-nums dark:text-zinc-500">
                               {formatBytes(file.size)}
                             </p>
                           </div>
-                          <Download className="h-4 w-4 shrink-0 text-slate-400 group-hover:text-blue-600" />
+                          <Download className="h-4 w-4 shrink-0 text-zinc-400 transition-colors group-hover:text-indigo-600 dark:group-hover:text-indigo-400" />
                         </a>
                       ))}
                     </div>
@@ -961,6 +1006,8 @@ export function MailWorkspacePage({ user }: { user: User }) {
           </>
         )}
       </article>
+      <ComposeDrawer open={draft !== null} initialDraft={draft ?? undefined} onClose={() => setDraft(null)}
+        defaultMailbox={selectedBox} mailboxes={mailboxes} isAdmin={user.admin} username={user.name} />
     </div>
   )
 }

@@ -1,9 +1,13 @@
+import type { SentMessage } from './types'
+
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  data?: { message?: SentMessage; [field: string]: unknown }
+  constructor(message: string, status: number, data?: ApiError['data']) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.data = data
   }
 }
 
@@ -33,7 +37,7 @@ export async function api<Result>(
         : response.status === 401
           ? '请先登录。'
           : '请求失败，请重试。')
-    throw new ApiError(msg, response.status)
+    throw new ApiError(msg, response.status, body)
   }
   if (response.status === 204) return undefined as Result
   return response.json() as Promise<Result>

@@ -107,7 +107,83 @@ export interface MailboxesResponse {
   summary?: MailboxesSummary
 }
 
-export type FolderId = 'inbox' | 'starred' | 'archive' | 'junk' | 'trash' | 'all'
+export type FolderId = 'inbox' | 'sent' | 'starred' | 'archive' | 'junk' | 'trash' | 'all'
+
+export interface SendCapabilities {
+  canSend: boolean
+  routes: Record<string, { available: boolean; relayId: string; relayName: string; mode: string; reason: string }>
+  domainRoutes: Record<string, string>
+}
+
+export interface SendAttachmentInput {
+  name: string
+  type: string
+  contentBase64: string
+}
+
+export interface SendMailPayload {
+  clientKey?: string
+  retryOf?: string
+  fromMailbox: string
+  fromAddress?: string
+  fromName?: string
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  text?: string
+  html?: string
+  inReplyTo?: string
+  references?: string
+  attachments?: SendAttachmentInput[]
+}
+
+export interface SentAttachmentMeta {
+  name: string
+  type: string
+  size: number
+}
+
+interface SentEnvelope {
+  id: string
+  mailboxId: string
+  fromAddress: string
+  fromName: string
+  to: string[]
+  cc: string[]
+  subject: string
+  snippet: string
+  relayId: string
+  relayName: string
+  deliveries: { target: string; recipients: string[]; status: 'pending' | 'sent' | 'failed' | 'unknown'; error: string; sentAt: string | null }[]
+  status: 'sent' | 'failed' | 'pending' | 'partial' | 'unknown'
+  errorMessage: string
+  sizeBytes: number
+  sentAt: string
+}
+
+export interface SentMessageSummary extends SentEnvelope {
+  hasAttachments: boolean
+  attachmentCount: number
+}
+
+export interface SentMessage extends SentEnvelope {
+  bcc: string[]
+  text: string
+  html: string
+  messageId: string
+  inReplyTo: string
+  references: string
+  retryableRecipients?: { to: string[]; cc: string[]; bcc: string[] }
+  actor: string
+  attachments: SentAttachmentMeta[]
+}
+
+export interface SentListResponse {
+  items: SentMessageSummary[]
+  hasMore: boolean
+  total: number
+}
 
 export interface MessageItem {
   id: string
@@ -133,6 +209,13 @@ export interface AttachmentItem {
 }
 
 export interface MessageDetail extends MessageItem {
+  replyTo: string[]
+  messageId: string
+  inReplyTo: string[]
+  references: string[]
+  deliveredTo: string[] | null
+  toAddresses: string[]
+  cc: string[]
   to: string
   text: string
   html?: string

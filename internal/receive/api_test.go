@@ -17,7 +17,7 @@ func TestMemberCanOnlyAccessGrantedMailbox(t *testing.T) {
 	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "team@example.org"}, {Address: "private@example.org"}}}}
 	api.Register(router)
 	token := "member-session"
-	api.sessions[sha256.Sum256([]byte(token))] = session{receiveconfig.User{Name: "member", Mailboxes: []string{"team@example.org"}}, time.Now().Add(time.Hour)}
+	api.sessions[sha256.Sum256([]byte(token))] = session{MailboxUIDs: map[string]string{"team@example.org": "static:team@example.org"}, user: receiveconfig.User{Name: "member", Mailboxes: []string{"team@example.org"}}, expires: time.Now().Add(time.Hour)}
 	for _, test := range []struct {
 		path   string
 		status int

@@ -13,12 +13,21 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcms/internal/domaincore"
 )
 
 //go:embed schema.sql
 var directorySchema string
+
+// Migrate initializes the directory tables used for outbound ownership checks too.
+func Migrate(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}) error {
+	_, err := db.Exec(ctx, directorySchema)
+	return err
+}
 
 var ErrMailbox = errors.New("邮箱名前缀可使用字母、数字和 . _ + -，不能以点开头、结尾或包含连续的点")
 var ErrPassword = errors.New("请设置 12 到 128 个字符的独立邮箱密码")
@@ -45,6 +54,7 @@ type AliasInput struct {
 }
 
 type MailboxRecord struct {
+	MailboxUID  string         `json:"mailboxUid"`
 	Address     string         `json:"address"`
 	DomainID    string         `json:"domainId"`
 	AccountID   string         `json:"accountId"`
@@ -76,12 +86,12 @@ type Directory struct {
 	core          *domaincore.Client
 	mx, addresses string
 	excluded      map[string]bool
-	changed       func([]string)
+	changed       func(map[string]MailboxRecord)
 	write         sync.Mutex
 }
 
-func NewDirectory(ctx context.Context, pool *pgxpool.Pool, core *domaincore.Client, mx, addresses, serviceUser string, excluded []string, changed func([]string)) (*Directory, error) {
-	if _, err := pool.Exec(ctx, directorySchema); err != nil {
+func NewDirectory(ctx context.Context, pool *pgxpool.Pool, core *domaincore.Client, mx, addresses, serviceUser string, excluded []string, changed func(map[string]MailboxRecord)) (*Directory, error) {
+	if err := Migrate(ctx, pool); err != nil {
 		return nil, err
 	}
 	directory := &Directory{pool: pool, core: core, mx: mx, addresses: addresses, excluded: map[string]bool{strings.ToLower(serviceUser): true}, changed: changed}
@@ -121,7 +131,7 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 	domainNames := make(map[string]string, len(domains))
 	ids := make([]string, 0, len(domains))
 	accounts := make(map[string][]domaincore.AccountInfo, len(domains))
-	var present []string
+	present := map[string]string{}
 	for index, summary := range domains {
 		item, err := directory.core.Get(ctx, summary.ID)
 		if err != nil {
@@ -135,11 +145,17 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 			return err
 		}
 		for _, acct := range accounts[item.ID] {
-			present = append(present, strings.ToLower(acct.EmailAddress))
+			if address := strings.ToLower(acct.EmailAddress); !directory.excluded[address] {
+				present[address] = acct.ID
+			}
 		}
 	}
 	err = pgx.BeginFunc(ctx, directory.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT address FROM mcms_managed_mailbox WHERE NOT(address=ANY(COALESCE($1::text[],'{}'::text[])))`, present)
+		// Keep the comparison and the subsequent upserts atomic across directory instances.
+		if _, err := tx.Exec(ctx, `LOCK TABLE mcms_managed_mailbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT address FROM mcms_managed_mailbox WHERE account_id IS DISTINCT FROM ($1::jsonb ->> address)`, present)
 		if err != nil {
 			return err
 		}
@@ -184,7 +200,7 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 					return marshalErr
 				}
 				if _, err := tx.Exec(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,quota_bytes,description,aliases) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
-					ON CONFLICT(address) DO UPDATE SET domain_id=excluded.domain_id,account_id=excluded.account_id,used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,description=excluded.description,aliases=excluded.aliases`,
+					ON CONFLICT(address) DO UPDATE SET mailbox_uid=CASE WHEN mcms_managed_mailbox.account_id <> excluded.account_id THEN excluded.mailbox_uid ELSE mcms_managed_mailbox.mailbox_uid END,domain_id=excluded.domain_id,account_id=excluded.account_id,used_bytes=excluded.used_bytes,quota_bytes=excluded.quota_bytes,description=excluded.description,aliases=excluded.aliases`,
 					address, item.ID, acct.ID, acct.UsedDiskQuota, acct.QuotaBytes, acct.Description, aliasesJSON); err != nil {
 					return err
 				}
@@ -215,7 +231,7 @@ func (directory *Directory) Mailboxes(ctx context.Context, id string) ([]string,
 }
 
 func (directory *Directory) notify(ctx context.Context) error {
-	addresses, err := directory.Mailboxes(ctx, "")
+	addresses, err := directory.ListMailboxRecords(ctx)
 	if err == nil && directory.changed != nil {
 		directory.changed(addresses)
 	}
@@ -342,7 +358,7 @@ func (directory *Directory) CreateMailbox(ctx context.Context, id, local, passwo
 			return err
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,'[]'::jsonb)
-			ON CONFLICT(address) DO UPDATE SET domain_id=excluded.domain_id,account_id=excluded.account_id`, address, id, accountID)
+			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases='[]'::jsonb,description='',used_bytes=0,quota_bytes=0`, address, id, accountID)
 		return err
 	})
 	if err != nil {
@@ -365,7 +381,7 @@ func (directory *Directory) FindDomainByName(ctx context.Context, name string) (
 }
 
 func (directory *Directory) ListMailboxRecords(ctx context.Context) (map[string]MailboxRecord, error) {
-	rows, err := directory.pool.Query(ctx, `SELECT address, domain_id, account_id, used_bytes, quota_bytes, description, aliases FROM mcms_managed_mailbox`)
+	rows, err := directory.pool.Query(ctx, `SELECT address, mailbox_uid, domain_id, account_id, used_bytes, quota_bytes, description, aliases FROM mcms_managed_mailbox`)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +390,7 @@ func (directory *Directory) ListMailboxRecords(ctx context.Context) (map[string]
 	for rows.Next() {
 		var rec MailboxRecord
 		var rawAliases []byte
-		if err := rows.Scan(&rec.Address, &rec.DomainID, &rec.AccountID, &rec.UsedBytes, &rec.QuotaBytes, &rec.Description, &rawAliases); err != nil {
+		if err := rows.Scan(&rec.Address, &rec.MailboxUID, &rec.DomainID, &rec.AccountID, &rec.UsedBytes, &rec.QuotaBytes, &rec.Description, &rawAliases); err != nil {
 			return nil, err
 		}
 		rec.Aliases = []MailboxAlias{}
@@ -451,7 +467,13 @@ func (directory *Directory) resolveManagedAccount(ctx context.Context, address s
 	}
 	for _, acct := range accounts {
 		if strings.EqualFold(acct.EmailAddress, address) && acct.ID != "" {
-			_, _ = directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET account_id=$2, used_bytes=$3 WHERE address=$1`, address, acct.ID, acct.UsedDiskQuota)
+			tag, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET account_id=$2, used_bytes=$3 WHERE address=$1 AND account_id=''`, address, acct.ID, acct.UsedDiskQuota)
+			if err != nil {
+				return "", "", err
+			}
+			if tag.RowsAffected() == 0 {
+				return "", "", ErrChanged
+			}
 			return domainID, acct.ID, nil
 		}
 	}
@@ -556,8 +578,12 @@ func (directory *Directory) UpdateMailboxAliases(ctx context.Context, address st
 	if err != nil {
 		return nil, err
 	}
-	if _, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET aliases=$2::jsonb WHERE address=$1`, address, encoded); err != nil {
+	tag, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET aliases=$2::jsonb WHERE address=$1 AND account_id=$3`, address, encoded, accountID)
+	if err != nil {
 		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrChanged
 	}
 	return resolved, nil
 }

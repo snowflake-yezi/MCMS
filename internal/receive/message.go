@@ -83,13 +83,33 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 	for _, att := range msg.Attachments {
 		attachments = append(attachments, map[string]any{"id": att.BlobID, "name": att.Name, "type": att.Type, "size": att.Size})
 	}
+	emails := func(addresses []stalwart.Address) []string {
+		result := []string{}
+		for _, a := range addresses {
+			if a.Email != "" {
+				result = append(result, a.Email)
+			}
+		}
+		return result
+	}
+	mid := ""
+	if len(msg.MessageID) > 0 {
+		mid = msg.MessageID[0]
+	}
 	answer(w, 200, struct {
 		inbox.Item
+		ReplyTo     []string         `json:"replyTo"`
+		ToAddresses []string         `json:"toAddresses"`
+		Cc          []string         `json:"cc"`
+		MessageID   string           `json:"messageId"`
+		InReplyTo   []string         `json:"inReplyTo"`
+		References  []string         `json:"references"`
+		DeliveredTo []string         `json:"deliveredTo"`
 		Text        string           `json:"text"`
 		HTML        string           `json:"html,omitempty"`
 		Truncated   bool             `json:"truncated"`
 		Attachments []map[string]any `json:"attachments"`
-	}{inbox.Summarize(box, msg), msg.Text, msg.HTML, msg.BodyTruncated, attachments})
+	}{inbox.Summarize(box, msg), emails(msg.ReplyTo), emails(msg.To), emails(msg.Cc), mid, msg.InReplyTo, msg.References, msg.DeliveredTo, msg.Text, msg.HTML, msg.BodyTruncated, attachments})
 }
 func (api *API) updateMessage(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, id string) {
 	var form struct {

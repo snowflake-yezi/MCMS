@@ -186,3 +186,22 @@ func TestResponseBudgetAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestReplyHeaders(t *testing.T) {
+	client := fixtureClient(t, func(args emailGet) (*http.Response, error) {
+		for _, key := range []string{"replyTo", "messageId", "inReplyTo", "references", "header:Delivered-To:asText", "header:X-Original-To:asText"} {
+			if !slices.Contains(args.Properties, key) {
+				t.Fatal(key)
+			}
+		}
+		return emailPage(t, []map[string]any{{"id": "id", "replyTo": []map[string]string{{"email": "reply@example.org"}}, "messageId": []string{"id@example.org"}, "references": []string{"<parent@example.org>", "bad\r\nheader"}, "header:X-Original-To:asText": "Alias <alias@example.org>"}}, nil), nil
+	})
+	ms, _, err := client.Get(t.Context(), []string{"id"})
+	if err != nil || len(ms) != 1 {
+		t.Fatal(err)
+	}
+	m := ms[0]
+	if m.MessageID[0] != "<id@example.org>" || !slices.Equal(m.References, []string{"<parent@example.org>"}) || m.ReplyTo[0].Email != "reply@example.org" || m.DeliveredTo[0] != "alias@example.org" {
+		t.Fatal(m)
+	}
+}
