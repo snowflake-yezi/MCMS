@@ -50,22 +50,40 @@ it('previews an unsaved MX, switches deployment methods and rechecks the present
   const request = mockApi(url => {
     if (url.pathname.endsWith('/domains')) return { domains: [{ id: 'd', name: 'example.test', enabled: true }] }
     if (url.pathname.endsWith('/dns')) return { records: [], checks: [] }
-    if (url.pathname.endsWith('/tls')) return { mxHost: url.searchParams.get('host'), webHost: 'console.example.test',
-      status: matched ? 'ok' : 'mismatch', hostnameMatches: matched, dnsNames: [matched ? candidate : 'old.example.test'],
-      notAfter: '2030-01-01T00:00:00Z', checkedAt: '2026-01-01T00:00:00Z' }
-    return { effectiveMxHost: active, envMxHost: 'env.example.test', mxHost: '', ipMode: 'auto', effectiveAddresses: '192.0.2.25', envAddresses: '192.0.2.25' }
+    if (url.pathname.endsWith('/tls')) {
+      const mxHost = url.searchParams.get('host')
+      const healthy = mxHost === active || matched
+      return { mxHost, webHost: 'console.example.test', status: healthy ? 'ok' : 'mismatch',
+        hostnameMatches: healthy, dnsNames: [healthy ? mxHost : 'old.example.test'], daysRemaining: 42,
+        notAfter: '2030-01-01T00:00:00Z', checkedAt: '2026-01-01T00:00:00Z' }
+    }
+    return { effectiveMxHost: active, envMxHost: 'env.example.test', mxHost: active, ipMode: 'auto', effectiveAddresses: '192.0.2.25', envAddresses: '192.0.2.25' }
   })
   renderConsole(<DomainsPage username="owner" superAdmin />)
   await userEvent.click(await screen.findByRole('button', { name: /25 端口证书.*去配置/ }))
-  let modal = within(screen.getByRole('dialog'))
-  expect(await modal.findByText('实时 25 端口 STARTTLS 证书体检')).toBeVisible()
-  await userEvent.click(modal.getByRole('button', { name: '关闭弹窗' }))
-  await userEvent.click(screen.getByRole('button', { name: 'MX 与证书配置' }))
-  modal = within(screen.getByRole('dialog'))
-  await userEvent.type(modal.getByLabelText('MX 收信主机名'), candidate)
+  const modal = within(screen.getByRole('dialog'))
+  expect(await modal.findByText(/当前 MX 证书已就绪/)).toBeVisible()
+  expect(modal.getByRole('status')).toHaveTextContent(`${active}（剩余 42 天）`)
+  const toggle = modal.getByRole('button', { name: /展开配置教程/, expanded: false })
+  expect(modal.queryByText(/^certbot certonly/)).not.toBeInTheDocument()
+  await userEvent.click(toggle)
+  expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  expect(modal.getByText(/^certbot certonly/)).toBeVisible()
+  await userEvent.click(toggle)
+  await userEvent.click(modal.getByRole('button', { name: 'MX 主机与公网 IP' }))
+  const mx = modal.getByLabelText('MX 收信主机名')
+  await userEvent.clear(mx)
+  await userEvent.type(mx, candidate)
   await userEvent.click(modal.getByRole('button', { name: /MX TLS 证书配置指南/ }))
   expect(await modal.findByText('old.example.test')).toBeVisible()
   expect(modal.getByText(`缺失目标 MX：${candidate}`)).toBeVisible()
+  expect(modal.queryByText(/当前 MX 证书已就绪/)).not.toBeInTheDocument()
+  expect(modal.getByText('接新域名要重复配吗？')).toBeVisible()
+  expect(modal.getByText(/请通过 SSH/)).toBeVisible()
+  await userEvent.click(modal.getByText('常见问题与排查提示'))
+  expect(modal.getByText(/检查云服务器/)).toHaveTextContent('192.0.2.25')
+  expect(modal.getByText(/为什么申请命令里有多个 -d/)).toBeVisible()
+  expect(modal.getByText(/为什么不能从网页上传私钥/)).toBeVisible()
   expect(modal.getByText(/未保存预览/)).toBeVisible()
   expect(modal.getByText(/^certbot certonly/)).toHaveTextContent(`-d console.example.test -d env.example.test -d ${active} -d ${candidate}`)
   await userEvent.click(modal.getByRole('button', { name: /导入已有 PEM/ }))
@@ -94,4 +112,7 @@ it('renders a redacted certificate summary for a domain admin', async () => {
   expect(await modal.findByText('Test CA')).toBeVisible()
   expect(modal.queryByText('证书覆盖域名')).not.toBeInTheDocument()
   expect(modal.queryByText('主题')).not.toBeInTheDocument()
+  expect(modal.getByText('为什么要给 MX 配证书？')).toBeVisible()
+  expect(modal.queryByRole('button', { name: /展开配置教程/ })).not.toBeInTheDocument()
+  expect(modal.queryByText('分步 MX 证书配置教程')).not.toBeInTheDocument()
 })

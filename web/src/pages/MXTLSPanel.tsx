@@ -16,6 +16,16 @@ export function TLSBadge({ status, prefix, suffix }: { status?: MXTLSReport['sta
   return <Badge variant={variant} dot>{prefix}{label}{suffix}</Badge>
 }
 
+function BeginnerExplainer() {
+  return <aside aria-label="MX 证书入门" className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-400/20 dark:bg-indigo-400/5">
+    <ul className="list-disc space-y-2 pl-4 text-sm leading-relaxed text-zinc-700 marker:text-indigo-500 dark:text-zinc-300">
+      <li><strong>为什么要给 MX 配证书？</strong> 有些企业邮箱只向身份可验证的服务器投递邮件。有了可信证书，对方就能加密投递，保护验证码、正文和附件到达你服务器的这段路。</li>
+      <li><strong>接新域名要重复配吗？</strong> 不需要！只要共享收信主机显示「有效且匹配」，新域名指向它就能复用同一份证书。</li>
+      <li><strong>什么时候才需要操作？</strong> 换主机后出现「未覆盖此 MX 主机」，或证书即将过期、已过期、不受信任时，再按下方教程处理。</li>
+    </ul>
+  </aside>
+}
+
 function Step({ title, children, command }: { title: string; children?: ReactNode; command?: string }) {
   return <li className="space-y-2 border-l-2 border-indigo-500/30 pl-3">
     <div className="flex items-center justify-between gap-2"><h5 className="text-sm font-semibold">{title}</h5>{command && <CopyButton value={command} label="复制命令" />}</div>
@@ -24,12 +34,37 @@ function Step({ title, children, command }: { title: string; children?: ReactNod
   </li>
 }
 
+function Troubleshooting({ addresses }: { addresses: string }) {
+  return <details className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 dark:border-white/10 dark:bg-white/[0.03]">
+    <summary className="cursor-pointer text-sm font-semibold">常见问题与排查提示</summary>
+    <dl className="mt-3 space-y-3 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+      <div><dt className="font-semibold">Certbot 提示 Connection refused / Timeout 怎么办？</dt>
+        <dd>检查云服务器（如阿里云、腾讯云）的安全组是否放行入站 TCP 80 与 443。确认步骤 1 的 DNS A 记录（IPv6 用 AAAA）已指向 <code className="break-all">{addresses || '你的服务器公网 IP'}</code>。新记录通常需等 1–5 分钟，已有记录的缓存可能更久。</dd></div>
+      <div><dt className="font-semibold">为什么申请命令里有多个 -d 域名？</dt>
+        <dd>控制台、内部邮件服务和新 MX 共用证书文件。命令已列出配置中已知的主机名，请保留每个 -d 参数，按步骤 2 核对后完整复制执行。</dd></div>
+      <div><dt className="font-semibold">为什么不能从网页上传私钥？</dt>
+        <dd>MCMS 控制台容器以非特权账号运行，无法读取服务器 TLS 私钥。私钥只在服务器上部署，即使网页层出问题，也无法从控制台取走私钥。</dd></div>
+    </dl>
+  </details>
+}
+
+function OptionalGuide({ children }: { children: ReactNode }) {
+  const [expanded, setExpanded] = useState(false)
+  return <>
+    <Button size="sm" variant="outline" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {expanded ? '收起配置教程' : '需要更换 MX 或手动重签证书？展开配置教程'}
+    </Button>
+    {expanded && children}
+  </>
+}
+
 function SetupGuide({ report, addresses, envMxHost, activeMxHost }: { report: MXTLSReport; addresses: string; envMxHost: string; activeMxHost: string }) {
   const [method, setMethod] = useState<'certbot' | 'pem'>('certbot')
   const guide = mxTlsGuide({ mxHost: report.mxHost, webHost: report.webHost, envMxHost, activeMxHost, effectiveAddresses: addresses, certDnsNames: report.dnsNames ?? [] })
   if (!guide) return <p role="alert">请确认 MX 与 Web 主机均为有效 DNS 主机名，再生成部署命令。</p>
   return <section className="space-y-4">
     <h4 className="text-sm font-semibold">分步 MX 证书配置教程</h4>
+    <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">请通过 SSH 登录部署 MCMS 的 Linux 服务器，以 root 权限执行以下命令。点击每条命令右侧的「复制命令」，即可粘贴到服务器终端运行。</p>
     <div className="flex flex-wrap gap-2">{(['certbot', 'pem'] as const).map(id => <Button key={id} size="xs" aria-pressed={method === id} variant={method === id ? 'primary' : 'outline'} onClick={() => setMethod(id)}>{id === 'certbot' ? '方式 A · Certbot 自动续期（推荐）' : '方式 B · 导入已有 PEM 证书'}</Button>)}</div>
     {method === 'certbot' ? <ol className="space-y-4">
       <Step title="步骤 1 · 配置 DNS 解析">{guide.dns} 确保 Caddy 对命令中每个域名的 HTTP 请求均开放 /.well-known/acme-challenge/。</Step>
@@ -41,6 +76,7 @@ function SetupGuide({ report, addresses, envMxHost, activeMxHost }: { report: MX
       <Step title="步骤 2 · 安装证书并重载服务" command={guide.importPEM}>以 root 执行，确认两份文件均安装后再重启 Stalwart。</Step>
       <Step title="步骤 3 · 验收">点击「立即重新检测」，确认证书链可信且覆盖 {report.mxHost}。验收后清理临时私钥副本。</Step>
     </ol>}
+    <Troubleshooting addresses={addresses} />
   </section>
 }
 
@@ -50,17 +86,20 @@ interface PanelProps {
 }
 
 export function MXTLSPanel({ target, activeMxHost, envMxHost, report, error, busy, addresses, readOnly, recheck }: PanelProps) {
+  const healthy = !error && report?.status === 'ok'
+  const guide = !readOnly && report && <SetupGuide report={report} envMxHost={envMxHost} activeMxHost={activeMxHost} addresses={addresses} />
   return <div className="space-y-5">
+    <BeginnerExplainer />
     <section className="space-y-3 rounded-xl border border-zinc-200 p-4 text-xs dark:border-white/10">
       <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">实时 25 端口 STARTTLS 证书体检</h4><Button size="xs" variant="outline" loading={busy} onClick={recheck}>立即重新检测</Button></div>
       <div className="flex flex-wrap items-center gap-2"><span>{target !== activeMxHost ? `未保存预览（当前入口 ${activeMxHost}）` : '当前入口'}</span><code className="break-all">{target}</code><TLSBadge status={error ? 'error' : report?.status} /></div>
       {(error || report?.error) && <p role="alert" className="text-rose-600 dark:text-rose-300">{error || report?.error}</p>}
       {report && <>
         {report.notAfter && <><dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
-          <dt>签发机构</dt><dd>{report.issuer || '—'}</dd>{report.subject && <><dt>主题</dt><dd>{report.subject}</dd></>}
+          <dt>签发机构</dt><dd>{report.issuer || '—'}</dd>{!readOnly && report.subject && <><dt>主题</dt><dd>{report.subject}</dd></>}
           <dt>有效期</dt><dd>{report.notBefore && formatFullDateTime(report.notBefore)} ～ {formatFullDateTime(report.notAfter)}（剩余 {report.daysRemaining} 天）</dd>
         </dl>
-        {report.dnsNames && <div className="flex flex-wrap gap-1.5"><span>证书覆盖域名</span>{report.dnsNames.map(name => {
+        {!readOnly && report.dnsNames && <div className="flex flex-wrap gap-1.5"><span>证书覆盖域名</span>{report.dnsNames.map(name => {
           const matches = report.hostnameMatches && (name === report.mxHost || name === report.mxHost.replace(/^[^.]+\./, '*.'))
           return <Badge key={name} className="font-mono" variant={matches ? 'success' : 'neutral'}>{name}</Badge>
         })}</div>}
@@ -68,7 +107,11 @@ export function MXTLSPanel({ target, activeMxHost, envMxHost, report, error, bus
         <p className="text-zinc-500">检测时间 {formatFullDateTime(report.checkedAt)}</p>
       </>}
     </section>
-    {report && !readOnly && <SetupGuide report={report} envMxHost={envMxHost} activeMxHost={activeMxHost} addresses={addresses} />}
+    {healthy && <aside role="status" className="space-y-1 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-400/25 dark:bg-emerald-400/10 dark:text-emerald-200">
+      <h4 className="text-sm font-semibold">✅ 当前 MX 证书已就绪，无需额外操作</h4>
+      <p className="text-xs leading-relaxed">当前 25 端口证书已受公信机构信任且覆盖 <code className="break-all">{target}</code>{report.daysRemaining != null && `（剩余 ${report.daysRemaining} 天）`}，直接接入新域名即可安全收信。</p>
+    </aside>}
+    {healthy && guide ? <OptionalGuide key={target}>{guide}</OptionalGuide> : guide}
     <p className="border-t border-zinc-200 pt-3 text-xs leading-relaxed text-zinc-500 dark:border-white/10">MCMS 容器以非特权 UID 65532 运行，仅通过 STARTTLS 只读检查服务端公钥证书。私钥由宿主机部署到 /opt/mcms/shared/tls/，控制面无法读取。</p>
   </div>
 }
