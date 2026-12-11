@@ -417,7 +417,7 @@ func (api *API) adminQuarantineDelete(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请提供 1–50 封待销毁邮件")
 		return
 	}
-	deleted := 0
+	deleted, indexPending := 0, 0
 	for _, ref := range body.Items {
 		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
 			fail(w, 403, "未授权的邮箱")
@@ -434,11 +434,17 @@ func (api *API) adminQuarantineDelete(w http.ResponseWriter, r *http.Request) {
 		if err := client.Destroy(r.Context(), ref.ID, state); err != nil {
 			continue
 		}
-		_ = api.Store.DeleteMessage(r.Context(), ref.MailboxID, ref.ID)
+		api.promoteMailboxes(ref.MailboxID)
+		api.refreshUsage(ref.MailboxID)
+		if err := api.Store.DeleteMessage(r.Context(), ref.MailboxID, ref.ID); err != nil {
+			indexPending++
+			slog.Warn("quarantine delete index cleanup pending", "mailbox", ref.MailboxID, "error", err)
+			api.scheduler.PromoteNow(ref.MailboxID)
+		}
 		deleted++
 	}
-	api.audit(r, "", "admin", "quarantine.delete", "quarantine", strconv.Itoa(deleted), "永久销毁隔离区 "+strconv.Itoa(deleted)+" 封邮件", "ok", map[string]any{"requested": len(body.Items), "deleted": deleted})
-	answer(w, 200, map[string]int{"deleted": deleted})
+	api.audit(r, "", "admin", "quarantine.delete", "quarantine", strconv.Itoa(deleted), "永久销毁隔离区 "+strconv.Itoa(deleted)+" 封邮件", "ok", map[string]any{"requested": len(body.Items), "deleted": deleted, "indexPending": indexPending})
+	answer(w, 200, map[string]int{"deleted": deleted, "indexPending": indexPending})
 }
 
 func (api *API) adminListRelays(w http.ResponseWriter, r *http.Request) {

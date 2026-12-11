@@ -8,6 +8,8 @@ import (
 	"mcms/internal/domain"
 	"mcms/internal/testpg"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,7 +63,8 @@ func (source *fixtureMail) GetForIndex(_ context.Context, ids []string) ([]stalw
 	return found, missing, nil
 }
 
-func TestScopedSearchAndSyncRecovery(t *testing.T) {
+func inboxTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	dsn := os.Getenv("MCMS_TEST_POSTGRES")
 	if dsn == "" {
 		t.Skip("set MCMS_TEST_POSTGRES to an isolated PostgreSQL 17 test database")
@@ -75,12 +78,12 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer connection.Close(context.Background())
+	t.Cleanup(func() { connection.Close(context.Background()) })
 	name := pgx.Identifier{"mcms_recv_test_" + rand.Text()}.Sanitize()
 	if _, err := connection.Exec(ctx, "CREATE SCHEMA "+name); err != nil {
 		t.Fatal(err)
 	}
-	defer connection.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
+	t.Cleanup(func() { _, _ = connection.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE") })
 	if err := testpg.EnsureTrigram(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +92,13 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func TestScopedSearchAndSyncRecovery(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
 	if err := domain.Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +117,20 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	featured := source.messages["0"]
 	featured.Text = "测试退款记录 价格 15%_net! 客户"
 	source.messages[featured.ID] = featured
+	for _, budget := range []struct {
+		pages    int
+		duration time.Duration
+		position int
+	}{{1, 0, syncPageSize}, {0, time.Nanosecond, 0}} {
+		more, err := store.SyncBounded(ctx, mailbox, source, budget.pages, budget.duration)
+		if err != nil || !more {
+			t.Fatal(more, err)
+		}
+		var pos int
+		if err := pool.QueryRow(ctx, `SELECT scan_position FROM mcms_inbox_sync WHERE mailbox_id=$1`, mailbox).Scan(&pos); err != nil || pos != budget.position {
+			t.Fatal(pos, err)
+		}
+	}
 	for _, owner := range []string{mailbox, "second@example.test"} {
 		if err := store.Sync(ctx, owner, source); err != nil {
 			t.Fatal(err)
@@ -334,5 +357,174 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	}
 	if finalPage.Items[0].MailboxID != boxA || finalPage.Items[1].MailboxID != boxB || finalPage.Items[0].SyncSeq >= finalPage.Items[1].SyncSeq {
 		t.Fatalf("unexpected sync_seq order: %+v", finalPage.Items)
+	}
+}
+
+func TestIncrementalMailboxStatsAndBackfill(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	store := New(pool)
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Install the pre-stats schema, so the first migration sees real legacy rows.
+	legacy, _, ok := strings.Cut(schema, "CREATE TABLE IF NOT EXISTS mcms_mailbox_stats")
+	if !ok {
+		t.Fatal("missing migration")
+	}
+	exec(legacy)
+	exec(`INSERT INTO mcms_inbox_sync(mailbox_id) VALUES ('a'),('b')`)
+	const insert = `INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch) `
+	const values = `SELECT 'a',i::text,'','','','2025-01-01'::timestamptz+i*interval '1 hour','',i%2=0,i%3=0,false,ARRAY['inbox','junk'],'',''::tsvector,1 FROM generate_series`
+	exec(insert + values + `(1,4) i`)
+	migrate := func() {
+		t.Helper()
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrate()
+	parity := func() {
+		t.Helper()
+		ids := []string{"a", "b"}
+		rows, err := pool.Query(ctx, `SELECT mailbox_id,count(*),count(*) FILTER (WHERE unread),count(*) FILTER (WHERE starred),count(*) FILTER (WHERE 'inbox'=ANY(folder_roles)), count(*) FILTER (WHERE unread AND 'inbox'=ANY(folder_roles)),count(*) FILTER (WHERE 'archive'=ANY(folder_roles)),count(*) FILTER (WHERE 'junk'=ANY(folder_roles)),count(*) FILTER (WHERE 'trash'=ANY(folder_roles)), max(received_at) FROM mcms_inbox_message GROUP BY mailbox_id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected, err := pgx.CollectRows(rows, pgx.RowToStructByPos[MailboxStats])
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual, err := store.Stats(ctx, ids)
+		if err != nil || len(expected) != len(actual) {
+			t.Fatalf("stats %v, want %v (%v)", actual, expected, err)
+		}
+		var junk int64
+		for _, row := range expected {
+			junk += row.JunkCount
+			if !reflect.DeepEqual(row, actual[row.MailboxID]) {
+				t.Fatalf("stats %+v, want %+v", actual[row.MailboxID], row)
+			}
+		}
+		n, err := store.JunkCount(ctx, ids)
+		if n != junk || err != nil {
+			t.Fatal(n, junk, err)
+		}
+	}
+	parity()
+	// A repeat migration must skip the backfill even if stats differ.
+	exec(`UPDATE mcms_mailbox_stats SET total_count=999 WHERE mailbox_id='a'`)
+	migrate()
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT total_count FROM mcms_mailbox_stats WHERE mailbox_id='a'`).Scan(&n); err != nil || n != 999 {
+		t.Fatal("unexpected repeat backfill", n, err)
+	}
+	exec(`UPDATE mcms_mailbox_stats SET total_count=4 WHERE mailbox_id='a'`)
+	var ns string
+	if err := pool.QueryRow(ctx, `SELECT quote_ident(current_schema())`).Scan(&ns); err != nil {
+		t.Fatal(err)
+	}
+	qualified := ns + ".mcms_inbox_message"
+	exec(`BEGIN; SET LOCAL search_path = pg_catalog; ` + strings.Replace(insert, "mcms_inbox_message", qualified, 1) + values + `(5,10) i; UPDATE ` + qualified + ` SET starred=true WHERE email_id='5'; DELETE FROM ` + qualified + ` WHERE false; COMMIT`)
+	parity()
+	exec(insert + values + `(9,11) i ON CONFLICT(mailbox_id,email_id) DO UPDATE SET unread=NOT excluded.unread,starred=NOT excluded.starred,folder_roles=ARRAY['archive','trash'],received_at=excluded.received_at-interval '1 day'`)
+	parity()
+	// A delete waits on the cursor held by a sync page even before touching the message.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM mcms_inbox_sync WHERE mailbox_id='a' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	err = store.DeleteMessage(wait, "a", "1")
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("delete bypassed cursor lock: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteMessage(ctx, "a", "1"); err != nil {
+		t.Fatal(err)
+	}
+	parity()
+	exec(`DELETE FROM mcms_inbox_message WHERE email_id='11'`)
+	parity()
+	exec(`UPDATE mcms_inbox_message SET mailbox_id='b' WHERE email_id='8'`)
+	parity()
+	exec(`DELETE FROM mcms_inbox_message WHERE mailbox_id='b'`)
+	parity()
+	exec(`UPDATE mcms_inbox_message SET received_at=received_at-interval '2 days' WHERE email_id='7'`)
+	parity()
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return domain.ClearMailboxIndex(ctx, tx, []string{"a"}) }); err != nil {
+		t.Fatal(err)
+	}
+	parity()
+}
+
+func TestSearchPersistedOwnership(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','one.test',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('a@one.test','d','managed'),('unresolved@one.test','d','');
+ INSERT INTO mcms_static_mailbox(address,account_id,mailbox_uid) VALUES ('a@one.test','old','shadow'),('b@two.test','b','static-b'),('c@three.test','c','static-c');
+ INSERT INTO mcms_inbox_sync(mailbox_id) SELECT address FROM mcms_static_mailbox UNION SELECT address FROM mcms_managed_mailbox;
+ INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch) SELECT mailbox_id,'1','','','',now(),'',false,false,false,'{}','','',1 FROM mcms_inbox_sync;
+ DELETE FROM mcms_static_mailbox WHERE address='c@three.test'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uid string
+	if err := pool.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_managed_mailbox WHERE account_id='managed'`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	var unresolved string
+	if err := pool.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_managed_mailbox WHERE account_id=''`).Scan(&unresolved); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"a@one.test"}
+	stats, err := store.StatsVerified(ctx, ids, map[string]string{ids[0]: "shadow"})
+	if stats != nil || !errors.Is(err, ErrMailboxChanged) {
+		t.Fatal(stats, err)
+	}
+	for _, tc := range []struct {
+		q    Query
+		want map[string]string
+	}{
+		{Query{ScopeAll: true, ExcludedAddresses: []string{"a@one.test"}}, map[string]string{"b@two.test": "static-b"}},
+		{Query{ScopeDomains: []string{"one.test"}, ExcludedAddresses: []string{"a@one.test"}}, map[string]string{}},
+		{Query{MailboxIDs: []string{"a@one.test"}, Owners: map[string]string{"a@one.test": uid}, ExcludedAddresses: []string{"a@one.test"}}, map[string]string{}},
+		{Query{ScopeAll: true}, map[string]string{"a@one.test": uid, "b@two.test": "static-b"}},
+		{Query{ScopeDomains: []string{"one.test"}}, map[string]string{"a@one.test": uid}},
+		{Query{MailboxIDs: []string{"unresolved@one.test"}, Owners: map[string]string{"unresolved@one.test": unresolved}}, map[string]string{}},
+		{Query{MailboxIDs: []string{"unresolved@one.test"}}, map[string]string{}},
+		{Query{ScopeDomains: []string{"three.test"}}, map[string]string{}},
+		{Query{ScopeDomains: []string{"two.test"}, MailboxIDs: []string{"a@one.test"}}, map[string]string{"a@one.test": uid, "b@two.test": "static-b"}},
+	} {
+		tc.q.Folder = "all"
+		res, err := store.Search(ctx, tc.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, item := range res.Items {
+			got[item.MailboxID] = item.MailboxUID
+		}
+		if !reflect.DeepEqual(got, tc.want) || len(res.Items) != len(tc.want) {
+			t.Fatalf("search %+v: %+v", tc.q, res)
+		}
 	}
 }

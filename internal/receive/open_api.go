@@ -306,6 +306,8 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		DomainID             string              `json:"domainId"`
 		LocalPart            string              `json:"localPart"`
 		Password             string              `json:"password"`
+		QuotaBytes           *int64              `json:"quotaBytes"`
+		Description          string              `json:"description"`
 		AutoGeneratePassword bool                `json:"autoGeneratePassword"`
 		Aliases              []domain.AliasInput `json:"aliases"`
 	}
@@ -362,11 +364,16 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	var respBody map[string]any
 	var receipt json.RawMessage
 	beforeCommit := func(ctx context.Context, tx pgx.Tx, address string, aliases []domain.MailboxAlias) error {
+		var quota int64
+		var desc string
+		if err := tx.QueryRow(ctx, `SELECT quota_bytes,description FROM mcms_managed_mailbox WHERE address=$1`, address).Scan(&quota, &desc); err != nil {
+			return err
+		}
 		respBody = map[string]any{
 			"mailbox": map[string]any{
 				"id":      address,
 				"address": address,
-				"domain":  target.Name,
+				"domain":  target.Name, "quotaBytes": quota, "description": desc,
 				"aliases": aliases,
 			},
 		}
@@ -396,14 +403,14 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		receipt, err = integration.CompleteIdempotencyTx(ctx, tx, claim.keyID, claim.idemKey, claim.lease, 201, raw)
 		return err
 	}
-	address, _, err := api.Directory.CreateMailboxScoped(r.Context(), target.ID, input.LocalPart, password, input.Aliases, key.AllowsDomain, beforeCommit)
+	rec, err := api.Directory.CreateMailboxWithOptions(r.Context(), target.ID, input.LocalPart, password, domain.CreateMailboxOptions{QuotaBytes: input.QuotaBytes, Description: input.Description}, input.Aliases, key.AllowsDomain, beforeCommit)
 	if err != nil {
 		audit.markPartial(err)
 		status, msg := directoryFailure(err)
 		claim.respond(w, r, status, map[string]string{"error": msg}, status < 500 || errors.Is(err, domain.ErrCreateNotApplied))
 		return
 	}
-	audit.id = address
+	audit.id = rec.Address
 
 	if generated {
 		respBody["password"] = password

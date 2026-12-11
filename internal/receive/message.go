@@ -59,6 +59,7 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "邮箱身份已变更")
 		return
 	}
+	api.promoteMailboxes(box)
 	messages, _, err := client.Get(r.Context(), []string{id})
 	if err != nil {
 		fail(w, 502, "暂时无法读取邮件")
@@ -281,6 +282,7 @@ func (api *API) applyBulkItem(ctx context.Context, item bulkItem, folder string,
 	if client == nil {
 		return bulkResult{item, "failed", "邮箱身份已变更"}
 	}
+	api.promoteMailboxes(item.MailboxID)
 	if folder != "" {
 		id, err := client.EnsureFolder(ctx, folder)
 		if err != nil {

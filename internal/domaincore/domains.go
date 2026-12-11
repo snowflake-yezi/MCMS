@@ -421,3 +421,19 @@ func (client *Client) DeleteDomain(ctx context.Context, id string) error {
 	}
 	return client.destroy(ctx, "Domain", id)
 }
+
+func (client *Client) GetAccountUsage(ctx context.Context, accountID string) (int64, int64, error) {
+	type usage struct {
+		ID     string           `json:"id"`
+		Used   int64            `json:"usedDiskQuota"`
+		Quotas map[string]int64 `json:"quotas"`
+	}
+	rows, _, err := getManyWithState[usage](ctx, client, "Account", []string{accountID}, []string{"id", "usedDiskQuota", "quotas"})
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(rows) != 1 || rows[0].ID != accountID {
+		return 0, 0, ErrNotFound
+	}
+	return rows[0].Used, rows[0].Quotas["maxDiskQuota"], nil
+}

@@ -271,11 +271,18 @@ func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mail
 }
 
 func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) error {
+	_, err := store.SyncBounded(ctx, mailboxID, source, 0, 0)
+	return err
+}
+
+// SyncBounded yields at a committed page boundary when either budget is exhausted.
+func (store *Store) SyncBounded(ctx context.Context, mailboxID string, source Source, maxPages int, maxDuration time.Duration) (bool, error) {
+	start := time.Now()
 	folderSet, err := folderRoles(ctx, source)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for ctx.Err() == nil {
+	for page := 1; ctx.Err() == nil; page++ {
 		pageCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var more, changed bool
 		var mailboxUID string
@@ -321,10 +328,13 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 			}
 		}
 		if err != nil || !more {
-			return err
+			return false, err
+		}
+		if (maxPages > 0 && page >= maxPages) || (maxDuration > 0 && time.Since(start) >= maxDuration) {
+			return true, nil
 		}
 	}
-	return ctx.Err()
+	return false, ctx.Err()
 }
 
 func (store *Store) Refresh(ctx context.Context, mailboxID string, source Source, id string) error {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,6 +38,12 @@ func Migrate(ctx context.Context, db interface {
 		return err
 	})
 }
+
+const MaxQuotaBytes int64 = 10 << 40
+
+var ErrInvalidQuota = errors.New("邮箱默认配额无效，请输入 0（不限制）到 10 TB 之间的数值")
+
+func invalidQuota(q *int64) bool { return q != nil && (*q < 0 || *q > MaxQuotaBytes) }
 
 var ErrForbiddenDomain = errors.New("此 API 密钥未授权操作该别名域名")
 
@@ -85,14 +92,16 @@ type MailboxRecord struct {
 }
 
 type Entry struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	Enabled      bool       `json:"enabled"`
-	CatchAll     string     `json:"catchAll"`
-	DKIMCount    int        `json:"dkimCount"`
-	MailboxCount int        `json:"mailboxCount"`
-	CheckedAt    *time.Time `json:"checkedAt,omitempty"`
-	Health       string     `json:"health"`
+	ID                         string     `json:"id"`
+	Name                       string     `json:"name"`
+	Enabled                    bool       `json:"enabled"`
+	CatchAll                   string     `json:"catchAll"`
+	DKIMCount                  int        `json:"dkimCount"`
+	MailboxCount               int        `json:"mailboxCount"`
+	CheckedAt                  *time.Time `json:"checkedAt,omitempty"`
+	Health                     string     `json:"health"`
+	DefaultQuotaBytes          *int64     `json:"defaultQuotaBytes"`
+	EffectiveDefaultQuotaBytes int64      `json:"effectiveDefaultQuotaBytes"`
 }
 
 type DNSView struct {
@@ -110,6 +119,13 @@ type Directory struct {
 	effective     IngressSettings
 	excluded      map[string]bool
 	changed       func(map[string]MailboxRecord)
+	usageMu       sync.Mutex
+	usageNext     map[string]time.Time
+	usagePrune    time.Time
+	usageDirty    map[string]struct{}
+	usageRetry    *time.Timer
+	usageCooldown time.Duration
+	usageActive   map[string]bool // at most two upstream requests, one per address
 	write         sync.Mutex
 }
 
@@ -125,6 +141,10 @@ func NewDirectory(ctx context.Context, pool *pgxpool.Pool, core *domaincore.Clie
 		return nil, err
 	}
 	return directory, directory.notify(ctx)
+}
+
+func (directory *Directory) ExcludedAddresses() []string {
+	return slices.Sorted(maps.Keys(directory.excluded))
 }
 
 func (directory *Directory) persist(ctx context.Context, tx pgx.Tx, item domaincore.Domain, startedAt *time.Time) error {
@@ -194,7 +214,9 @@ func (directory *Directory) Reconcile(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `LOCK TABLE mcms_managed_mailbox IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT address FROM mcms_managed_mailbox WHERE account_id IS DISTINCT FROM ($1::jsonb ->> address)`, present)
+		rows, err := tx.Query(ctx, `SELECT address FROM mcms_managed_mailbox WHERE account_id IS DISTINCT FROM ($1::jsonb ->> address)
+ UNION ALL SELECT addr FROM jsonb_object_keys($1::jsonb) AS addr
+ WHERE NOT EXISTS (SELECT FROM mcms_managed_mailbox m WHERE m.address=addr)`, present)
 		if err != nil {
 			return err
 		}
@@ -288,8 +310,8 @@ func (directory *Directory) MXHost() string {
 	return directory.effective.EffectiveMXHost
 }
 
-const entrySelect = `SELECT d.id, d.name, d.enabled, d.catch_all, d.dkim_count, COALESCE(m.cnt, 0)::int, d.checked_at, d.health
-	FROM mcms_managed_domain d
+const entrySelect = `SELECT d.id, d.name, d.enabled, d.catch_all, d.dkim_count, COALESCE(m.cnt, 0)::int, d.checked_at, d.health, d.default_quota_bytes, coalesce(d.default_quota_bytes,s.default_quota_bytes,0)
+	FROM mcms_managed_domain d LEFT JOIN mcms_ingress_settings s ON s.id=1
 	LEFT JOIN (SELECT domain_id, COUNT(*) AS cnt FROM mcms_managed_mailbox GROUP BY domain_id) m ON m.domain_id = d.id`
 
 func (directory *Directory) List(ctx context.Context) ([]Entry, error) {
@@ -323,7 +345,7 @@ func listEntries(ctx context.Context, q interface {
 
 func (directory *Directory) Entry(ctx context.Context, id string) (Entry, error) {
 	var item Entry
-	err := directory.pool.QueryRow(ctx, entrySelect+` WHERE d.id=$1`, id).Scan(&item.ID, &item.Name, &item.Enabled, &item.CatchAll, &item.DKIMCount, &item.MailboxCount, &item.CheckedAt, &item.Health)
+	err := directory.pool.QueryRow(ctx, entrySelect+` WHERE d.id=$1`, id).Scan(&item.ID, &item.Name, &item.Enabled, &item.CatchAll, &item.DKIMCount, &item.MailboxCount, &item.CheckedAt, &item.Health, &item.DefaultQuotaBytes, &item.EffectiveDefaultQuotaBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return item, domaincore.ErrNotFound
 	}
@@ -404,52 +426,84 @@ func (directory *Directory) CreateMailbox(ctx context.Context, id, local, passwo
 }
 
 func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, password string, inputs []AliasInput, allow func(string) bool, beforeCommit func(context.Context, pgx.Tx, string, []MailboxAlias) error) (string, []MailboxAlias, error) {
+	rec, err := directory.CreateMailboxWithOptions(ctx, id, local, password, CreateMailboxOptions{}, inputs, allow, beforeCommit)
+	return rec.Address, rec.Aliases, err
+}
+
+type CreateMailboxOptions struct {
+	QuotaBytes  *int64
+	Description string
+}
+
+func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, local, password string, opts CreateMailboxOptions, inputs []AliasInput, allow func(string) bool, beforeCommit func(context.Context, pgx.Tx, string, []MailboxAlias) error) (MailboxRecord, error) {
 	local = strings.ToLower(strings.TrimSpace(local))
 	if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
-		return "", nil, ErrMailbox
+		return MailboxRecord{}, ErrMailbox
 	}
 	length := utf8.RuneCountInString(password)
 	if length < 12 || length > 128 || strings.ContainsAny(password, "\r\n\x00") {
-		return "", nil, ErrPassword
+		return MailboxRecord{}, ErrPassword
 	}
 	directory.write.Lock()
 	defer directory.write.Unlock()
 	item, err := directory.Entry(ctx, id)
 	if err != nil {
-		return "", nil, errors.Join(ErrCreateNotApplied, err)
+		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
 	if !item.Enabled {
-		return "", nil, ErrDisabled
+		return MailboxRecord{}, ErrDisabled
 	}
 	address := local + "@" + item.Name
 	if directory.excluded[address] {
-		return "", nil, domaincore.ErrConflict
+		return MailboxRecord{}, domaincore.ErrConflict
 	}
 	if allow != nil && !allow(item.Name) {
-		return "", nil, ErrForbiddenDomain
+		return MailboxRecord{}, ErrForbiddenDomain
 	}
 	aliases, err := directory.validateAliases(ctx, address, id, inputs, nil, allow)
 	if err != nil {
-		return "", nil, errors.Join(ErrCreateNotApplied, err)
+		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
 	encoded, err := json.Marshal(aliases)
 	if err != nil {
-		return "", nil, errors.Join(ErrCreateNotApplied, err)
+		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
+	quota := item.EffectiveDefaultQuotaBytes
+	if opts.QuotaBytes != nil {
+		if invalidQuota(opts.QuotaBytes) {
+			return MailboxRecord{}, ErrInvalidQuota
+		}
+		quota = *opts.QuotaBytes
+	}
+	desc := []rune(strings.TrimSpace(opts.Description))
+	desc = desc[:min(len(desc), 120)]
+	rec := MailboxRecord{Address: address, DomainID: id, Aliases: aliases, QuotaBytes: quota, Description: string(desc)}
 	accountID, err := directory.core.CreateMailbox(ctx, id, local, password)
 	if err != nil {
-		return "", nil, err
+		return MailboxRecord{}, err
 	}
-	if len(aliases) > 0 {
-		err = directory.setAliases(ctx, accountID, aliases)
-		if err != nil {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
-				return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
-			}
-			return "", nil, fmt.Errorf("%w: assign mailbox aliases: %w", ErrCreateNotApplied, err)
+	rec.AccountID = accountID
+	if quota > 0 || rec.Description != "" {
+		var q *int64
+		var d *string
+		if quota > 0 {
+			q = &quota
 		}
+		if rec.Description != "" {
+			d = &rec.Description
+		}
+		err = directory.core.UpdateMailboxSettings(ctx, accountID, q, d)
+	}
+	if err == nil && len(aliases) > 0 {
+		err = directory.setAliases(ctx, accountID, aliases)
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
+			return MailboxRecord{}, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
+		}
+		return MailboxRecord{}, fmt.Errorf("%w: configure mailbox: %w", ErrCreateNotApplied, err)
 	}
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelSave()
@@ -459,8 +513,8 @@ func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, 
 		if err := ClearMailboxIndex(saveCtx, tx, []string{address}); err != nil {
 			return err
 		}
-		err := tx.QueryRow(saveCtx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases) VALUES($1,$2,$3,0,$4::jsonb)
-			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases=excluded.aliases,description='',used_bytes=0,quota_bytes=0 RETURNING pg_current_xact_id()::text`, address, id, accountID, encoded).Scan(&xid)
+		err := tx.QueryRow(saveCtx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,aliases,quota_bytes,description) VALUES($1,$2,$3,0,$4::jsonb,$5,$6)
+			ON CONFLICT(address) DO UPDATE SET mailbox_uid=excluded.mailbox_uid,domain_id=excluded.domain_id,account_id=excluded.account_id,aliases=excluded.aliases,description=excluded.description,used_bytes=0,quota_bytes=excluded.quota_bytes RETURNING pg_current_xact_id()::text, mailbox_uid, cred_version`, address, id, accountID, encoded, quota, rec.Description).Scan(&xid, &rec.MailboxUID, &rec.CredVersion)
 		if err == nil && beforeCommit != nil {
 			err = beforeCommit(saveCtx, tx, address, aliases)
 		}
@@ -476,24 +530,24 @@ func (directory *Directory) CreateMailboxScoped(ctx context.Context, id, local, 
 			var state string
 			checkErr := directory.pool.QueryRow(cleanup, `SELECT pg_xact_status($1::xid8)`, xid).Scan(&state)
 			if checkErr != nil || state == "in progress" {
-				return "", nil, errors.Join(ErrPartialMutation, err, checkErr)
+				return MailboxRecord{}, errors.Join(ErrPartialMutation, err, checkErr)
 			}
 			if state == "committed" {
 				if notifyErr := directory.notify(cleanup); notifyErr != nil {
 					slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
 				}
-				return address, aliases, nil
+				return rec, nil
 			}
 		}
 		if rollback := directory.core.DeleteMailbox(cleanup, accountID); rollback != nil {
-			return "", nil, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
+			return MailboxRecord{}, fmt.Errorf("%w: %v", ErrAliasRollback, rollback)
 		}
-		return "", nil, errors.Join(ErrCreateNotApplied, err)
+		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
 	if notifyErr := directory.notify(saveCtx); notifyErr != nil {
 		slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
 	}
-	return address, aliases, nil
+	return rec, nil
 }
 
 func (directory *Directory) FindDomainByName(ctx context.Context, name string) (Entry, error) {
@@ -502,7 +556,7 @@ func (directory *Directory) FindDomainByName(ctx context.Context, name string) (
 		return Entry{}, err
 	}
 	var item Entry
-	err = directory.pool.QueryRow(ctx, entrySelect+` WHERE d.name=$1`, normalized).Scan(&item.ID, &item.Name, &item.Enabled, &item.CatchAll, &item.DKIMCount, &item.MailboxCount, &item.CheckedAt, &item.Health)
+	err = directory.pool.QueryRow(ctx, entrySelect+` WHERE d.name=$1`, normalized).Scan(&item.ID, &item.Name, &item.Enabled, &item.CatchAll, &item.DKIMCount, &item.MailboxCount, &item.CheckedAt, &item.Health, &item.DefaultQuotaBytes, &item.EffectiveDefaultQuotaBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return item, domaincore.ErrNotFound
 	}
@@ -533,8 +587,8 @@ func (directory *Directory) ListMailboxRecords(ctx context.Context) (map[string]
 
 func (directory *Directory) UpdateMailboxSettings(ctx context.Context, address string, quotaBytes *int64, description *string) (MailboxRecord, error) {
 	address = strings.ToLower(strings.TrimSpace(address))
-	if quotaBytes != nil && *quotaBytes < 0 {
-		return MailboxRecord{}, errors.New("配额不能为负数")
+	if invalidQuota(quotaBytes) {
+		return MailboxRecord{}, ErrInvalidQuota
 	}
 	var cleanDesc *string
 	if description != nil {
@@ -977,7 +1031,14 @@ func ClearMailboxIndex(ctx context.Context, tx pgx.Tx, addresses []string) error
 	if len(addresses) == 0 {
 		return nil
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM mcms_inbox_sync WHERE mailbox_id=ANY($1::text[]) FOR UPDATE`, addresses); err != nil {
+	addresses = slices.Clone(addresses)
+	slices.Sort(addresses)
+	addresses = slices.Compact(addresses)
+	// Establish a lockable cursor even if the predecessor's first sync is just starting.
+	if _, err := tx.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) SELECT addr FROM unnest($1::text[]) addr ORDER BY addr ON CONFLICT DO NOTHING`, addresses); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM mcms_inbox_sync WHERE mailbox_id=ANY($1::text[]) ORDER BY mailbox_id FOR UPDATE`, addresses); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=ANY($1::text[])`, addresses); err != nil {
@@ -1047,5 +1108,136 @@ func (directory *Directory) DeleteDomain(ctx context.Context, id string) error {
 		return err
 	}
 	_, err = directory.pool.Exec(ctx, `DELETE FROM mcms_managed_domain WHERE id=$1`, id)
+	return err
+}
+
+func (d *Directory) DefaultQuotaBytes(ctx context.Context) (int64, error) {
+	var q int64
+	err := d.pool.QueryRow(ctx, `SELECT default_quota_bytes FROM mcms_ingress_settings WHERE id=1`).Scan(&q)
+	return q, err
+}
+func (d *Directory) UpdateDefaultQuotaBytes(ctx context.Context, q int64) (int64, error) {
+	if invalidQuota(&q) {
+		return 0, ErrInvalidQuota
+	}
+	err := d.pool.QueryRow(ctx, `UPDATE mcms_ingress_settings SET default_quota_bytes=$1, updated_at=now() WHERE id=1 RETURNING default_quota_bytes`, q).Scan(&q)
+	return q, err
+}
+func (d *Directory) UpdateDefaultQuota(ctx context.Context, id string, q *int64) (Entry, error) {
+	if invalidQuota(q) {
+		return Entry{}, ErrInvalidQuota
+	}
+	_, err := d.pool.Exec(ctx, `UPDATE mcms_managed_domain SET default_quota_bytes=$2 WHERE id=$1`, id, q)
+	if err != nil {
+		return Entry{}, err
+	}
+	return d.Entry(ctx, id)
+}
+
+// Admission never waits for another upstream request. Only admitted refreshes enter cooldown.
+func (d *Directory) beginUsage(address string) bool {
+	d.usageMu.Lock()
+	defer d.usageMu.Unlock()
+	return d.beginUsageLocked(address)
+}
+
+func (d *Directory) beginUsageLocked(address string) bool {
+	if d.usageActive == nil {
+		d.usageActive = make(map[string]bool)
+		d.usageNext = map[string]time.Time{}
+	}
+	now := time.Now()
+	cooldown := d.usageCooldown
+	if cooldown <= 0 {
+		cooldown = time.Minute
+	}
+	if !now.Before(d.usagePrune) {
+		maps.DeleteFunc(d.usageNext, func(_ string, t time.Time) bool { return !now.Before(t) })
+		d.usagePrune = now.Add(cooldown)
+	}
+	if d.usageActive[address] || len(d.usageActive) >= 2 || now.Before(d.usageNext[address]) {
+		return false
+	}
+	d.usageActive[address] = true
+	d.usageNext[address] = now.Add(cooldown)
+	return true
+}
+func (d *Directory) RefreshMailboxUsage(ctx context.Context, address string) error {
+	if !d.beginUsage(address) {
+		return nil
+	}
+	return d.refreshAdmittedUsage(ctx, address)
+}
+
+// QueueMailboxUsage coalesces changes during cooldown or saturation. One timer
+// services the bounded retry set, and only admitted requests start a worker.
+func (d *Directory) QueueMailboxUsage(ctx context.Context, address string) {
+	d.usageMu.Lock()
+	defer d.usageMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if d.beginUsageLocked(address) {
+		delete(d.usageDirty, address)
+		go d.runUsage(ctx, address)
+		return
+	}
+	if d.usageDirty == nil {
+		d.usageDirty = make(map[string]struct{})
+	}
+	if len(d.usageDirty) < 4096 {
+		d.usageDirty[address] = struct{}{}
+	}
+	d.retryUsageLocked(ctx)
+}
+func (d *Directory) retryUsageLocked(ctx context.Context) {
+	if len(d.usageDirty) == 0 || d.usageRetry != nil {
+		return
+	}
+	d.usageRetry = time.AfterFunc(time.Second, func() {
+		d.usageMu.Lock()
+		defer d.usageMu.Unlock()
+		d.usageRetry = nil
+		if ctx.Err() != nil {
+			clear(d.usageDirty)
+			return
+		}
+		for address := range d.usageDirty {
+			if len(d.usageActive) >= 2 {
+				break
+			}
+			if d.beginUsageLocked(address) {
+				delete(d.usageDirty, address)
+				go d.runUsage(ctx, address)
+			}
+		}
+		d.retryUsageLocked(ctx)
+	})
+}
+func (d *Directory) runUsage(ctx context.Context, address string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := d.refreshAdmittedUsage(ctx, address); err != nil && ctx.Err() == nil {
+		slog.Warn("refresh mailbox usage", "mailbox", address, "error", err)
+	}
+}
+func (d *Directory) refreshAdmittedUsage(ctx context.Context, address string) error {
+	defer func() { d.usageMu.Lock(); delete(d.usageActive, address); d.usageMu.Unlock() }()
+	var account, uid string
+	err := d.pool.QueryRow(ctx, `SELECT account_id,mailbox_uid FROM mcms_managed_mailbox WHERE address=$1`, address).Scan(&account, &uid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if account == "" {
+		return nil
+	}
+	used, _, err := d.core.GetAccountUsage(ctx, account)
+	if err != nil {
+		return err
+	}
+	_, err = d.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET used_bytes=$2 WHERE address=$1 AND account_id=$3 AND mailbox_uid=$4`, address, used, account, uid)
 	return err
 }

@@ -2,12 +2,12 @@ package receive
 
 import (
 	"context"
-	"log/slog"
 	"maps"
-	"mcms/internal/inbox"
 	"net/http"
 	"sync"
 	"time"
+
+	"mcms/internal/inbox"
 )
 
 type syncLimiter struct {
@@ -33,12 +33,15 @@ func (l *syncLimiter) allow(principal string) bool {
 type syncCoordinator struct {
 	mu       sync.Mutex
 	inFlight map[[2]string]*syncJob
-	slots    chan struct{}
+	workers  int
+	queue    []func()
 }
 
 type syncJob struct {
-	done chan struct{}
-	err  error // readable after done closes
+	done     chan struct{}
+	err      error // results readable after done closes
+	more     bool
+	deferred bool
 }
 
 // Pollers and HTTP waiters share the same result and the mailbox worker lifetime.
@@ -47,7 +50,7 @@ func (api *API) scheduleSync(addr, uid string) *syncJob {
 	entry := api.Clients[addr]
 	api.boxesMutex.RUnlock()
 	if uid == "" || entry.uid != uid || entry.client == nil {
-		job := &syncJob{make(chan struct{}), inbox.ErrMailboxChanged}
+		job := &syncJob{done: make(chan struct{}), err: inbox.ErrMailboxChanged}
 		close(job.done)
 		return job
 	}
@@ -64,54 +67,50 @@ func (api *API) scheduleSync(addr, uid string) *syncJob {
 	}
 	if c.inFlight == nil {
 		c.inFlight = make(map[[2]string]*syncJob)
-		c.slots = make(chan struct{}, 4)
 	}
 	job := &syncJob{done: make(chan struct{})}
+	if len(c.queue) >= 64 {
+		job.deferred = true
+		job.more = true
+		close(job.done)
+		return job
+	}
 	c.inFlight[key] = job
-	go func() {
+	run := func() {
 		defer func() {
 			c.mu.Lock()
 			delete(c.inFlight, key)
 			close(job.done)
 			c.mu.Unlock()
 		}()
-		select {
-		case c.slots <- struct{}{}:
-			defer func() { <-c.slots }()
-		case <-ctx.Done():
-			job.err = ctx.Err()
-			return
-		}
 		if api.clientForUID(addr, uid) != entry.client {
 			job.err = inbox.ErrMailboxChanged
 			return
 		}
-		job.err = api.Store.Sync(ctx, addr, entry.client)
-	}()
+		job.more, job.err = api.Store.SyncBounded(ctx, addr, entry.client, 4, 15*time.Second)
+	}
+	if c.workers < 8 {
+		c.workers++
+		go c.work(run)
+	} else {
+		c.queue = append(c.queue, run)
+	}
 	return job
 }
 
-func (api *API) pollMailbox(ctx context.Context, addr, uid string) {
-	const interval = 2 * time.Second
-	delay := interval
-	for ctx.Err() == nil {
-		job := api.scheduleSync(addr, uid)
-		select {
-		case <-ctx.Done():
+func (c *syncCoordinator) work(run func()) {
+	for {
+		run()
+		c.mu.Lock()
+		if len(c.queue) == 0 {
+			c.workers--
+			c.mu.Unlock()
 			return
-		case <-job.done:
 		}
-		if job.err != nil && ctx.Err() == nil {
-			slog.Warn("mailbox sync will retry", "mailbox", addr, "error", job.err)
-			delay = min(delay*2, 2*time.Minute)
-		} else {
-			delay = interval
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
+		run = c.queue[0]
+		c.queue[0] = nil
+		c.queue = c.queue[1:]
+		c.mu.Unlock()
 	}
 }
 
@@ -147,32 +146,54 @@ func (api *API) syncMailboxes(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
+	total := len(ids)
+	deferred := max(0, total-64)
+	selected := ids
+	if deferred > 0 {
+		selected = api.scheduler.priority(ids, 64)
+	}
+	api.promoteMailboxes(ids...)
+	ids = selected
 	jobs := make([]*syncJob, 0, len(ids))
 	for _, id := range ids {
 		jobs = append(jobs, api.scheduleSync(id, scope.owners[id]))
 	}
 	synced, timedOut := 0, 0
-	for _, job := range jobs {
-		select {
-		case <-job.done:
-		case <-ctx.Done():
-		}
-		select {
-		case <-job.done:
-			if job.err == nil {
-				synced++
+	for i, job := range jobs {
+		for {
+			select {
+			case <-job.done:
+			case <-ctx.Done():
 			}
-		default:
-			timedOut++
+			select {
+			case <-job.done:
+				if job.deferred {
+					deferred++
+				} else if job.err == nil && job.more {
+					if ctx.Err() != nil {
+						timedOut++
+					} else {
+						job = api.scheduleSync(ids[i], scope.owners[ids[i]])
+						continue
+					}
+				} else if job.err == nil {
+					synced++
+				}
+			default:
+				timedOut++
+			}
+			break
 		}
 	}
-	total := len(jobs)
-	failed := total - synced
-	result := map[string]any{"ok": failed == 0, "partial": synced > 0 && failed > 0, "synced": synced, "failed": failed, "timedOut": timedOut, "total": total}
+	failed := total - deferred - synced
+	result := map[string]any{"ok": failed == 0 && deferred == 0, "partial": deferred > 0 || synced > 0 && failed > 0, "synced": synced, "failed": failed, "timedOut": timedOut, "total": total}
+	if deferred > 0 {
+		result["deferred"] = deferred
+	}
 	status := http.StatusOK
-	if failed > 0 && synced == 0 {
+	if synced == 0 && (failed > 0 || deferred > 0) {
 		status = http.StatusBadGateway
-		if timedOut == total {
+		if timedOut+deferred == total {
 			status = http.StatusServiceUnavailable
 		}
 		result["error"] = "暂时无法同步邮箱，请稍后重试"

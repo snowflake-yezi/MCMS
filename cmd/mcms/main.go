@@ -194,10 +194,16 @@ func run() error {
 		if err != nil {
 			return errors.New("invalid MCMS_MX_HOST")
 		}
-		receiver.Directory, err = domain.NewDirectory(ctx, pool, core, mx, os.Getenv("MCMS_MX_ADDRESSES"), service.Username, service.ExcludedMailboxes, receiver.ManagedClients(ctx, service.Username, service.Password))
+		// Publish the directory before the first background sync can emit changes.
+		var initial map[string]domain.MailboxRecord
+		onChanged := func(records map[string]domain.MailboxRecord) { initial = records }
+		receiver.Directory, err = domain.NewDirectory(ctx, pool, core, mx, os.Getenv("MCMS_MX_ADDRESSES"), service.Username, service.ExcludedMailboxes, func(records map[string]domain.MailboxRecord) { onChanged(records) })
 		if err != nil {
 			return err
 		}
+		onChanged = receiver.ManagedClients(ctx, service.Username, service.Password)
+		onChanged(initial)
+		initial = nil
 		if os.Getenv("MCMS_AUTO_DETECT_PUBLIC_IP") == "true" {
 			go func() {
 				bg, cancel := context.WithTimeout(ctx, 10*time.Second)

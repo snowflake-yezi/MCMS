@@ -67,6 +67,8 @@ func (api *API) PublishMailboxChange(mailboxID, mailboxUID string, created []inb
 	if current != mailboxUID {
 		return
 	}
+	api.promoteMailboxes(mailboxID)
+	api.refreshUsage(mailboxID)
 	change := mailChange{MailboxID: mailboxID, mailboxUID: mailboxUID, CreatedCount: len(created), Folders: []string{}}
 	for _, event := range created {
 		for _, role := range event.Item.FolderRoles {
@@ -143,6 +145,9 @@ func (api *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer api.events.unsubscribe(sub)
+	if len(scope.owners) <= 8 {
+		api.promoteMailboxes(slices.Collect(maps.Keys(scope.owners))...)
+	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -183,4 +188,11 @@ func (api *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (api *API) refreshUsage(addr string) {
+	if api.Directory == nil {
+		return
+	}
+	api.Directory.QueueMailboxUsage(api.serverContext(), addr)
 }

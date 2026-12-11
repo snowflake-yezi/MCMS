@@ -182,9 +182,12 @@ func TestBulkContinuesDuringStaticProbe(t *testing.T) {
 		t.Fatal("first mutation timed out")
 	}
 	stallProbe.Store(true)
-	probeDone := make(chan struct{})
-	go func() { defer close(probeDone); api.refreshStatic(ctx) }()
-	defer func() { close(release); <-probeDone }()
+	api.scheduler.SetMailboxes(map[string]string{box: uid})
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	defer stopProbe()
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- api.refreshStatic(probeCtx) }()
+	defer close(release)
 	select {
 	case <-done:
 		var result struct{ AppliedCount int }
@@ -194,10 +197,18 @@ func TestBulkContinuesDuringStaticProbe(t *testing.T) {
 	case <-time.After(api.BulkTimeout):
 		t.Fatal("static probe blocked bulk client lookup")
 	}
+	stopProbe()
+	if err := <-probeDone; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if api.clientForUID(box, uid) != pinned || api.scheduler.Snapshot().Active != 1 {
+		t.Fatal("canceled probe evicted healthy mailbox")
+	}
 }
 
 func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 	var folderCalls, reads int
+	var quarantined atomic.Bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
 			fmt.Fprint(w, `{"apiUrl":"/api","downloadUrl":"/{accountId}/{blobId}","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct"}}`)
@@ -216,7 +227,16 @@ func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 			fmt.Fprint(w, `{"methodResponses":[["Mailbox/get",{"accountId":"acct","list":[{"id":"J","role":"junk"}]},"mcms"]]}`)
 		case "Email/get":
 			reads++
+			if quarantined.Load() {
+				fmt.Fprint(w, `{"methodResponses":[["Email/get",{"accountId":"acct","state":"s1","list":[{"id":"junk","mailboxIds":{"J":true}}]},"mcms"]]}`)
+				return
+			}
 			fmt.Fprint(w, `{"methodResponses":[["Email/get",{"accountId":"acct","state":"s1","list":[{"id":"normal","mailboxIds":{"I":true}}]},"mcms"]]}`)
+		case "Email/set":
+			if !quarantined.Load() {
+				t.Error("mutated ordinary message")
+			}
+			fmt.Fprint(w, `{"methodResponses":[["Email/set",{"accountId":"acct","destroyed":["junk"]},"mcms"]]}`)
 		default:
 			t.Errorf("unexpected mutation %s", method)
 		}
@@ -244,4 +264,16 @@ func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 	if folderCalls != 2 || reads != 4 {
 		t.Fatalf("folder/message lookups %d/%d", folderCalls, reads)
 	}
+	t.Run("index cleanup pending", func(t *testing.T) {
+		api.Store = inbox.New(openAPITestDB(t)) // Unmigrated index simulates a local failure after Email/set.
+		quarantined.Store(true)
+		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"items":[{"mailboxId":"box@example.test","id":"junk"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(context.WithValue(req.Context(), adminSessionKey{}, session{user: receiveconfig.User{Admin: true}}))
+		w := httptest.NewRecorder()
+		api.adminQuarantineDelete(w, req)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"indexPending":1`) || !strings.Contains(w.Body.String(), `"deleted":1`) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	})
 }

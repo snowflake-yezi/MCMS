@@ -3,13 +3,17 @@ package receive
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mcms/internal/auth"
+	"mcms/internal/domain"
+	"mcms/internal/inbox"
 	"mcms/internal/ops"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -201,4 +205,200 @@ func installTestSession(api *API, token string, s session) {
 	api.Config.Users = append(api.Config.Users, s.user)
 	s.identity = auth.SessionRecord{AuthSource: auth.ConfigUser, TokenHash: auth.TokenHash(token), TokenVersion: configVersion(s.user)}
 	api.sessions[sha256.Sum256([]byte(token))] = s
+}
+
+func TestMailboxListPages(t *testing.T) {
+	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "z@example.org"}, {Address: "a@example.org"}, {Address: "b@other.org"}, {Address: "hidden@private.org"}}}}
+	router := chi.NewRouter()
+	api.Register(router)
+	ids := []string{"z@example.org", "a@example.org", "b@other.org"}
+	uids := map[string]string{}
+	for _, id := range ids {
+		uids[id] = "static:" + id
+	}
+	installTestSession(api, "member", session{user: receiveconfig.User{Name: "member", Mailboxes: ids}, MailboxUIDs: uids, expires: time.Now().Add(time.Hour)})
+	for _, tc := range []struct {
+		query       string
+		code, total int
+		more        bool
+		ids         []string
+	}{
+		{"", 200, 3, false, []string{"a@example.org", "b@other.org", "z@example.org"}},
+		{"?domain=EXAMPLE.ORG&limit=1", 200, 2, true, []string{"a@example.org"}},
+		{"?q=ExAmPle&offset=1&sort=recent", 200, 2, false, []string{"z@example.org"}},
+		{"?unreadOnly=true", 200, 0, false, []string{}},
+		{"?offset=200", 200, 3, false, []string{}},
+		{"?sort=invalid", 400, 0, false, nil}, {"?limit=0", 400, 0, false, nil}, {"?limit=201", 400, 0, false, nil}, {"?offset=-1", 400, 0, false, nil}, {"?limit=", 400, 0, false, nil},
+	} {
+		req := httptest.NewRequest("GET", "/api/v1/mailboxes"+tc.query, nil)
+		req.AddCookie(&http.Cookie{Name: "mcms_session", Value: "member"})
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != tc.code {
+			t.Fatal(tc.query, w.Code, w.Body.String())
+		}
+		if tc.code != 200 {
+			continue
+		}
+		var result struct {
+			Mailboxes                          []mailboxSummary
+			Domains                            []domainSummary
+			Total, TotalAll, DefaultQuotaBytes int
+			HasMore                            bool
+			Summary                            map[string]int64
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, b := range result.Mailboxes {
+			got = append(got, b.ID)
+		}
+		if result.Mailboxes == nil || !slices.Equal(got, tc.ids) || result.Total != tc.total || result.TotalAll != 3 || result.HasMore != tc.more || result.Summary["mailboxCount"] != 3 || !slices.Equal(result.Domains, []domainSummary{{Name: "example.org", Count: 2}, {Name: "other.org", Count: 1}}) {
+			t.Fatalf("%s: %s", tc.query, w.Body.String())
+		}
+	}
+}
+func TestMailboxListRejectsReplacementStats(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx := t.Context()
+	index := inbox.New(pool)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "box@test.org"
+	api := &API{Store: index, Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: box}}}}
+	r := chi.NewRouter()
+	api.Register(r)
+	installTestSession(api, "member", session{user: receiveconfig.User{Name: "member", Mailboxes: []string{box}}, MailboxUIDs: map[string]string{box: "static:" + box}, expires: time.Now().Add(time.Hour)})
+	request := func(want int) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/v1/mailboxes", nil)
+		req.AddCookie(&http.Cookie{Name: "mcms_session", Value: "member"})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	request(200)
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_static_mailbox(address,account_id,mailbox_uid) VALUES ($1,'replacement','new-uid')`, box); err != nil {
+		t.Fatal(err)
+	}
+	request(409)
+}
+
+func TestDomainPatchNullPresence(t *testing.T) {
+	for _, body := range []string{`{"enabled":null,"defaultQuotaBytes":0}`, `{"catchAll":null,"defaultQuotaBytes":null}`, `{"enabled":true,"catchAll":null}`} {
+		r := httptest.NewRequest("PATCH", "/", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		new(API).updateDomain(w, r)
+		if w.Code != 400 {
+			t.Fatal(body, w.Code)
+		}
+	}
+}
+
+func TestMailboxListOrdering(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	boxes := []mailboxSummary{{Address: "a", UsedBytes: 200}, {Address: "b", UsedBytes: 60, QuotaBytes: 100, LastReceivedAt: &past, UnreadCount: 3}, {Address: "c", UsedBytes: 90, QuotaBytes: 200, LastReceivedAt: &now, UnreadCount: 3}, {Address: "d", UsedBytes: 120, QuotaBytes: 200, Description: "SALES", Aliases: []domain.MailboxAlias{{Address: "Info@example.org"}}}}
+	for _, tc := range []struct{ order, want string }{{"usage", "dbca"}, {"unread", "bcad"}, {"recent", "cbad"}, {"address", "abcd"}} {
+		sorted := slices.Clone(boxes)
+		slices.SortFunc(sorted, (mailboxPage{order: tc.order}).compare)
+		got := ""
+		for _, b := range sorted {
+			got += b.Address
+		}
+		if got != tc.want {
+			t.Fatal(tc.order, got)
+		}
+	}
+	for _, term := range []string{"sales", "info"} {
+		if !(mailboxPage{term: term}).matches(boxes[3]) {
+			t.Fatal(term)
+		}
+	}
+}
+func TestMailboxDefaultsAndCreation(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx := t.Context()
+	store := inbox.New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dir, failUpstream, created, deleted := aliasTestDirectory(t, pool)
+	api := &API{Directory: dir, Store: store, Ops: ops.New(pool)}
+	if err := api.Ops.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.Register(router)
+	admin := session{identity: auth.SessionRecord{Role: auth.SuperAdmin, AuthSource: auth.DBUser, UserID: "root", TokenHash: "root"}, user: receiveconfig.User{Name: "root", Admin: true}, expires: time.Now().Add(time.Hour)}
+	api.sessions[sha256.Sum256([]byte("root"))] = admin
+	scoped := session{identity: auth.SessionRecord{Role: auth.DomainAdmin, AuthSource: auth.DBUser, UserID: "scoped", TokenHash: "scoped", DomainGrants: []string{"allowed.test"}}, user: receiveconfig.User{Name: "scoped"}, expires: admin.expires}
+	api.sessions[sha256.Sum256([]byte("scoped"))] = scoped
+	request := func(method, path, token, key, body string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/admin/"+path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "mcms_session", Value: token})
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("X-MCMS-Session-Key", key)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	const defaults = "mailbox-defaults"
+	const policy = `{"defaultQuotaBytes":4096}`
+	request("PUT", defaults, "root", "stale", policy, 409)
+	var reason string
+	if err := pool.QueryRow(ctx, `SELECT metadata->>'reason' FROM mcms_audit_log WHERE action='mailbox.defaults.update'`).Scan(&reason); err != nil || reason != "session_changed" {
+		t.Fatal(reason, err)
+	}
+	request("PUT", defaults, "scoped", scoped.publicKey(), policy, 403)
+	request("PUT", defaults, "root", admin.publicKey(), `{"defaultQuotaBytes":-1}`, 400)
+	request("PUT", defaults, "root", admin.publicKey(), policy, 200)
+	if body := request("GET", defaults, "scoped", "", "", 200); !strings.Contains(body, `"defaultQuotaBytes":4096`) {
+		t.Fatal(body)
+	}
+	const dom = "domains/dom_allowed"
+	request("PATCH", dom, "scoped", "", `{"defaultQuotaBytes":0,"enabled":true}`, 400)
+	request("PATCH", "domains/dom_forbidden", "scoped", "", policy, 403)
+	for _, tc := range []struct {
+		patch string
+		want  int64
+	}{{`{"defaultQuotaBytes":0}`, 0}, {`{"defaultQuotaBytes":99}`, 99}, {`{"defaultQuotaBytes":null}`, 4096}} {
+		request("PATCH", dom, "scoped", "", tc.patch, 200)
+		e, err := dir.FindDomainByName(ctx, "allowed.test")
+		if err != nil || e.EffectiveDefaultQuotaBytes != tc.want || (e.DefaultQuotaBytes == nil) != (tc.want == 4096) {
+			t.Fatal(e, err)
+		}
+	}
+	create := func(name, extra string, status int) string {
+		return request("POST", dom+"/mailboxes", "root", "", `{"localPart":"`+name+`","password":"valid-passphrase"`+extra+`}`, status)
+	}
+	note := strings.Repeat("字", 125)
+	body := create("inherit", `,"description":" `+note+` "`, 201)
+	if !strings.Contains(body, `"quotaBytes":4096`) || !strings.Contains(body, `"description":"`+strings.Repeat("字", 120)+`"`) {
+		t.Fatal(body)
+	}
+	body = create("unlimited", `,"quotaBytes":0`, 201)
+	if !strings.Contains(body, `"quotaBytes":0`) {
+		t.Fatal(body)
+	}
+	create("invalid", `,"quotaBytes":10995116277761`, 400)
+	failUpstream.Store(true)
+	create("rollback", "", 502)
+	if created.Load() != 3 || deleted.Load() != 1 {
+		t.Fatal(created.Load(), deleted.Load())
+	}
 }

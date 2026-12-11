@@ -86,6 +86,13 @@ type MailboxStats struct {
 }
 
 type Query struct {
+	// ScopeBindings pins explicit grants outside ScopeDomains to their authorized incarnation.
+	ScopeBindings     map[string]string
+	ExcludedAddresses []string
+	// A non-nil slice restricts the static branch to currently configured, available accounts.
+	ScopeStaticIDs                []string
+	ScopeAll                      bool
+	ScopeDomains                  []string
 	Cursor                        *delivery.Cursor
 	Sender, Domain, After, Before string
 	Owners                        map[string]string
@@ -105,25 +112,50 @@ type Result struct {
 }
 
 func (store *Store) Stats(ctx context.Context, mailboxIDs []string) (map[string]MailboxStats, error) {
+	return readStats(ctx, store.pool, mailboxIDs)
+}
+
+type queryer interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func (store *Store) StatsVerified(ctx context.Context, mailboxIDs []string, owners map[string]string) (map[string]MailboxStats, error) {
+	for _, addr := range mailboxIDs {
+		if owners[addr] == "" {
+			return nil, ErrMailboxChanged
+		}
+	}
+	tx, err := store.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if err := verifyOwners(ctx, tx, owners); err != nil {
+		return nil, err
+	}
+	return readStats(ctx, tx, mailboxIDs)
+}
+
+func verifyOwners(ctx context.Context, tx pgx.Tx, bindings map[string]string) error {
+	if len(bindings) == 0 {
+		return nil
+	}
+	var changed bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_each_text($1::jsonb) b LEFT JOIN mcms_managed_mailbox m ON m.address=b.key LEFT JOIN mcms_static_mailbox s ON s.address=b.key WHERE b.value IS DISTINCT FROM coalesce(m.mailbox_uid,s.mailbox_uid,'static:'||b.key))`, bindings).Scan(&changed)
+	if err == nil && changed {
+		return ErrMailboxChanged
+	}
+	return err
+}
+
+func readStats(ctx context.Context, db queryer, mailboxIDs []string) (map[string]MailboxStats, error) {
 	stats := make(map[string]MailboxStats, len(mailboxIDs))
 	if len(mailboxIDs) == 0 {
 		return stats, nil
 	}
-	rows, err := store.pool.Query(ctx, `
-		SELECT
-			mailbox_id,
-			COUNT(*) AS total_count,
-			COUNT(*) FILTER (WHERE unread) AS unread_count,
-			COUNT(*) FILTER (WHERE starred) AS starred_count,
-			COUNT(*) FILTER (WHERE 'inbox' = ANY(folder_roles)) AS inbox_count,
-			COUNT(*) FILTER (WHERE unread AND 'inbox' = ANY(folder_roles)) AS inbox_unread,
-			COUNT(*) FILTER (WHERE 'archive' = ANY(folder_roles)) AS archive_count,
-			COUNT(*) FILTER (WHERE 'junk' = ANY(folder_roles)) AS junk_count,
-			COUNT(*) FILTER (WHERE 'trash' = ANY(folder_roles)) AS trash_count,
-			MAX(received_at) AS last_received_at
-		FROM mcms_inbox_message
-		WHERE mailbox_id = ANY($1::text[])
-		GROUP BY mailbox_id`, mailboxIDs)
+	rows, err := db.Query(ctx, `
+		SELECT mailbox_id, total_count, unread_count, starred_count, inbox_count, inbox_unread, archive_count, junk_count, trash_count, last_received_at
+        FROM mcms_mailbox_stats WHERE mailbox_id = ANY($1::text[])`, mailboxIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +210,36 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	}
 	args := []any{query.MailboxIDs}
 	filters := []string{"mailbox_id = ANY($1::text[])"}
+	joinScope := query.Owners == nil && (query.ScopeAll || len(query.ScopeDomains) > 0)
+	ownerColumn, ownerJoin := "''::text", ""
+	if joinScope {
+		ownerColumn = "owner.mailbox_uid"
+		args, filters = nil, []string{"true"}
+		if !query.ScopeAll {
+			args = append(args, query.ScopeDomains)
+			clause := "lower(split_part(owner.address,'@',2)) = ANY($1::text[])"
+			if len(query.MailboxIDs) > 0 {
+				clause += " OR owner.address = ANY($2::text[])"
+				args = append(args, query.MailboxIDs)
+			}
+			filters = []string{"(" + clause + ")"}
+		}
+		staticFilter := ""
+		if query.ScopeStaticIDs != nil {
+			args = append(args, query.ScopeStaticIDs)
+			staticFilter = fmt.Sprintf(" AND s.address = ANY($%d::text[])", len(args))
+		}
+		ownerJoin = ` JOIN (SELECT address, mailbox_uid FROM mcms_managed_mailbox WHERE account_id <> ''
+            UNION ALL SELECT s.address, s.mailbox_uid FROM mcms_static_mailbox s
+            WHERE NOT EXISTS (SELECT FROM mcms_managed_mailbox m WHERE m.address=s.address)` + staticFilter + `
+        ) owner ON owner.address=mcms_inbox_message.mailbox_id`
+	} else {
+		filters = append(filters, `NOT EXISTS (SELECT FROM mcms_managed_mailbox m WHERE m.address=mcms_inbox_message.mailbox_id AND m.account_id='')`)
+	}
+	if len(query.ExcludedAddresses) > 0 {
+		args = append(args, query.ExcludedAddresses)
+		filters = append(filters, fmt.Sprintf(`NOT (mailbox_id = ANY($%d::text[]))`, len(args)))
+	}
 	if query.Folder == "" {
 		query.Folder = "inbox"
 	}
@@ -227,7 +289,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		args = append(args, date)
 		filters = append(filters, fmt.Sprintf("received_at %s $%d", bound.operator, len(args)))
 	}
-	if len(query.MailboxIDs) == 0 {
+	if !joinScope && len(query.MailboxIDs) == 0 {
 		return result, nil
 	}
 	for _, word := range strings.Fields(query.Text) {
@@ -247,16 +309,20 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		args = append(args, c.Timestamp, c.Direction, c.Mailbox, c.ID)
 	}
 	args = append(args, query.Limit+1, query.Offset)
-	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
-		FROM mcms_inbox_message WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
+	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, ` + ownerColumn + `
+		FROM mcms_inbox_message ` + ownerJoin + ` WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
 		" ORDER BY received_at DESC, mailbox_id COLLATE \"C\", email_id COLLATE \"C\" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	var db interface {
-		Query(context.Context, string, ...any) (pgx.Rows, error)
-	} = store.pool
-	if query.Owners != nil {
-		for _, addr := range query.MailboxIDs {
-			if query.Owners[addr] == "" {
-				return result, ErrMailboxChanged
+	var db queryer = store.pool
+	if query.Owners != nil || joinScope {
+		bindings := query.Owners
+		if joinScope {
+			bindings = query.ScopeBindings
+		}
+		if bindings != nil {
+			for _, addr := range query.MailboxIDs {
+				if bindings[addr] == "" {
+					return result, ErrMailboxChanged
+				}
 			}
 		}
 		tx, err := store.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -264,12 +330,8 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 			return result, err
 		}
 		defer tx.Rollback(ctx)
-		var changed bool
-		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_each_text($1::jsonb) b LEFT JOIN mcms_managed_mailbox m ON m.address=b.key LEFT JOIN mcms_static_mailbox s ON s.address=b.key WHERE b.value IS DISTINCT FROM coalesce(m.mailbox_uid,s.mailbox_uid,'static:'||b.key))`, query.Owners).Scan(&changed); err != nil {
+		if err := verifyOwners(ctx, tx, bindings); err != nil {
 			return result, err
-		}
-		if changed {
-			return result, ErrMailboxChanged
 		}
 		db = tx
 	}
@@ -280,11 +342,13 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var item Item
-		if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
+		if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles, &item.MailboxUID); err != nil {
 			return result, err
 		}
 		item.Address = item.MailboxID
-		item.MailboxUID = query.Owners[item.MailboxID]
+		if !joinScope {
+			item.MailboxUID = query.Owners[item.MailboxID]
+		}
 		if len(result.Items) == query.Limit {
 			result.HasMore = true
 			break
@@ -406,8 +470,13 @@ type DayVolume struct {
 }
 
 func (store *Store) DeleteMessage(ctx context.Context, mailboxID, emailID string) error {
-	_, err := store.pool.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND email_id=$2`, mailboxID, emailID)
-	return err
+	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM mcms_inbox_sync WHERE mailbox_id=$1 FOR UPDATE`, mailboxID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND email_id=$2`, mailboxID, emailID)
+		return err
+	})
 }
 
 func (store *Store) JunkCount(ctx context.Context, mailboxes []string) (int64, error) {
@@ -415,7 +484,7 @@ func (store *Store) JunkCount(ctx context.Context, mailboxes []string) (int64, e
 		return 0, nil
 	}
 	var count int64
-	err := store.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcms_inbox_message WHERE mailbox_id = ANY($1::text[]) AND 'junk' = ANY(folder_roles)`, mailboxes).Scan(&count)
+	err := store.pool.QueryRow(ctx, `SELECT coalesce(sum(junk_count),0)::bigint FROM mcms_mailbox_stats WHERE mailbox_id = ANY($1::text[])`, mailboxes).Scan(&count)
 	return count, err
 }
 

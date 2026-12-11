@@ -132,4 +132,32 @@ func TestSyncMailboxEndpoint(t *testing.T) {
 	if job.err != nil {
 		t.Fatalf("worker failed after waiter deadline: %v", job.err)
 	}
+	requestCtx = t.Context()
+	api.syncRates.next = nil
+	api.Config.Mailboxes = nil
+	api.Clients = map[string]clientEntry{}
+	for i := range 65 {
+		addr := fmt.Sprintf("box%02d@authorized.test", i)
+		api.Config.Mailboxes = append(api.Config.Mailboxes, receiveconfig.Mailbox{Address: addr})
+		api.Clients[addr] = clientEntry{uid: "static:" + addr, client: client}
+	}
+	body = sync("", "token", active.publicKey(), 200)
+	for _, field := range []string{`"synced":64`, `"total":65`, `"deferred":1`, `"failed":0`, `"partial":true`, `"ok":false`} {
+		if !strings.Contains(body, field) {
+			t.Fatal(body)
+		}
+	}
+}
+
+func TestSyncCoordinatorDefersWhenQueueIsFull(t *testing.T) {
+	api := &API{Clients: map[string]clientEntry{"box": {uid: "uid", client: new(stalwart.Client)}}, syncs: syncCoordinator{workers: 8, queue: make([]func(), 64)}}
+	job := api.scheduleSync("box", "uid")
+	select {
+	case <-job.done:
+		if !job.deferred || !job.more || len(api.syncs.inFlight) != 0 {
+			t.Fatal("saturated coordinator admitted work")
+		}
+	default:
+		t.Fatal("saturated coordinator queued waiter")
+	}
 }

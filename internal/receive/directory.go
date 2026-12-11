@@ -2,6 +2,7 @@ package receive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"maps"
@@ -98,11 +99,27 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		cancel context.CancelFunc
 	}
 	workers := map[string]worker{}
+	if api.Store != nil {
+		api.scheduler.Start(ctx, api.scheduleSync)
+	}
+	updateScheduler := func() {
+		if api.Store != nil {
+			wanted := make(map[string]string, len(workers))
+			for addr, w := range workers {
+				wanted[addr] = w.uid
+			}
+			api.scheduler.SetMailboxes(wanted)
+		}
+	}
 	// Serialize probe and reconciliation work. Readers only need boxesMutex.
 	var staticProbeMu sync.Mutex
 	managed := map[string]domain.MailboxRecord{}
-	refresh := func(probeCtx context.Context) error {
+	refresh := func(probeCtx context.Context) bool {
+		changed := false
 		for addr, template := range staticClients {
+			if probeCtx.Err() != nil || ctx.Err() != nil {
+				return changed
+			}
 			if _, ok := managed[addr]; ok {
 				continue
 			}
@@ -113,11 +130,15 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 				c = c.Fresh()
 				var err error
 				accountID, err = c.AccountID(probeCtx)
+				if probeCtx.Err() != nil || ctx.Err() != nil {
+					return changed
+				}
 				if err != nil {
 					slog.Warn("static mailbox probe failed; isolating mailbox", "mailbox", addr, "error", err)
 					if w, ok := workers[addr]; ok {
 						w.cancel()
 						delete(workers, addr)
+						changed = true
 					}
 					api.boxesMutex.Lock()
 					delete(api.Clients, addr)
@@ -125,11 +146,15 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 					continue
 				}
 				uid, err = api.Auth.StaticIdentity(probeCtx, addr, accountID)
+				if probeCtx.Err() != nil || ctx.Err() != nil {
+					return changed
+				}
 				if err != nil {
 					slog.Warn("static mailbox identity resolution failed; isolating mailbox", "mailbox", addr, "error", err)
 					if w, ok := workers[addr]; ok {
 						w.cancel()
 						delete(workers, addr)
+						changed = true
 					}
 					api.boxesMutex.Lock()
 					delete(api.Clients, addr)
@@ -149,16 +174,17 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			api.Clients[addr] = clientEntry{client: c, uid: uid, accountID: accountID, static: true, work: work}
 			api.boxesMutex.Unlock()
 			workers[addr] = worker{uid, cancel}
-			if api.Store != nil {
-				go api.pollMailbox(work, addr, uid)
-			}
+			changed = true
 		}
-		return nil
+		return changed
 	}
 	api.refreshStatic = func(ctx context.Context) error {
 		staticProbeMu.Lock()
 		defer staticProbeMu.Unlock()
-		return refresh(ctx)
+		if refresh(ctx) {
+			updateScheduler()
+		}
+		return ctx.Err()
 	}
 	if len(staticClients) > 0 && api.Auth != nil && api.JMAPURL != "" {
 		go func() {
@@ -180,9 +206,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		staticProbeMu.Lock()
 		defer staticProbeMu.Unlock()
 		managed = maps.Clone(records)
-		if err := refresh(ctx); err != nil {
-			slog.Error("static mailbox refresh failed", "error", err)
-		}
+		refresh(ctx)
 		api.mutex.Lock()
 		for key, active := range api.sessions {
 			if !active.user.Admin && !api.bindingsMatch(active, records) {
@@ -248,10 +272,8 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			workers[addr] = worker{uid, cancel}
 			client.PinAccount(records[addr].AccountID, uid)
 			api.Clients[addr] = clientEntry{work: work, client: client, uid: uid, accountID: records[addr].AccountID}
-			if api.Store != nil {
-				go api.pollMailbox(work, addr, uid)
-			}
 		}
+		updateScheduler()
 	}
 }
 
@@ -320,6 +342,8 @@ func (api *API) registerAdmin(root chi.Router) {
 	}
 	router := super.With(directoryReady)
 	scoped := root.With(api.requireDomainOrSuperAdmin, directoryReady)
+	scoped.Get("/mailbox-defaults", api.mailboxDefaults)
+	router.Put("/mailbox-defaults", api.mailboxDefaults)
 	scoped.Get("/ingress/tls", api.getIngressTLS)
 	scoped.Get("/ingress", api.getIngressSettings)
 	router.Put("/ingress", api.mutateIngress)
@@ -419,7 +443,7 @@ func (api *API) getIngressSettings(w http.ResponseWriter, r *http.Request) {
 
 // These routes enforce a mandatory session key inside the audited handler.
 func isIngressMutation(r *http.Request) bool {
-	return r.Method == http.MethodPut && r.URL.Path == "/api/v1/admin/ingress" || r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/ingress/detect"
+	return r.Method == http.MethodPut && (r.URL.Path == "/api/v1/admin/ingress" || r.URL.Path == "/api/v1/admin/mailbox-defaults") || r.Method == http.MethodPost && r.URL.Path == "/api/v1/admin/ingress/detect"
 }
 func (api *API) mutateIngress(w http.ResponseWriter, r *http.Request) {
 	action, summary := "ingress.update", "更新邮局入口设置"
@@ -613,7 +637,7 @@ func directoryFailure(err error) (int, string) {
 		return 403, err.Error()
 	case errors.Is(err, domain.ErrDetection):
 		return 502, domain.ErrDetection.Error()
-	case errors.Is(err, domain.ErrIPMode), errors.Is(err, domain.ErrAddress), errors.Is(err, domain.ErrInvalidAlias):
+	case errors.Is(err, domain.ErrInvalidQuota), errors.Is(err, domain.ErrIPMode), errors.Is(err, domain.ErrAddress), errors.Is(err, domain.ErrInvalidAlias):
 		return 400, err.Error()
 	case errors.Is(err, domaincore.ErrNotFound):
 		return 404, "找不到所选域名或邮箱，请刷新域名池"
@@ -698,23 +722,92 @@ func (api *API) rotate(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, map[string]any{"domain": item})
 }
 
+type optionalField[T any] struct {
+	Set   bool
+	Value *T
+}
+
+func (o *optionalField[T]) UnmarshalJSON(b []byte) error {
+	o.Set = true
+	return json.Unmarshal(b, &o.Value)
+}
+
+func (api *API) mailboxDefaults(w http.ResponseWriter, r *http.Request) {
+	var q int64
+	var err error
+	if r.Method == http.MethodPut {
+		status, reason := "error", "invalid_request"
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+			defer cancel()
+			var meta map[string]any
+			if reason != "" {
+				meta = map[string]any{"reason": reason}
+			}
+			api.audit(r.WithContext(ctx), "", "admin", "mailbox.defaults.update", "mailbox_defaults", "", "更新默认邮箱配额", status, meta)
+		}()
+		if !requireSessionKey(w, r, adminSession(r)) {
+			reason = "session_changed"
+			return
+		}
+		var input struct {
+			DefaultQuotaBytes *int64 `json:"defaultQuotaBytes"`
+		}
+		if !readJSON(w, r, &input) {
+			return
+		}
+		if input.DefaultQuotaBytes == nil {
+			directoryError(w, domain.ErrInvalidQuota)
+			return
+		}
+		q, err = api.Directory.UpdateDefaultQuotaBytes(r.Context(), *input.DefaultQuotaBytes)
+		if err == nil {
+			status, reason = "ok", ""
+		} else if !errors.Is(err, domain.ErrInvalidQuota) {
+			reason = "database_error"
+		}
+	} else {
+		q, err = api.Directory.DefaultQuotaBytes(r.Context())
+	}
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	answer(w, 200, map[string]int64{"defaultQuotaBytes": q})
+}
 func (api *API) updateDomain(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Enabled  *bool   `json:"enabled"`
-		CatchAll *string `json:"catchAll"`
+		Enabled           optionalField[bool]   `json:"enabled"`
+		CatchAll          optionalField[string] `json:"catchAll"`
+		DefaultQuotaBytes optionalField[int64]  `json:"defaultQuotaBytes"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	if (input.Enabled == nil) == (input.CatchAll == nil) {
+	if input.DefaultQuotaBytes.Set && !input.Enabled.Set && !input.CatchAll.Set {
+		id := routeParam(r, "id")
+		item, err := api.Directory.UpdateDefaultQuota(r.Context(), id, input.DefaultQuotaBytes.Value)
+		status := "ok"
+		if err != nil {
+			status = "error"
+		}
+		api.audit(r, "", "admin", "domain.default_quota.update", "domain", id, "更新域名默认配额", status, nil)
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
+		answer(w, 200, map[string]any{"domain": item})
+		return
+	}
+	if input.DefaultQuotaBytes.Set || input.Enabled.Set == input.CatchAll.Set || (input.Enabled.Value == nil && input.CatchAll.Value == nil) {
 		fail(w, 400, "每次请选择一个域名设置")
 		return
 	}
-	if input.CatchAll != nil && strings.TrimSpace(*input.CatchAll) != "" && !adminSession(r).allowDomain(addressDomain(*input.CatchAll)) {
+	if input.CatchAll.Value != nil && strings.TrimSpace(*input.CatchAll.Value) != "" && !adminSession(r).allowDomain(addressDomain(*input.CatchAll.Value)) {
 		fail(w, 403, "未授权的目标邮箱")
 		return
 	}
-	item, err := api.Directory.Update(r.Context(), routeParam(r, "id"), input.Enabled, input.CatchAll)
+	item, err := api.Directory.Update(r.Context(), routeParam(r, "id"), input.Enabled.Value, input.CatchAll.Value)
 	if err != nil {
 		directoryError(w, err)
 		return
@@ -738,14 +831,16 @@ func (api *API) domainMailboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Aliases   []domain.AliasInput `json:"aliases"`
-		LocalPart string              `json:"localPart"`
-		Password  string              `json:"password"`
+		QuotaBytes  *int64              `json:"quotaBytes"`
+		Description string              `json:"description"`
+		Aliases     []domain.AliasInput `json:"aliases"`
+		LocalPart   string              `json:"localPart"`
+		Password    string              `json:"password"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	address, _, err := api.Directory.CreateMailboxScoped(r.Context(), id, input.LocalPart, input.Password, input.Aliases, adminSession(r).domainScope(), nil)
+	rec, err := api.Directory.CreateMailboxWithOptions(r.Context(), id, input.LocalPart, input.Password, domain.CreateMailboxOptions{QuotaBytes: input.QuotaBytes, Description: input.Description}, input.Aliases, adminSession(r).domainScope(), nil)
 	if errors.Is(err, domaincore.ErrConflict) {
 		fail(w, 409, "这个邮箱地址已存在，可在「邮箱账号」中查看")
 		return
@@ -754,8 +849,9 @@ func (api *API) domainMailboxes(w http.ResponseWriter, r *http.Request) {
 		directoryError(w, err)
 		return
 	}
+	address := rec.Address
 	api.audit(r, "", "admin", "mailbox.create", "mailbox", address, "创建邮箱账号: "+address, "ok", nil)
-	answer(w, 201, map[string]any{"mailbox": map[string]string{"address": address, "id": address}})
+	answer(w, 201, map[string]any{"mailbox": map[string]any{"address": address, "id": address, "quotaBytes": rec.QuotaBytes, "description": rec.Description}})
 }
 
 func (api *API) registration(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,7 @@
 package receive
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"mcms/internal/auth"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ func (s session) publicKey() string { return auth.TokenHash("session:" + s.ident
 
 type API struct {
 	ShutdownCtx                                               context.Context
+	scheduler                                                 syncScheduler
 	syncs                                                     syncCoordinator
 	events                                                    eventHub
 	syncRates                                                 syncLimiter
@@ -602,37 +605,127 @@ func has(values []string, value string) bool {
 	}
 	return false
 }
+
+type mailboxSummary struct {
+	ID             string                `json:"id"`
+	Address        string                `json:"address"`
+	Domain         string                `json:"domain"`
+	Description    string                `json:"description"`
+	UsedBytes      int64                 `json:"usedBytes"`
+	QuotaBytes     int64                 `json:"quotaBytes"`
+	Aliases        []domain.MailboxAlias `json:"aliases"`
+	MessageCount   int64                 `json:"messageCount"`
+	UnreadCount    int64                 `json:"unreadCount"`
+	StarredCount   int64                 `json:"starredCount"`
+	InboxCount     int64                 `json:"inboxCount"`
+	InboxUnread    int64                 `json:"inboxUnread"`
+	ArchiveCount   int64                 `json:"archiveCount"`
+	JunkCount      int64                 `json:"junkCount"`
+	TrashCount     int64                 `json:"trashCount"`
+	LastReceivedAt *time.Time            `json:"lastReceivedAt,omitempty"`
+}
+
+type domainSummary struct {
+	Name        string `json:"name"`
+	Count       int    `json:"count"`
+	UnreadCount int64  `json:"unreadCount"`
+}
+type mailboxPage struct {
+	term, domain, order string
+	unread              bool
+	limit, offset       int
+}
+
+func parseMailboxPage(params url.Values) (mailboxPage, error) {
+	p := mailboxPage{term: strings.ToLower(strings.TrimSpace(params.Get("q"))), domain: strings.ToLower(strings.TrimSpace(params.Get("domain"))), order: params.Get("sort"), unread: params.Get("unreadOnly") == "true"}
+	switch p.order {
+	case "", "address", "usage", "unread", "recent":
+	default:
+		return p, errors.New("sort 无效")
+	}
+	var err error
+	if params.Has("limit") {
+		p.limit, err = strconv.Atoi(params.Get("limit"))
+		if err != nil || p.limit < 1 || p.limit > 200 {
+			return p, errors.New("limit 无效")
+		}
+	}
+	if params.Has("offset") {
+		p.offset, err = strconv.Atoi(params.Get("offset"))
+		if err != nil || p.offset < 0 {
+			return p, errors.New("offset 无效")
+		}
+	}
+	return p, nil
+}
+func (p mailboxPage) matches(b mailboxSummary) bool {
+	if p.domain != "" && !strings.EqualFold(b.Domain, p.domain) || p.unread && b.UnreadCount == 0 {
+		return false
+	}
+	if strings.Contains(strings.ToLower(b.Address), p.term) || strings.Contains(strings.ToLower(b.Description), p.term) {
+		return true
+	}
+	for _, a := range b.Aliases {
+		if strings.Contains(strings.ToLower(a.Address), p.term) {
+			return true
+		}
+	}
+	return false
+}
+
+// Unlimited mailboxes have a usage ratio of zero. Equal ratios sort by bytes, then address.
+func usageRatio(b mailboxSummary) float64 {
+	if b.QuotaBytes <= 0 {
+		return 0
+	}
+	return float64(b.UsedBytes) / float64(b.QuotaBytes)
+}
+func (p mailboxPage) compare(a, b mailboxSummary) int {
+	var c int
+	switch p.order {
+	case "unread":
+		c = cmp.Compare(b.UnreadCount, a.UnreadCount)
+	case "usage":
+		c = cmp.Or(cmp.Compare(usageRatio(b), usageRatio(a)), cmp.Compare(b.UsedBytes, a.UsedBytes))
+	case "recent":
+		switch {
+		case a.LastReceivedAt != nil && b.LastReceivedAt != nil:
+			c = b.LastReceivedAt.Compare(*a.LastReceivedAt)
+		case a.LastReceivedAt != nil:
+			return -1
+		case b.LastReceivedAt != nil:
+			return 1
+		}
+	}
+	return cmp.Or(c, strings.Compare(a.Address, b.Address))
+}
 func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 	scope, ok := api.authorizedMailboxes(w, r)
 	ids, records := scope.ids, scope.records
 	if !ok {
 		return
 	}
+	page, err := parseMailboxPage(r.URL.Query())
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	var stats map[string]inbox.MailboxStats
 	if api.Store != nil && len(ids) > 0 {
-		if loaded, err := api.Store.Stats(r.Context(), ids); err == nil {
-			stats = loaded
+		stats, err = api.Store.StatsVerified(r.Context(), ids, scope.owners)
+		if errors.Is(err, inbox.ErrMailboxChanged) {
+			fail(w, 409, "邮箱身份已变更")
+			return
+		}
+		if err != nil {
+			fail(w, 503, "暂时无法读取索引")
+			return
 		}
 	}
-	type mailboxSummary struct {
-		ID             string                `json:"id"`
-		Address        string                `json:"address"`
-		Domain         string                `json:"domain"`
-		Description    string                `json:"description"`
-		UsedBytes      int64                 `json:"usedBytes"`
-		QuotaBytes     int64                 `json:"quotaBytes"`
-		Aliases        []domain.MailboxAlias `json:"aliases"`
-		MessageCount   int64                 `json:"messageCount"`
-		UnreadCount    int64                 `json:"unreadCount"`
-		StarredCount   int64                 `json:"starredCount"`
-		InboxCount     int64                 `json:"inboxCount"`
-		InboxUnread    int64                 `json:"inboxUnread"`
-		ArchiveCount   int64                 `json:"archiveCount"`
-		JunkCount      int64                 `json:"junkCount"`
-		TrashCount     int64                 `json:"trashCount"`
-		LastReceivedAt *time.Time            `json:"lastReceivedAt,omitempty"`
-	}
+
 	boxes := make([]mailboxSummary, 0, len(ids))
+	var used, quota, aliasCount int64
+	byDomain := map[string]domainSummary{}
 	var totalMsgs, totalUnread, totalStarred, totalInbox, totalInboxUnread, totalArchive, totalJunk, totalTrash int64
 	for _, id := range ids {
 		domainName := ""
@@ -645,7 +738,7 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		if aliases == nil {
 			aliases = []domain.MailboxAlias{}
 		}
-		boxes = append(boxes, mailboxSummary{
+		box := mailboxSummary{
 			ID:             id,
 			Address:        id,
 			Domain:         domainName,
@@ -662,7 +755,18 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 			JunkCount:      st.JunkCount,
 			TrashCount:     st.TrashCount,
 			LastReceivedAt: st.LastReceivedAt,
-		})
+		}
+		if page.matches(box) {
+			boxes = append(boxes, box)
+		}
+		d := byDomain[domainName]
+		d.Name = domainName
+		d.Count++
+		d.UnreadCount += st.UnreadCount
+		byDomain[domainName] = d
+		used += rec.UsedBytes
+		quota += rec.QuotaBytes
+		aliasCount += int64(len(aliases))
 		totalMsgs += st.TotalCount
 		totalUnread += st.UnreadCount
 		totalStarred += st.StarredCount
@@ -672,22 +776,50 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		totalJunk += st.JunkCount
 		totalTrash += st.TrashCount
 	}
+	slices.SortFunc(boxes, page.compare)
+	total := len(boxes)
+	start := min(total, page.offset)
+	end := total
+	if page.limit > 0 {
+		end = start + min(page.limit, total-start)
+	}
+	boxes = boxes[start:end]
+	domains := make([]domainSummary, 0, len(byDomain))
+	for _, d := range byDomain {
+		domains = append(domains, d)
+	}
+	slices.SortFunc(domains, func(a, b domainSummary) int { return strings.Compare(a.Name, b.Name) })
+	var global int64
 	mxHost := ""
 	if api.Directory != nil {
 		mxHost = api.Directory.MXHost()
+		global, err = api.Directory.DefaultQuotaBytes(r.Context())
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
 	}
 	answer(w, 200, map[string]any{
-		"mailboxes": boxes,
-		"mxHost":    mxHost,
+		"mailboxes":         boxes,
+		"total":             total,
+		"totalAll":          len(ids),
+		"hasMore":           end < total,
+		"domains":           domains,
+		"defaultQuotaBytes": global,
+		"mxHost":            mxHost,
 		"summary": map[string]int64{
-			"total":       totalMsgs,
-			"unread":      totalUnread,
-			"starred":     totalStarred,
-			"inbox":       totalInbox,
-			"inboxUnread": totalInboxUnread,
-			"archive":     totalArchive,
-			"junk":        totalJunk,
-			"trash":       totalTrash,
+			"total":        totalMsgs,
+			"usedBytes":    used,
+			"quotaBytes":   quota,
+			"aliasCount":   aliasCount,
+			"mailboxCount": int64(len(ids)),
+			"unread":       totalUnread,
+			"starred":      totalStarred,
+			"inbox":        totalInbox,
+			"inboxUnread":  totalInboxUnread,
+			"archive":      totalArchive,
+			"junk":         totalJunk,
+			"trash":        totalTrash,
 		},
 	})
 }
@@ -725,8 +857,10 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
-	result, err := api.Store.Search(r.Context(), inbox.Query{
-		MailboxIDs: ids, Owners: scope.owners,
+	if len(ids) <= 8 {
+		api.promoteMailboxes(ids...)
+	}
+	query := inbox.Query{
 		Sender: params.Get("sender"), Domain: params.Get("domain"), After: params.Get("after"), Before: params.Get("before"), Text: params.Get("q"),
 		Folder:             params.Get("folder"),
 		UnreadOnly:         params.Get("unread") == "true",
@@ -734,7 +868,12 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		HasAttachmentsOnly: params.Get("attachments") == "true",
 		Limit:              limit,
 		Offset:             offset,
-	})
+	}
+	if api.Directory != nil {
+		query.ExcludedAddresses = api.Directory.ExcludedAddresses()
+	}
+	scope.applySearchScope(&query, params.Get("mailbox"), api.Directory != nil)
+	result, err := api.Store.Search(r.Context(), query)
 	if errors.Is(err, inbox.ErrMailboxChanged) {
 		fail(w, 409, "邮箱身份已变更")
 		return
@@ -748,6 +887,47 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	answer(w, 200, result)
+}
+
+// Domain grants follow live ownership. Individual grants remain bound to a UID.
+func (scope mailboxScope) applySearchScope(q *inbox.Query, box string, persisted bool) {
+	if box != "" {
+		q.MailboxIDs = []string{box}
+		q.Owners = map[string]string{box: scope.owners[box]}
+		return
+	}
+	if persisted && (scope.user.Admin || len(scope.senderScope) > 0) {
+		staticIDs := []string{}
+		var extra []string
+		var bindings map[string]string
+		for _, addr := range scope.ids {
+			uid := scope.owners[addr]
+			if strings.HasPrefix(uid, "static:") {
+				persisted = false
+				break
+			}
+			if scope.records[addr].DomainID == "" {
+				staticIDs = append(staticIDs, addr)
+			}
+			if !scope.user.Admin && !slices.Contains(scope.senderScope, addressDomain(addr)) {
+				if bindings == nil {
+					bindings = make(map[string]string)
+				}
+				bindings[addr] = uid
+				extra = append(extra, addr)
+			}
+		}
+		if persisted {
+			q.ScopeAll = scope.user.Admin
+			q.ScopeDomains = scope.senderScope
+			q.ScopeStaticIDs = staticIDs
+			q.MailboxIDs = extra
+			q.ScopeBindings = bindings
+			return
+		}
+	}
+	q.MailboxIDs = scope.ids
+	q.Owners = scope.owners
 }
 
 func sessionFromRecord(rec auth.SessionRecord) session {

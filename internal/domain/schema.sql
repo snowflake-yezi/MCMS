@@ -93,3 +93,6 @@ CREATE TABLE IF NOT EXISTS mcms_ingress_settings (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO mcms_ingress_settings (id) VALUES (1) ON CONFLICT DO NOTHING;
+
+ALTER TABLE mcms_managed_domain ADD COLUMN IF NOT EXISTS default_quota_bytes bigint;
+ALTER TABLE mcms_ingress_settings ADD COLUMN IF NOT EXISTS default_quota_bytes bigint NOT NULL DEFAULT 0;
