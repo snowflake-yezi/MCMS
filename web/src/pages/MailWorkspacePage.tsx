@@ -30,8 +30,8 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { messagePath, sessionScope, useDrafts, useDraftCountQuery, useMailboxes, useSentCount, useSentMessages } from '../api/queries'
-import type { FolderId, MailboxItem, MessageDetail, MessageItem, MessagesResponse, SavedDraft, User } from '../api/types'
+import { messagePath, sessionScope, useDrafts, useDraftCountQuery, useMailboxes, useMailboxSummary, useMailboxRail, useSentCount, useSentMessages } from '../api/queries'
+import type { FolderId, MailboxItem, MailboxesResponse, MessageDetail, MessageItem, MessagesResponse, SavedDraft, User } from '../api/types'
 import { ComposeDrawer, type ComposeDraft } from '../components/ComposeDrawer'
 import { SentDetail, SentRow } from '../components/SentHistory'
 import { MailHtmlPreview } from '../components/MailHtmlPreview'
@@ -74,7 +74,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
 
-  const [draft, setDraft] = useState<ComposeDraft | null>(null)
+  const [draft, setDraft] = useState<(ComposeDraft & { senderMailbox?: MailboxItem }) | null>(null)
   const [selectedBox, setSelectedBox] = useState(() => searchParams.get('mailbox') || '')
   const [folder, setFolder] = useState<FolderId>(() => {
     const f = searchParams.get('folder') as FolderId | null
@@ -128,21 +128,61 @@ export function MailWorkspacePage({ user }: { user: User }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
-  const boxesQuery = useMailboxes(scope, true)
-  const mailboxes = boxesQuery.data?.mailboxes ?? []
-  const summary = boxesQuery.data?.summary
+  const [railSearch, setRailSearch] = useState('')
+  const [railTerm, setRailTerm] = useState('')
+  const [railUnreadOnly, setRailUnreadOnly] = useState(false)
+  const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({})
+  useEffect(() => {
+    const timer = window.setTimeout(() => setRailTerm(railSearch.trim()), 250)
+    return () => window.clearTimeout(timer)
+  }, [railSearch])
+  const boxesQuery = useMailboxRail(scope, '', false)
+  const rail = useMailboxRail(scope, railTerm, railUnreadOnly)
+  const { data: base } = useMailboxSummary(scope)
+  const summary = base?.summary
+  const totalAll = base?.totalAll ?? base?.mailboxes.length ?? 0
+  const loadedBoxes = useMemo(() => {
+    const byId = new Map<string, MailboxItem>()
+    for (const data of [boxesQuery.data, rail.data]) {
+      for (const page of data?.pages ?? []) for (const box of page.mailboxes) byId.set(box.id, box)
+    }
+    return byId
+  }, [boxesQuery.data, rail.data])
+  const multiPage = (rail.data?.pages.length ?? 0) > 1 || (boxesQuery.data?.pages.length ?? 0) > 1
+  const selectedQuery = useMailboxes(scope, !!selectedBox && (!loadedBoxes.has(selectedBox) || multiPage),
+    { address: selectedBox, limit: 1 }, { refetchInterval: false })
+  const selectedMailbox = selectedQuery.isEnabled && selectedQuery.data?.mailboxes.find(b => b.id === selectedBox) || loadedBoxes.get(selectedBox)
+  const mailboxes = useMemo(() => {
+    const boxes = new Map(loadedBoxes)
+    if (selectedMailbox) boxes.set(selectedMailbox.id, selectedMailbox)
+    return [...boxes.values()]
+  }, [loadedBoxes, selectedMailbox])
+  const composeBoxes = useMailboxes(scope, draft !== null, undefined, { refetchInterval: false })
+  const senderBoxes = useMemo(() => {
+    const boxes = new Map(mailboxes.map(b => [b.id, b]))
+    if (draft?.senderMailbox) boxes.set(draft.senderMailbox.id, draft.senderMailbox)
+    for (const box of composeBoxes.data?.mailboxes ?? []) boxes.set(box.id, box)
+    return [...boxes.values()]
+  }, [composeBoxes.data, mailboxes, draft?.senderMailbox])
+  const facets = useMemo(() => new Map(base?.domains?.map(d => [d.name, d])), [base])
 
   // Group mailboxes by domain for clean tree in Pane 1
   const groupedMailboxes = useMemo(() => {
     const map = new Map<string, MailboxItem[]>()
-    for (const box of mailboxes) {
+    const term = railSearch.trim().toLowerCase()
+    const unique = new Map(rail.data?.pages.flatMap(page => page.mailboxes.map(box => [box.id, box] as const)))
+    if (selectedMailbox && unique.has(selectedMailbox.id)) unique.set(selectedMailbox.id, selectedMailbox)
+    for (const box of unique.values()) {
+      if (railUnreadOnly && !box.unreadCount) continue
+      if (term && ![box.address, box.description, ...(box.aliases ?? []).map(a => a.address)].some(s => s?.toLowerCase().includes(term))) continue
       const dom = box.domain || box.address.split('@').at(-1) || '其他'
       const arr = map.get(dom) || []
       arr.push(box)
       map.set(dom, arr)
     }
     return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b))
-  }, [mailboxes])
+  }, [rail.data, railSearch, railUnreadOnly, selectedMailbox])
+  const pinSelected = selectedBox && !groupedMailboxes.some(([, boxes]) => boxes.some(box => box.id === selectedBox))
 
   // Compute live folder counts scoped to active mailbox or all
   const activeCounts = useMemo(() => {
@@ -212,9 +252,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
     window.addEventListener('focus', refetch)
     document.addEventListener('visibilitychange', visible)
     const stream = typeof EventSource !== 'undefined' ? new EventSource('/api/v1/events') : null
+    let refreshTimer: number | undefined
     let nextToast = 0
     stream?.addEventListener('mail', (event: MessageEvent<string>) => {
-      for (const key of ['messages', 'boxes', 'overview']) void cache.invalidateQueries({ queryKey: [key, scope] })
+      window.clearTimeout(refreshTimer)
+      refreshTimer = window.setTimeout(() => {
+        void cache.invalidateQueries({ queryKey: ['messages', scope] })
+        void cache.invalidateQueries({ queryKey: ['boxes', scope, { limit: 1 }] })
+        void cache.invalidateQueries({ queryKey: ['boxes', scope, 'rail'], type: 'active',
+          predicate: query => ((query.state.data as { pages: unknown[] } | undefined)?.pages.length ?? 0) <= 1 })
+      }, 250)
       try {
         const data = JSON.parse(event.data)
         if (data.createdCount > 0 && Date.now() >= nextToast) {
@@ -224,6 +271,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       } catch { /* A malformed notification still invalidates the list. */ }
     })
     return () => {
+      window.clearTimeout(refreshTimer)
       stream?.close()
       window.removeEventListener('focus', refetch)
       document.removeEventListener('visibilitychange', visible)
@@ -232,8 +280,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
 
   async function refreshMail() {
     try {
-      const result = await api<{ partial: boolean; synced: number; total: number }>(`/api/v1/mailboxes/sync${selectedBox ? `?${new URLSearchParams({ mailbox: selectedBox })}` : ''}`, 'POST', undefined, undefined, user.sessionKey)
-      if (result.partial) toast.error(`同步未完全成功（已同步 ${result.synced}/${result.total} 个邮箱），列表可能不是最新`)
+      const result = await api<{ partial: boolean; synced: number; total: number; failed?: number; deferred?: number }>(`/api/v1/mailboxes/sync${selectedBox ? `?${new URLSearchParams({ mailbox: selectedBox })}` : ''}`, 'POST', undefined, undefined, user.sessionKey)
+      if (result.failed && result.deferred) toast.error(`已同步 ${result.synced} 个，${result.failed} 个失败，其余 ${result.deferred} 个已加入后台队列`)
+      else if (result.deferred && result.deferred > 0) toast.info(`已优先同步前 ${result.synced} 个活跃邮箱，其余 ${result.deferred} 个已加入后台调度队列`)
+      else if (result.partial) toast.error(`同步未完全成功（已同步 ${result.synced}/${result.total} 个邮箱），列表可能不是最新`)
     } catch (err) {
       toast.error('邮箱同步失败，列表可能不是最新', String(err))
     }
@@ -330,9 +380,23 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const draftItems = draftsQuery.data?.items.filter(d => [d.subject, d.snippet, ...d.to].join(' ').toLowerCase().includes(query.toLowerCase())) ?? []
   const selectedItems = items.filter(m => checked.includes(keyOf(m)))
   useEffect(() => { setChecked([]) }, [folder, selectedBox, offset, query, filters, unreadOnly, attachmentsOnly])
-  function replyAll(message: MessageDetail) {
-    const box = mailboxes.find(b => b.id === message.mailboxId)
-    setDraft({ ...quotedDraft(message, true, box), ...replyAllFields(message, box, parseSender(message.from).email), modeLabel: '全部回复' })
+  async function openReply(message: MessageDetail, all = false) {
+    let box = mailboxes.find(b => b.id === message.mailboxId)
+    if (!box) {
+      const params = new URLSearchParams({ address: message.mailboxId, limit: '1' })
+      try {
+        const response = await api<MailboxesResponse>(`/api/v1/mailboxes?${params}`)
+        box = response.mailboxes.find(b => b.id === message.mailboxId)
+      } catch { /* A failed lookup must leave the draft closed. */ }
+      if (!box) {
+        toast.error('无法加载该邮箱别名信息，请重试')
+        return
+      }
+    }
+    const reply = quotedDraft(message, true, box)
+    setDraft({ ...reply, senderMailbox: box, ...(all && {
+      ...replyAllFields(message, box, parseSender(message.from).email), modeLabel: '全部回复',
+    }) })
   }
   async function bulk(action: string) {
     setWorking(true)
@@ -362,8 +426,8 @@ export function MailWorkspacePage({ user }: { user: User }) {
         if (next) setSelectedRef({id:next.id, mailboxId:next.mailboxId, mailboxUid:'mailboxUid' in next ? next.mailboxUid : undefined})
       } else if (!isSent && selectedRef && detail) {
         switch (e.key) {
-          case 'a': replyAll(detail); break
-          case 'r': case 'f': setDraft(quotedDraft(detail,e.key==='r',mailboxes.find(b=>b.id===detail.mailboxId))); break
+          case 'a': case 'r': void openReply(detail, e.key === 'a'); break
+          case 'f': setDraft(quotedDraft(detail, false)); break
           case 'e': case '#': void mutateMessage(detail,{folder:e.key==='e'?'archive':'trash'}); break
           case 's': void mutateMessage(detail,{starred:!detail.starred}); break
           case 'u': void mutateMessage(detail,{unread:!detail.unread}); break
@@ -431,9 +495,9 @@ export function MailWorkspacePage({ user }: { user: User }) {
         </div>
 
         {/* Mailboxes Scope Tree */}
-        <div className="flex-1 border-t border-zinc-200/80 p-3 dark:border-white/[0.06]">
+        <div className="flex min-h-36 flex-1 flex-col border-t border-zinc-200/80 p-3 dark:border-white/[0.06]">
           <p className="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-wider text-zinc-400 uppercase dark:text-zinc-500">
-            邮箱范围 ({mailboxes.length})
+            邮箱范围 ({totalAll})
           </p>
           <button
             type="button"
@@ -461,13 +525,27 @@ export function MailWorkspacePage({ user }: { user: User }) {
             )}
           </button>
 
-          <div className="space-y-3">
-            {groupedMailboxes.map(([domName, boxes]) => (
+          <div className="mb-2 flex items-center gap-1">
+            <input type="search" aria-label="搜索邮箱范围" placeholder="搜索邮箱…" value={railSearch} onChange={e => { setRailSearch(e.target.value); setExpandedDomains({}) }}
+              className="h-7 min-w-0 flex-1 rounded-lg border border-zinc-200/80 bg-white px-2 text-xs dark:border-white/[0.08] dark:bg-[#101219]" />
+            <Button size="xs" variant={railUnreadOnly ? 'secondary' : 'outline'} aria-pressed={railUnreadOnly} onClick={() => setRailUnreadOnly(!railUnreadOnly)}>仅看未读</Button>
+          </div>
+          {pinSelected && <button aria-current="true" onClick={() => switchScope(selectedBox, folder)} className="mb-2 truncate rounded-lg bg-indigo-500/10 p-2 text-left font-mono text-xs text-indigo-600 dark:text-indigo-300">{selectedBox}{!!selectedMailbox?.unreadCount && ` · ${selectedMailbox.unreadCount} 未读`}</button>}
+          <div className="min-h-0 space-y-1 overflow-y-auto">
+            {groupedMailboxes.map(([domName, boxes], i) => {
+              const expanded = expandedDomains[domName] ?? (Boolean(railSearch.trim()) || (base?.domains?.length ?? groupedMailboxes.length) <= 5 || i < 3 || boxes.some(box => box.id === selectedBox))
+              const facet = facets.get(domName)
+              const unread = facet?.unreadCount ?? boxes.reduce((sum, box) => sum + (box.unreadCount ?? 0), 0)
+              return (
               <div key={domName}>
-                <p className="mb-1 truncate px-2.5 font-mono text-[10px] font-semibold text-zinc-400 dark:text-zinc-500">
-                  {domName}
-                </p>
-                <div className="space-y-0.5">
+                <button type="button" aria-expanded={expanded} onClick={() => setExpandedDomains(prev => ({ ...prev, [domName]: !expanded }))}
+                  className="flex w-full items-center gap-1 rounded px-1.5 py-1.5 text-xs text-zinc-500 hover:bg-zinc-200/60 dark:hover:bg-white/[0.05]">
+                  {!expanded && domName === selectedBox.split('@')[1] && <span aria-label="当前邮箱所在域" className="h-2 w-2 shrink-0 rounded-full bg-indigo-500" />}
+                  <ChevronRight size={12} className={expanded ? 'shrink-0 rotate-90' : 'shrink-0'} />
+                  <span className="flex-1 truncate text-left font-mono">{domName}</span><span className="tabular-nums">{facet?.count ?? boxes.length}</span>
+                  {unread > 0 && <span className="rounded bg-indigo-500/10 px-1.5 text-indigo-600 tabular-nums dark:text-indigo-300">{unread} 未读</span>}
+                </button>
+                {expanded && <div className="space-y-0.5">
                   {boxes.map((box) => {
                     const active = selectedBox === box.id
                     const local = box.address.split('@')[0]
@@ -496,9 +574,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
                       </button>
                     )
                   })}
-                </div>
+                </div>}
               </div>
-            ))}
+            )})}
+            {rail.isError && <Button size="xs" variant="ghost" onClick={() => void rail.refetch()}>重试加载邮箱</Button>}
+            {rail.hasNextPage && <Button size="xs" variant="outline" loading={rail.isFetchingNextPage} onClick={() => void rail.fetchNextPage()}>加载更多邮箱</Button>}
           </div>
         </div>
       </aside>
@@ -516,13 +596,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
           <div className="flex gap-2 md:hidden">
             <select
               value={selectedBox}
-              onChange={(e) => switchScope(e.target.value, folder)}
+              aria-label="选择邮箱范围"
+              onChange={e => { if (e.target.value === 'load-more') void boxesQuery.fetchNextPage(); else switchScope(e.target.value, folder) }}
               className="h-8 min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2 font-mono text-xs dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="">全部邮箱</option>
+              {selectedBox && !mailboxes.some(b => b.id === selectedBox) && <option value={selectedBox}>{selectedBox}</option>}
+              {boxesQuery.hasNextPage && <option value="load-more">加载更多邮箱</option>}
               {mailboxes.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.address}
+                  {b.address}{!!b.unreadCount && ` · ${b.unreadCount} 未读`}
                 </option>
               ))}
             </select>
@@ -825,8 +908,8 @@ export function MailWorkspacePage({ user }: { user: User }) {
                   <ArrowLeft className="h-3.5 w-3.5" />
                   列表
                 </Button>
-                <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, true, mailboxes.find(box => box.id === detail.mailboxId)))}><Reply size={14} />回复</Button>
-                {(detail.toAddresses.length > 1 || detail.cc.length > 0) && <Button size="xs" variant="outline" onClick={()=>replyAll(detail)}><ReplyAll size={14}/>全部回复</Button>}
+                <Button size="xs" variant="outline" onClick={() => void openReply(detail)}><Reply size={14} />回复</Button>
+                {(detail.toAddresses.length > 1 || detail.cc.length > 0) && <Button size="xs" variant="outline" onClick={() => void openReply(detail, true)}><ReplyAll size={14}/>全部回复</Button>}
                 <Button size="xs" variant="outline" onClick={() => setDraft(quotedDraft(detail, false))}><Forward size={14} />转发</Button>
                 <Button
                   variant="outline"
@@ -1084,7 +1167,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       </article>
       <Modal open={help} onClose={()=>setHelp(false)} size="sm" title="键盘快捷键"><dl className="grid grid-cols-2 gap-2 text-sm">{Object.entries({'j / k':'下一封 / 上一封',c:'写邮件',r:'回复',a:'全部回复',f:'转发',e:'归档','#':'移至回收站',s:'切换星标',u:'切换已读状态','?':'快捷键帮助'}).map(([key,label])=><div className="flex items-center gap-2" key={key}><dt><kbd className="rounded border px-1.5">{key}</kbd></dt><dd>{label}</dd></div>)}</dl></Modal>
       <ComposeDrawer sessionKey={user.sessionKey} open={draft !== null} initialDraft={draft ?? undefined} onClose={() => setDraft(null)}
-        defaultMailbox={selectedBox} mailboxes={mailboxes} isAdmin={user.admin} username={scope} />
+        defaultMailbox={selectedBox} mailboxes={senderBoxes} isAdmin={user.admin} username={scope} />
     </div>
   )
 }

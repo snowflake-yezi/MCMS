@@ -33,6 +33,7 @@ import {
   useMailboxes,
 } from '../api/queries'
 import type { DNSRecord, DNSView, Domain, RegistrationLookup } from '../api/types'
+import { QuotaPicker, useQuotaChoice, quotaLabel } from '../components/ui/QuotaPicker'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
@@ -732,11 +733,14 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
   const client = useQueryClient()
   const toast = useToast()
   const allBoxes = useMailboxes(username, true)
+  const quota = useQuotaChoice(domain.defaultQuotaBytes ?? null)
+  const effective = domain.effectiveDefaultQuotaBytes ?? domain.defaultQuotaBytes ?? allBoxes.data?.defaultQuotaBytes
+  const currentQuota = effective == null ? '—' : quotaLabel(effective)
   const [target, setTarget] = useState(domain.catchAll || '')
   const [pauseModal, setPauseModal] = useState(false)
 
   const update = useMutation({
-    mutationFn: (payload: { enabled: boolean } | { catchAll: string }) =>
+    mutationFn: (payload: { enabled: boolean } | { catchAll: string } | { defaultQuotaBytes: number | null }) =>
       api(domainPath(domain.id), 'PATCH', payload),
     onSuccess: async (_, vars) => {
       setPauseModal(false)
@@ -744,7 +748,10 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
         client.invalidateQueries({ queryKey: ['domains', username] }),
         client.invalidateQueries({ queryKey: ['overview', username] }),
       ])
-      if ('catchAll' in vars) {
+      if ('defaultQuotaBytes' in vars) {
+        await client.invalidateQueries({ queryKey: ['boxes', username] })
+        toast.success('新建邮箱默认配额已更新', domain.name)
+      } else if ('catchAll' in vars) {
         toast.success('泛收件路由已更新', vars.catchAll ? `未知地址将投递至 ${vars.catchAll}` : '已关闭 Catch-all 泛收件')
       } else {
         toast.success(vars.enabled ? '域名已恢复启用' : '域名已暂停收信', domain.name)
@@ -793,6 +800,14 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
           </Button>
         </form>
       </div>
+
+      <section className="space-y-3 rounded-xl border border-zinc-200/80 p-4 dark:border-white/[0.08]">
+        <h4 className="text-sm font-semibold">新建邮箱默认配额</h4>
+        <p className="text-xs text-zinc-500">{domain.defaultQuotaBytes == null ? `继承全站默认（${currentQuota}）` : domain.defaultQuotaBytes === 0 ? '本域不限制' : `本域独立设置（${currentQuota}）`}</p>
+        <QuotaPicker label="配额策略" choice={quota} inheritLabel="继承全站默认" />
+        <Button size="sm" loading={update.isPending} disabled={!quota.valid || quota.value === (domain.defaultQuotaBytes ?? null)}
+          onClick={() => update.mutate({ defaultQuotaBytes: quota.value })}>保存域名默认配额</Button>
+      </section>
 
       {/* Domain Status Card */}
       <div
@@ -1131,7 +1146,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                 {tab === 'mailboxes' && <DomainMailboxesTab domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab
-                    key={`${active.id}:${active.catchAll}:${active.enabled}`}
+                    key={`${active.id}:${active.catchAll}:${active.enabled}:${active.defaultQuotaBytes}`}
                     domain={active}
                     username={username}
                   />

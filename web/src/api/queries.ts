@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { api } from './client'
 import type {
   DeliveryEntry,
@@ -14,6 +14,7 @@ import type {
   DomainRelayRoute,
   MailRule,
   MailboxesResponse,
+  MailboxQueryParams,
   MessagesResponse,
   OutboundRelay,
   OverviewData,
@@ -124,14 +125,49 @@ export function useSentDetail(username: string, id: string | null) {
   })
 }
 
-export function useMailboxes(username: string, enabled = true) {
+function mailboxList(params?: MailboxQueryParams) {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined && value !== '' && value !== false) search.set(key, String(value))
+  }
+  return `/api/v1/mailboxes${search.size ? `?${search}` : ''}`
+}
+
+export function useMailboxDefaults(username: string, enabled = true) {
+  return useQuery({ queryKey: ['mailbox-defaults', username], enabled,
+    queryFn: ({ signal }) => api<{ defaultQuotaBytes: number }>('/api/v1/admin/mailbox-defaults', 'GET', undefined, signal),
+  })
+}
+
+export function useMailboxRail(username: string, q: string, unreadOnly: boolean) {
+  const limit = 100
+  return useInfiniteQuery({
+    queryKey: ['boxes', username, 'rail', q, unreadOnly],
+    initialPageParam: 0,
+    queryFn: ({ signal, pageParam }) => api<MailboxesResponse>(mailboxList({ q, unreadOnly, limit, offset: pageParam }), 'GET', undefined, signal),
+    getNextPageParam: (last, _pages, offset) => (last.hasMore ?? offset + limit < (last.total ?? 0)) ? offset + limit : undefined,
+    refetchInterval: false,
+    retry: false,
+  })
+}
+
+export function useMailboxes(username: string, enabled = true, params?: MailboxQueryParams,
+  { staleTime = 0, refetchInterval = 10_000 }: { staleTime?: number; refetchInterval?: number | false } = {}) {
+  const url = mailboxList(params)
+  const paged = url.includes('?')
   return useQuery({
-    queryKey: ['boxes', username],
+    queryKey: paged ? ['boxes', username, params] : ['boxes', username],
+    placeholderData: params?.offset !== undefined ? keepPreviousData : undefined,
     enabled,
     retry: false,
-    refetchInterval: 10_000,
-    queryFn: ({ signal }) => api<MailboxesResponse>('/api/v1/mailboxes', 'GET', undefined, signal),
+    staleTime,
+    refetchInterval,
+    queryFn: ({ signal }) => api<MailboxesResponse>(url, 'GET', undefined, signal),
   })
+}
+
+export function useMailboxSummary(username: string) {
+  return useMailboxes(username, true, { limit: 1 }, { staleTime: 10_000, refetchInterval: 30_000 })
 }
 
 export function useDomainDNS(username: string, domainId: string) {

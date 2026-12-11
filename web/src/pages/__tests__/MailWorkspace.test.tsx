@@ -114,6 +114,8 @@ it('refetches on pushes and visibility, and synchronizes on manual refresh', asy
 })
 
 it.each([
+  [() => ({ partial: true, synced: 63, failed: 1, deferred: 1, total: 65 }), '已同步 63 个，1 个失败，其余 1 个已加入后台队列'],
+  [() => ({ partial: true, synced: 10, deferred: 73, total: 83 }), '已优先同步前 10 个活跃邮箱，其余 73 个已加入后台调度队列'],
   [() => ({ partial: true, synced: 1, total: 2 }), '同步未完全成功（已同步 1/2 个邮箱），列表可能不是最新'],
   [() => Response.json({ error: '暂时无法同步邮箱，请稍后重试' }, { status: 502 }), '邮箱同步失败，列表可能不是最新'],
   [() => { throw new Error('offline') }, '邮箱同步失败，列表可能不是最新'],
@@ -126,6 +128,38 @@ it.each([
   await waitFor(() => expect(reads()).toBeGreaterThan(before))
 })
 
+it('loads and searches the mailbox rail independently of the active inbox', async () => {
+  const other = { id: 'remote@other.net', address: 'remote@other.net', unreadCount: 4 }
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) {
+      const next = url.searchParams.get('offset') === '100'
+      const search = url.searchParams.has('q')
+      return { mailboxes: next ? [other] : search ? [box, other] : [box], totalAll: 2480, hasMore: !next && !search, summary: { unread: 19 } }
+    }
+    if (url.pathname.endsWith('/messages')) return { items, hasMore: false }
+    return { count: 0, total: 0 }
+  })
+  renderConsole(<MailWorkspacePage user={{ name: 'owner', admin: false, sessionKey: '', principalKey: 'owner' }} />, `/mail?mailbox=${box.id}`)
+  const rail = within(screen.getByRole('complementary'))
+  await rail.findByText('邮箱范围 (2480)')
+  const group = rail.getByRole('button', { name: /example.org 1/ })
+  await userEvent.click(group)
+  expect(group).toHaveAttribute('aria-expanded', 'false')
+  expect(within(group).getByLabelText('当前邮箱所在域')).toBeVisible()
+  expect(rail.queryByTitle(box.address)).toBeNull()
+  await userEvent.click(group)
+  await userEvent.click(rail.getByRole('button', { name: '加载更多邮箱' }))
+  expect(await rail.findByTitle(other.address)).toBeVisible()
+  expect(request.mock.calls.some(([url]) => url.searchParams.get('offset') === '100')).toBe(true)
+  await userEvent.type(rail.getByLabelText('搜索邮箱范围'), 'remote')
+  await userEvent.click(rail.getByRole('button', { name: '仅看未读' }))
+  await waitFor(() => expect(request.mock.calls.some(([url]) => url.searchParams.get('q') === 'remote' && url.searchParams.get('unreadOnly') === 'true')).toBe(true))
+  expect(await rail.findByTitle(other.address)).toBeVisible()
+  expect(rail.queryByTitle(box.address)).toBeNull()
+  expect(rail.getByRole('button', { name: box.id })).toHaveAttribute('aria-current', 'true')
+  expect(screen.getByLabelText('选择邮件 Project update')).toBeVisible()
+})
+
 it('shows Cc and restores the selected junk message', async () => {
   const request = await openWorkspace('/mail?folder=junk')
   await userEvent.click(screen.getByText(items[0].subject))
@@ -133,4 +167,91 @@ it('shows Cc and restores the selected junk message', async () => {
   expect(screen.getByText('此邮件位于垃圾箱')).toBeVisible()
   await userEvent.click(screen.getByRole('button', { name: '移回收件箱' }))
   expect(request).toHaveBeenCalledWith(new URL(`http://localhost/api/v1/mailboxes/${encodeURIComponent(box.id)}/messages/msg-1`), 'PATCH', { mailboxUid: message.mailboxUid, folder: 'inbox' })
+})
+
+const offPageAddress = 'mailbox-250@example.test'
+const mask = 'masked@example.test'
+const offPageBox = { ...box, id: offPageAddress, address: offPageAddress, inboxUnread: 6, unreadCount: 7,
+  aliases: [{ ...box.aliases![0], address: mask }] }
+const offPageMessage = { ...message, mailboxId: offPageAddress, address: offPageAddress, deliveredTo: [mask],
+  toAddresses: [offPageAddress, mask], cc: [mask, offPageAddress, 'team@example.net'] }
+const workspace = <MailWorkspacePage user={{ name: 'owner', admin: false, sessionKey: '', principalKey: 'owner' }} />
+
+function offPageWorkspace(path = '/mail', lookup = (): unknown => ({ mailboxes: [offPageBox] })) {
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) return url.searchParams.has('address') ? lookup() : { mailboxes: [box] }
+    if (url.pathname.endsWith('/messages')) return { items: [offPageMessage] }
+    if (url.pathname.includes('/messages/')) return offPageMessage
+    if (url.pathname.endsWith('/capabilities')) return { routes: {} }
+    return { count: 0, total: 0 }
+  })
+  renderConsole(workspace, path)
+  return request
+}
+
+it.each(['回复', '全部回复'])('resolves the masked off-page sender before opening %s', async action => {
+  const request = offPageWorkspace()
+  await userEvent.click(await screen.findByText(message.subject))
+  await userEvent.click(await screen.findByRole('button', { name: action }))
+  const drawer = within(await screen.findByRole('dialog'))
+  expect(drawer.getByLabelText(/发件身份/)).toHaveValue(mask)
+  expect(drawer.getByLabelText('发件邮箱')).toHaveValue(offPageAddress)
+  expect(drawer.getByLabelText('移除 reply@example.net')).toBeVisible()
+  expect(drawer.queryByLabelText(`移除 ${mask}`)).toBeNull()
+  expect(drawer.queryByLabelText(`移除 ${offPageAddress}`)).toBeNull()
+  expect(!!drawer.queryByLabelText('移除 team@example.net')).toBe(action === '全部回复')
+  expect(request.mock.calls.some(([url]) => url.searchParams.get('address') === offPageAddress && url.searchParams.get('limit') === '1')).toBe(true)
+})
+
+it.each(['missing', 'error'])('keeps reply closed after a %s lookup and permits retry', async failure => {
+  let retry = false
+  offPageWorkspace('/mail', () => retry ? { mailboxes: [offPageBox] } : failure === 'missing' ? { mailboxes: [] } : new Response(null, { status: 503 }))
+  await userEvent.click(await screen.findByText(message.subject))
+  const reply = await screen.findByRole('button', { name: '回复' })
+  await userEvent.click(reply)
+  expect(await screen.findByText('无法加载该邮箱别名信息，请重试')).toBeVisible()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  retry = true
+  await userEvent.click(reply)
+  expect(await screen.findByLabelText(/发件身份/)).toHaveValue(mask)
+})
+
+it('uses exact mailbox metadata in the pinned rail, folder counts, mobile option and new draft', async () => {
+  offPageWorkspace(`/mail?mailbox=${offPageAddress}`)
+  const rail = within(screen.getByRole('complementary'))
+  expect(await rail.findByRole('button', { name: `${offPageAddress} · 7 未读` })).toHaveAttribute('aria-current', 'true')
+  expect(rail.getByRole('button', { name: /收件箱 6/ })).toBeVisible()
+  expect(screen.getByLabelText('选择邮箱范围')).toHaveDisplayValue(`${offPageAddress} · 7 未读`)
+  await userEvent.click(rail.getByRole('button', { name: '写邮件' }))
+  expect(screen.getByLabelText('发件邮箱')).toHaveValue(offPageAddress)
+  expect(within(screen.getByLabelText(/发件身份/)).getByRole('option', { name: mask })).toBeVisible()
+})
+
+it('coalesces 15 pushes into one refresh without replaying ten loaded rail pages', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('EventSource', class { addEventListener = events.addEventListener.bind(events); close() {} })
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) {
+      if (url.searchParams.get('limit') === '1') return { mailboxes: [offPageBox] }
+      const offset = Number(url.searchParams.get('offset'))
+      const address = `page-${offset}@example.org`
+      return { mailboxes: [box, { id: address, address }], hasMore: offset < 900 }
+    }
+    if (url.pathname.endsWith('/messages')) return { items: [] }
+    return { count: 0, total: 0 }
+  })
+  renderConsole(workspace, `/mail?mailbox=${offPageAddress}`)
+  const rail = within(screen.getByRole('complementary'))
+  for (let i = 1; i < 10; i++) {
+    await userEvent.click(await rail.findByRole('button', { name: '加载更多邮箱' }))
+    await rail.findByTitle(`page-${100 * i}@example.org`)
+  }
+  expect(rail.getAllByTitle(box.address)).toHaveLength(1)
+  request.mockClear()
+  for (let i = 0; i < 15; i++) events.dispatchEvent(new MessageEvent('mail', { data: '{}' }))
+  expect(request).not.toHaveBeenCalled()
+  await waitFor(() => expect(request.mock.calls).toHaveLength(3))
+  expect(request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages'))).toHaveLength(1)
+  expect(request.mock.calls.filter(([url]) => url.pathname.endsWith('/mailboxes')).map(([url]) => Object.fromEntries(url.searchParams)))
+    .toEqual(expect.arrayContaining([{ limit: '1' }, { limit: '1', address: offPageAddress }]))
 })

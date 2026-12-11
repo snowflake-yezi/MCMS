@@ -20,8 +20,10 @@ import {
   Users,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { domainPath, useDomains, useMailboxes } from '../api/queries'
-import type { Domain, MailboxAlias, MailboxItem, VacationConfig } from '../api/types'
+import { domainPath, useDomains, useMailboxDefaults, useMailboxes } from '../api/queries'
+import type { Domain, MailboxSortKey, MailboxAlias, MailboxItem, VacationConfig } from '../api/types'
+import { QuotaPicker, quotaLabel, useQuotaChoice } from '../components/ui/QuotaPicker'
+import { RowActionMenu } from '../components/ui/RowActionMenu'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
@@ -41,45 +43,44 @@ import {
   generateSecurePassword,
 } from '../lib/format'
 
-function CreateMailboxDrawer({
+function CreateMailboxModal({
   open,
   onClose,
   username,
   domains,
   initialDomainId,
+  domainsLoading,
+  globalQuota,
 }: {
+  globalQuota?: number
   open: boolean
   onClose: () => void
   username: string
   domains: Domain[]
   initialDomainId: string
+  domainsLoading: boolean
 }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
 
   const activeDomains = useMemo(() => domains.filter((d) => d.enabled !== false), [domains])
-  const [domainId, setDomainId] = useState(
-    () =>
-      initialDomainId && activeDomains.some((d) => d.id === initialDomainId)
-        ? initialDomainId
-        : activeDomains[0]?.id ?? '',
-  )
+  const [selectedDomainId, setSelectedDomainId] = useState<string | null>(null)
   const [localPart, setLocalPart] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [createdAddress, setCreatedAddress] = useState('')
+  const [created, setCreated] = useState<MailboxItem | null>(null)
+  const [description, setDescription] = useState('')
+  const quota = useQuotaChoice(null)
+  const prefix = localPart.trim().toLowerCase()
+  const prefixValid = /^[a-z0-9][a-z0-9._+-]{0,63}$/.test(prefix) && !prefix.endsWith('.') && !prefix.includes('..')
 
-  const effectiveDomainId = activeDomains.some((d) => d.id === domainId)
-    ? domainId
-    : activeDomains[0]?.id ?? ''
-  const selectedDomain = activeDomains.find((d) => d.id === effectiveDomainId)
-  const fullAddress =
-    selectedDomain && localPart.trim()
-      ? `${localPart.trim().toLowerCase()}@${selectedDomain.name}`
-      : ''
+  const selectedDomain = selectedDomainId !== null
+    ? activeDomains.find(d => d.id === selectedDomainId)
+    : initialDomainId ? activeDomains.find(d => d.id === initialDomainId || d.name === initialDomainId) : activeDomains[0]
+  const effective = selectedDomain?.effectiveDefaultQuotaBytes ?? selectedDomain?.defaultQuotaBytes ?? globalQuota
   const strength = evaluatePasswordStrength(password)
 
   function handleGenerate() {
@@ -91,18 +92,19 @@ function CreateMailboxDrawer({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
-    if (busy || !selectedDomain || !fullAddress) return
+    if (busy || !selectedDomain || !prefixValid || !quota.valid || password.length < 12 || password.length > 128) return
     setBusy(true)
     setError('')
     try {
-      const result = await api<{ mailbox: { address: string } }>(
+      const result = await api<{ mailbox: MailboxItem }>(
         `${domainPath(selectedDomain.id)}/mailboxes`,
         'POST',
-        { localPart: localPart.trim().toLowerCase(), password },
+        { localPart: localPart.trim().toLowerCase(), password, ...(description.trim() && { description: description.trim() }),
+          ...(quota.value !== null && { quotaBytes: quota.value }) },
       )
-      setCreatedAddress(result.mailbox.address)
+      setPassword(password)
+      setCreated({ ...result.mailbox, description: result.mailbox.description ?? description.trim(), quotaBytes: result.mailbox.quotaBytes ?? quota.value ?? effective })
       setLocalPart('')
-      setPassword('')
       setShowPassword(false)
       toast.success('邮箱账号已创建', result.mailbox.address)
       await Promise.all([
@@ -118,12 +120,12 @@ function CreateMailboxDrawer({
   }
 
   return (
-    <Drawer
+    <Modal size="md"
       open={open}
       onClose={onClose}
       title="创建邮箱账号"
       description="在已启用域名下开通独立邮箱，同时支持网页聚合访问与标准客户端认证。"
-      footer={
+      footer={!created &&
         <>
           <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
             关闭
@@ -133,14 +135,24 @@ function CreateMailboxDrawer({
             form="create-mailbox-form"
             size="sm"
             loading={busy}
-            disabled={!selectedDomain || !localPart.trim() || password.length < 12}
+            disabled={!selectedDomain || !prefixValid || !quota.valid || password.length < 12}
           >
             确认创建邮箱
           </Button>
         </>
       }
     >
-      {activeDomains.length === 0 ? (
+      {created ? <div className="space-y-4 text-sm">
+        <p className="flex items-center gap-2 font-semibold text-emerald-600"><CheckCircle2 size={16} />邮箱已创建</p>
+        <p className="break-all font-mono">{created.address}</p>
+        <p className="text-xs text-zinc-500">已应用配额：{created.quotaBytes == null ? '—' : quotaLabel(created.quotaBytes)}</p>
+        {created.description && <p className="break-words text-xs">{created.description}</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          <CopyButton value={`${created.address}\n${password}`} label="复制账号与密码" />
+          <Button variant="outline" size="xs" onClick={() => { setPassword(''); setCreated(null); setDescription(''); quota.setMode('inherit'); quota.setCustom('') }}>继续创建下一个</Button>
+          <Button size="xs" onClick={() => { onClose(); navigate(`/mail?mailbox=${encodeURIComponent(created.id || created.address)}`) }}>进入收件箱 →</Button>
+        </div>
+      </div> : domainsLoading ? <div role="status" aria-label="正在加载域名"><Skeleton className="h-16 w-full" /></div> : activeDomains.length === 0 ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
           当前没有处于启用状态的域名。请先前往「域名管理」接入并启用一个域名。
           <div className="mt-3">
@@ -157,32 +169,6 @@ function CreateMailboxDrawer({
         </div>
       ) : (
         <form id="create-mailbox-form" onSubmit={handleSubmit} className="space-y-5">
-          {createdAddress && (
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-3.5 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-              <div className="flex items-start gap-2.5">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <div className="min-w-0 flex-1 text-xs">
-                  <p className="font-semibold text-emerald-800 dark:text-emerald-300">
-                    邮箱已创建并开始同步
-                  </p>
-                  <p className="mt-0.5 font-mono text-emerald-700 dark:text-emerald-200">
-                    {createdAddress}
-                  </p>
-                  <div className="mt-2.5 flex items-center gap-2">
-                    <Button
-                      size="xs"
-                      onClick={() => {
-                        onClose()
-                        navigate(`/mail?mailbox=${encodeURIComponent(createdAddress)}`)
-                      }}
-                    >
-                      进入此邮箱收件箱 →
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
 
           <div>
             <label
@@ -193,16 +179,19 @@ function CreateMailboxDrawer({
             </label>
             <select
               id="mb-domain"
-              value={effectiveDomainId}
-              onChange={(e) => setDomainId(e.target.value)}
+              value={selectedDomain?.id ?? ''}
+              onChange={(e) => setSelectedDomainId(e.target.value)}
               className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
+              {!selectedDomain && <option value="" disabled>请选择域名</option>}
               {activeDomains.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name}
                 </option>
               ))}
             </select>
+            {!selectedDomain && <p role="alert" className="mt-1 text-xs text-amber-600">指定的域名不可用或已暂停，请手动选择一个启用中的域名</p>}
+            <p className="mt-1 text-xs text-zinc-500">本域默认配额：{effective == null ? '—' : quotaLabel(effective)}{effective ? (selectedDomain?.defaultQuotaBytes == null ? '（继承全站默认）' : '（本域自定义）') : ''}</p>
           </div>
 
           <div>
@@ -210,7 +199,7 @@ function CreateMailboxDrawer({
               htmlFor="mb-local"
               className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300"
             >
-              邮箱前缀
+              邮箱地址
             </label>
             <div className="flex overflow-hidden rounded-lg border border-zinc-200 bg-white focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219]">
               <input
@@ -226,12 +215,12 @@ function CreateMailboxDrawer({
                 onChange={(e) => setLocalPart(e.target.value)}
                 className="h-9 min-w-0 flex-1 bg-transparent px-3 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100"
               />
-              <span className="flex items-center border-l border-zinc-200 bg-zinc-50 px-3 font-mono text-xs text-zinc-500 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
+              <span title={selectedDomain?.name} className="max-w-[55%] truncate border-l border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs text-zinc-500 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
                 @{selectedDomain?.name}
               </span>
             </div>
             <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-              支持字母、数字及 <code className="font-mono">. _ + -</code>，创建后即自动开启实时入站同步。
+              {localPart && (prefixValid ? '前缀有效。' : '前缀格式无效。')}支持字母、数字及 <code className="font-mono">. _ + -</code>，创建后即自动开启实时入站同步。
             </p>
           </div>
 
@@ -297,14 +286,11 @@ function CreateMailboxDrawer({
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.025]">
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-              即将创建的完整邮箱地址
-            </p>
-            <p className="mt-1 font-mono text-sm font-semibold text-zinc-900 dark:text-white break-all">
-              {fullAddress || `…@${selectedDomain?.name}`}
-            </p>
-          </div>
+          <QuotaPicker choice={quota} label="初始存储配额" inheritLabel={`遵循默认${effective == null ? '' : ` · ${quotaLabel(effective)}`}`} />
+          <label className="block text-xs font-semibold">账号用途备注（可选）
+            <input value={description} onChange={e => setDescription(e.target.value)} maxLength={120}
+              placeholder="例如：客服工单 / 财务账单 / GitHub 注册" className={`${fieldClass} mt-1.5 w-full`} />
+          </label>
 
           {error && (
             <div
@@ -316,7 +302,7 @@ function CreateMailboxDrawer({
           )}
         </form>
       )}
-    </Drawer>
+    </Modal>
   )
 }
 
@@ -748,15 +734,6 @@ function ClientConfigModal({
   )
 }
 
-const QUOTA_PRESETS: { label: string; bytes: number }[] = [
-  { label: '不限额', bytes: 0 },
-  { label: '256 MB', bytes: 256 * 1024 * 1024 },
-  { label: '512 MB', bytes: 512 * 1024 * 1024 },
-  { label: '1 GB', bytes: 1024 * 1024 * 1024 },
-  { label: '5 GB', bytes: 5 * 1024 * 1024 * 1024 },
-  { label: '10 GB', bytes: 10 * 1024 * 1024 * 1024 },
-]
-
 function MailboxSettingsModal({
   mailbox,
   username,
@@ -768,26 +745,19 @@ function MailboxSettingsModal({
 }) {
   const client = useQueryClient()
   const toast = useToast()
-  const [quotaMB, setQuotaMB] = useState<string>(
-    mailbox?.quotaBytes ? String(Math.round(mailbox.quotaBytes / (1024 * 1024))) : '0',
-  )
+  const quota = useQuotaChoice(mailbox?.quotaBytes ?? 0)
   const [description, setDescription] = useState(mailbox?.description ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   async function handleSave(e: FormEvent) {
     e.preventDefault()
-    if (!mailbox || busy) return
-    const mb = Number(quotaMB)
-    if (Number.isNaN(mb) || mb < 0) {
-      setError('配额必须是非负整数（0 表示不限额）')
-      return
-    }
+    if (!mailbox || busy || !quota.valid) return
     setBusy(true)
     setError('')
     try {
       await api(`/api/v1/admin/mailboxes/${encodeURIComponent(mailbox.address)}/settings`, 'PATCH', {
-        quotaBytes: Math.round(mb) * 1024 * 1024,
+        ...(quota.value !== (mailbox.quotaBytes ?? 0) && { quotaBytes: quota.value }),
         description: description.trim(),
       })
       toast.success('配额与备注已更新', mailbox.address)
@@ -814,47 +784,14 @@ function MailboxSettingsModal({
           <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
             取消
           </Button>
-          <Button type="submit" form="mb-settings-form" size="sm" loading={busy}>
+          <Button type="submit" form="mb-settings-form" size="sm" disabled={!quota.valid} loading={busy}>
             保存至 Stalwart
           </Button>
         </>
       }
     >
       <form id="mb-settings-form" onSubmit={handleSave} className="space-y-4">
-        <div>
-          <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-            磁盘空间配额（MB，0 为不限额）
-          </label>
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {QUOTA_PRESETS.map((p) => {
-              const mbVal = String(Math.round(p.bytes / (1024 * 1024)))
-              const active = quotaMB === mbVal
-              return (
-                <button
-                  key={p.label}
-                  type="button"
-                  onClick={() => setQuotaMB(mbVal)}
-                  className={cn(
-                    'rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
-                    active
-                      ? 'bg-indigo-600 text-white'
-                      : 'border border-zinc-200 bg-zinc-50 text-zinc-700 hover:bg-zinc-100 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-300 dark:hover:bg-zinc-700',
-                  )}
-                >
-                  {p.label}
-                </button>
-              )
-            })}
-          </div>
-          <input
-            type="number"
-            min={0}
-            step={64}
-            value={quotaMB}
-            onChange={(e) => setQuotaMB(e.target.value)}
-            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
-          />
-        </div>
+        <QuotaPicker label="磁盘空间配额" choice={quota} />
 
         <div>
           <label className="mb-1.5 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
@@ -1055,16 +992,49 @@ function VacationDrawer({
   )
 }
 
-export function MailboxesPage({ username, allowedDomains }: { username: string; allowedDomains?: string[] }) {
+const PAGE_SIZE = 50
+const fieldClass = 'h-8 min-w-0 max-w-full rounded-lg border border-zinc-200/80 bg-white px-2.5 text-xs dark:border-white/[0.08] dark:bg-[#101219]'
+
+function DefaultQuotaModal({ username, initial, onClose }: { username: string; initial: number; onClose: () => void }) {
+  const quota = useQuotaChoice(initial, true)
+  const client = useQueryClient()
+  const toast = useToast()
+  const save = useMutation({
+    mutationFn: () => api('/api/v1/admin/mailbox-defaults', 'PUT', { defaultQuotaBytes: quota.value }),
+    onSuccess: async () => {
+      await Promise.all(['mailbox-defaults', 'boxes', 'domains'].map(key => client.invalidateQueries({ queryKey: [key, username] })))
+      toast.success('全站默认配额已更新')
+      onClose()
+    },
+    onError: err => toast.error('保存默认配额失败', err.message),
+  })
+  return <Modal open size="sm" title="默认配额策略" description="单邮箱自定义 > 单域名默认 > 全站默认" onClose={onClose}
+    footer={<Button size="sm" loading={save.isPending} disabled={!quota.valid} onClick={() => save.mutate()}>保存策略</Button>}>
+    <QuotaPicker label="全站默认配额" choice={quota} />
+  </Modal>
+}
+
+export function MailboxesPage({ username, allowedDomains, superAdmin = false }: { username: string; allowedDomains?: string[]; superAdmin?: boolean }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
-  const boxesQuery = useMailboxes(username, true)
+  const [policyOpen, setPolicyOpen] = useState(false)
+  const defaults = useMailboxDefaults(username, superAdmin)
   const domainsQuery = useDomains(username, true)
 
   const [domainFilter, setDomainFilter] = useState('')
   const [search, setSearch] = useState('')
+  const [q, setQ] = useState('')
+  const [unreadOnly, setUnreadOnly] = useState(false)
+  const [sort, setSort] = useState<MailboxSortKey>('address')
+  const [page, setPage] = useState(0)
+  useEffect(() => {
+    if (search.trim() === q) return
+    const timer = window.setTimeout(() => { setQ(search.trim()); setPage(0) }, 250)
+    return () => window.clearTimeout(timer)
+  }, [search, q])
+  const boxesQuery = useMailboxes(username, true, { managed: true, q, domain: domainFilter, sort, unreadOnly, limit: PAGE_SIZE, offset: page * PAGE_SIZE })
   const [configTarget, setConfigTarget] = useState<MailboxItem | null>(null)
   const [aliasTarget, setAliasTarget] = useState<MailboxItem | null>(null)
   const [settingsTarget, setSettingsTarget] = useState<MailboxItem | null>(null)
@@ -1109,44 +1079,32 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
   const domains = domainsQuery.data?.domains ?? []
   const domainMap = useMemo(() => new Map(domains.map((d) => [d.name, d])), [domains])
 
-  const domainNames = useMemo(() => {
-    const set = new Set<string>()
-    domains.forEach((d) => set.add(d.name))
-    allBoxes.forEach((b) => {
-      const dom = b.domain || b.address.split('@').at(-1)
-      if (dom) set.add(dom)
-    })
-    return Array.from(set).sort()
-  }, [domains, allBoxes])
-
-  const filtered = useMemo(() => {
-    const needle = search.trim().toLowerCase()
-    return allBoxes.filter((b) => {
-      const dom = b.domain || b.address.split('@').at(-1) || ''
-      if (domainFilter && dom.toLowerCase() !== domainFilter.toLowerCase()) return false
-      if (
-        needle &&
-        !b.address.toLowerCase().includes(needle) &&
-        !(b.aliases ?? []).some((a) => a.address.toLowerCase().includes(needle))
-      ) {
-        return false
-      }
-      return true
-    })
-  }, [allBoxes, domainFilter, search])
+  const data = boxesQuery.data
+  const total = data?.total ?? allBoxes.length
+  const totalAll = data?.totalAll ?? total
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const summary = data?.summary
+  const globalQuota = defaults.data?.defaultQuotaBytes ?? data?.defaultQuotaBytes
+  const facets = new Map(domains.map(domain => [domain.name, domain.mailboxCount ?? 0]))
+  for (const facet of data?.domains ?? []) facets.set(facet.name, facet.count)
+  useEffect(() => {
+    if (data && !boxesQuery.isPlaceholderData && page >= totalPages) setPage(totalPages - 1)
+  }, [page, totalPages, data, boxesQuery.isPlaceholderData])
 
   return (
-    <div className="animate-mcms-fade-up space-y-5">
+    <div className="space-y-5">
       <PageHeader
         title="邮箱账号管理"
         badge={
           <Badge variant="neutral" className="tabular-nums">
-            {allBoxes.length} 个账号
+            {totalAll} 个账号{(domainFilter || q || unreadOnly) && ` · 筛选 ${total}`}
           </Badge>
         }
         description="统一管理全站所有域名下的邮箱账号、别名/掩码地址、存储空间与客户端密码；也可通过开放 API 远程批量创建。"
         actions={
           <>
+            {superAdmin ? <Button variant="outline" size="sm" disabled={globalQuota == null} onClick={() => setPolicyOpen(true)}>默认配额策略</Button>
+              : globalQuota != null && <span className="text-xs text-zinc-500" title="在域名管理 → 域名设置中配置本域默认配额">全站默认配额：{quotaLabel(globalQuota)}</span>}
             <Button
               variant="outline"
               size="sm"
@@ -1166,52 +1124,33 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
 
       {/* Filter Bar + Table Card */}
       <Card className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/60 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setDomainFilter('')}
-              className={cn(
-                'h-7 rounded-lg px-2.5 text-xs font-medium transition-all cursor-pointer',
-                domainFilter === ''
-                  ? 'bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500'
-                  : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 dark:bg-white/[0.04] dark:text-zinc-300 dark:ring-white/[0.1] dark:hover:bg-white/[0.08]',
-              )}
-            >
-              全部域名 ({allBoxes.length})
-            </button>
-            {domainNames.map((name) => {
-              const count = allBoxes.filter(
-                (b) => (b.domain || b.address.split('@').at(-1)) === name,
-              ).length
-              return (
-                <button
-                  key={name}
-                  type="button"
-                  onClick={() => setDomainFilter(name)}
-                  className={cn(
-                    'h-7 rounded-lg px-2.5 font-mono text-[11px] font-medium transition-all cursor-pointer',
-                    domainFilter === name
-                      ? 'bg-indigo-600 text-white shadow-2xs dark:bg-indigo-500'
-                      : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 dark:bg-white/[0.04] dark:text-zinc-300 dark:ring-white/[0.1] dark:hover:bg-white/[0.08]',
-                  )}
-                >
-                  {name} <span className="opacity-70">({count})</span>
-                </button>
-              )
-            })}
-          </div>
-
-          <div className="relative w-full sm:w-64">
+        <dl className="grid grid-cols-2 gap-px border-b border-zinc-200/80 bg-zinc-200/80 dark:border-white/[0.08] dark:bg-white/[0.08] lg:grid-cols-4">
+          {[
+            ['账号与别名', `${summary?.mailboxCount ?? totalAll} 个账号 · ${summary?.aliasCount ?? '—'} 个别名`],
+            ['邮件与未读', `${summary?.total ?? '—'} 封 · ${summary?.unread ?? '—'} 未读`],
+            ['累计存储', `${formatBytes(summary?.usedBytes ?? 0)} / ${summary?.quotaBytes ? formatBytes(summary.quotaBytes) : '含不限额'}`],
+            ['全站默认配额', globalQuota == null ? '—' : quotaLabel(globalQuota)],
+          ].map(([name, value]) => <div key={name} className="bg-white px-4 py-3 dark:bg-[#101219]"><dt className="text-[11px] text-zinc-500">{name}</dt><dd className="mt-1 text-sm font-semibold tabular-nums">{value}</dd></div>)}
+        </dl>
+        <div className="flex flex-wrap items-center gap-2 border-b border-zinc-200/80 p-3 dark:border-white/[0.08]">
+          <select aria-label="按域名筛选" className={fieldClass} value={domainFilter} onChange={e => { setDomainFilter(e.target.value); setPage(0) }}>
+            <option value="">全部域名 ({totalAll})</option>
+            {[...facets.keys()].sort().map(name => <option key={name} value={name}>{name} ({facets.get(name)})</option>)}
+          </select>
+          <div className="relative min-w-40 flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="过滤邮箱或别名地址…"
+              aria-label="搜索邮箱、备注或别名" placeholder="搜索邮箱、备注或别名…"
               className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
+          <Button size="xs" variant={unreadOnly ? 'secondary' : 'outline'} aria-pressed={unreadOnly} onClick={() => { setUnreadOnly(!unreadOnly); setPage(0) }}>仅看未读</Button>
+          <select aria-label="排序方式" className={fieldClass} value={sort} onChange={e => { setSort(e.target.value as MailboxSortKey); setPage(0) }}>
+            <option value="address">按地址 A–Z</option><option value="unread">未读最多</option><option value="usage">存储占比最高</option><option value="recent">最近收信</option>
+          </select>
         </div>
 
         {/* DataTable */}
@@ -1225,17 +1164,17 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
           <div className="p-6 text-center text-xs text-rose-600 dark:text-rose-400">
             读取邮箱列表失败：{boxesQuery.error.message}
           </div>
-        ) : filtered.length === 0 ? (
+        ) : allBoxes.length === 0 ? (
           <EmptyState
             icon={<Users className="h-5 w-5" />}
-            title={allBoxes.length ? '没有符合筛选条件的邮箱' : '尚未创建任何邮箱账号'}
+            title={totalAll ? '没有符合筛选条件的邮箱' : '尚未创建任何邮箱账号'}
             description={
-              allBoxes.length
+              totalAll
                 ? '尝试清空搜索关键词或切换上方域名筛选。'
                 : '点击右上角「创建邮箱」立即在已启用域名下开通第一个账号。'
             }
             action={
-              !allBoxes.length && (
+              !totalAll && (
                 <Button size="sm" onClick={() => openCreate()}>
                   <Plus className="h-3.5 w-3.5" />
                   创建第一个邮箱
@@ -1245,7 +1184,7 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <table className="w-full min-w-[680px] text-left text-xs">
               <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                 <tr className="whitespace-nowrap">
                   <th className="px-5 py-3">邮箱地址与别名</th>
@@ -1253,11 +1192,11 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                   <th className="px-3.5 py-3 text-right">邮件 / 未读</th>
                   <th className="px-3.5 py-3">存储配额</th>
                   <th className="px-3.5 py-3">最近收信</th>
-                  <th className="px-5 py-3 text-right">管理操作</th>
+                  <th className="px-5 py-3 text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
-                {filtered.map((box) => {
+                {allBoxes.map((box) => {
                   const domName = box.domain || box.address.split('@').at(-1) || ''
                   const dom = domainMap.get(domName)
                   const local = box.address.split('@')[0] || '?'
@@ -1267,8 +1206,8 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                       key={box.id}
                       className="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.035]"
                     >
-                      <td className="px-5 py-3">
-                        <div className="flex items-center gap-3">
+                      <td className="max-w-48 px-3 py-3">
+                        <div className="flex items-center gap-2">
                           <div
                             className={cn(
                               'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg font-mono text-xs font-bold',
@@ -1279,14 +1218,9 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <span className="truncate font-mono text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                              <span title={box.address} className="truncate font-mono text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
                                 {box.address}
                               </span>
-                              {box.description && (
-                                <span className="hidden rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300 xl:inline">
-                                  {box.description}
-                                </span>
-                              )}
                               <CopyButton
                                 value={box.address}
                                 toastLabel="邮箱地址"
@@ -1294,13 +1228,14 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                                 className="opacity-0 group-hover:opacity-100 focus:opacity-100"
                               />
                             </div>
+                            {box.description && <p title={box.description} className="max-w-52 truncate text-[11px] text-zinc-500">{box.description}</p>}
                             {aliases.length > 0 && (
                               <div className="mt-1 flex flex-wrap items-center gap-1">
                                 {aliases.slice(0, 3).map((al) => (
                                   <span
                                     key={al.address}
                                     className={cn(
-                                      'rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/[0.06]',
+                                      'max-w-full truncate rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] dark:bg-white/[0.06]',
                                       al.enabled
                                         ? 'text-zinc-600 dark:text-zinc-300'
                                         : 'text-zinc-400 line-through',
@@ -1343,7 +1278,7 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                           type="button"
                           onClick={() => setSettingsTarget(box)}
                           title="点击调整配额与账号备注"
-                          className="w-36 text-left transition-opacity hover:opacity-80 cursor-pointer"
+                          className="w-24 text-left transition-opacity hover:opacity-80 cursor-pointer"
                         >
                           <QuotaBar
                             usedBytes={box.usedBytes ?? 0}
@@ -1358,51 +1293,6 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                       <td className="px-5 py-3 text-right">
                         <div className="inline-flex items-center justify-end gap-1">
                           <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setSettingsTarget(box)}
-                            title="设置存储配额与备注"
-                          >
-                            <Sliders className="h-3 w-3" />
-                            配额
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setAliasTarget(box)}
-                            title="管理别名与掩码邮箱"
-                          >
-                            <AtSign className="h-3 w-3" />
-                            别名{aliases.length > 0 ? ` (${aliases.length})` : ''}
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setVacationTarget(box)}
-                            title="配置假期自动回复（JMAP Vacation）"
-                          >
-                            <Palmtree className="h-3 w-3" />
-                            休假
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setPasswordTarget(box)}
-                            title="重置独立密码"
-                          >
-                            <KeyRound className="h-3 w-3" />
-                            改密
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => setConfigTarget(box)}
-                            title="标准客户端连接配置"
-                            aria-label="客户端配置"
-                          >
-                            <Server className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
                             variant="primary"
                             size="xs"
                             onClick={() => navigate(`/mail?mailbox=${encodeURIComponent(box.id)}`)}
@@ -1410,16 +1300,14 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
                             <MailOpen className="h-3 w-3" />
                             收件箱
                           </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => setDeleteTarget(box)}
-                            title="删除邮箱账号"
-                            aria-label="删除邮箱账号"
-                            className="text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <RowActionMenu actions={[
+                            { label: '存储配额与备注', icon: Sliders, run: () => setSettingsTarget(box) },
+                            { label: '管理别名', icon: AtSign, count: aliases.length, run: () => setAliasTarget(box) },
+                            { label: '假期自动回复', icon: Palmtree, run: () => setVacationTarget(box) },
+                            { label: '重置密码', icon: KeyRound, run: () => setPasswordTarget(box) },
+                            { label: '客户端配置', icon: Server, run: () => setConfigTarget(box) },
+                            { label: '删除邮箱', icon: Trash2, danger: true, run: () => setDeleteTarget(box) },
+                          ]} />
                         </div>
                       </td>
                     </tr>
@@ -1429,15 +1317,23 @@ export function MailboxesPage({ username, allowedDomains }: { username: string; 
             </table>
           </div>
         )}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 p-3 text-xs text-zinc-500 tabular-nums dark:border-white/[0.08]">
+          <span>显示第 {total ? page * PAGE_SIZE + 1 : 0}–{Math.min(total, (page + 1) * PAGE_SIZE)} 项，共 {total} 个邮箱</span>
+          <div className="flex items-center gap-2"><Button size="xs" variant="outline" disabled={!page} onClick={() => setPage(page - 1)}>上一页</Button>
+            第 {page + 1} / {totalPages} 页<Button size="xs" variant="outline" disabled={page + 1 >= totalPages} onClick={() => setPage(page + 1)}>下一页</Button></div>
+        </div>
       </Card>
 
+      {superAdmin && policyOpen && globalQuota != null && <DefaultQuotaModal username={username} initial={globalQuota} onClose={() => setPolicyOpen(false)} />}
       {/* Drawers & Modals */}
-      <CreateMailboxDrawer
+      <CreateMailboxModal
         key={`${createOpen}-${initialDomain}`}
         open={createOpen}
         onClose={closeCreate}
         username={username}
         domains={domains}
+        domainsLoading={domainsQuery.isPending}
+        globalQuota={globalQuota}
         initialDomainId={initialDomain}
       />
 

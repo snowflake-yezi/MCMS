@@ -16,7 +16,7 @@ export function renderConsole(element: ReactElement, path = '/mail') {
 export function mockApi(handler: (url: URL, method: string, body: Record<string, unknown>) => unknown) {
   const request = vi.fn(handler)
   vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
-    const result = request(new URL(path, 'http://localhost'), options.method ?? 'GET', JSON.parse(String(options.body ?? '{}')))
+    const result = await request(new URL(path, 'http://localhost'), options.method ?? 'GET', JSON.parse(String(options.body ?? '{}')))
     return result instanceof Response ? result : Response.json(result)
   })
   return request

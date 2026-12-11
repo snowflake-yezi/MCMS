@@ -243,7 +243,7 @@ export function App() {
           element={
             <PageLayout user={user} onLogout={handleLogout}>
               <AdminOnly admin={managesDomains}>
-                <MailboxesPage allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
+                <MailboxesPage superAdmin={user.admin} allowedDomains={user.domainAdmin ? user.allowedDomains ?? [] : undefined} username={sessionScope(user)} />
               </AdminOnly>
             </PageLayout>
           }

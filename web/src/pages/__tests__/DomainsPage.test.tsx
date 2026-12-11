@@ -116,3 +116,21 @@ it('renders a redacted certificate summary for a domain admin', async () => {
   expect(modal.queryByRole('button', { name: /展开配置教程/ })).not.toBeInTheDocument()
   expect(modal.queryByText('分步 MX 证书配置教程')).not.toBeInTheDocument()
 })
+
+it('sets and clears the authorized domain quota override', async () => {
+  const domain = { id: 'd', name: 'example.org', enabled: true, defaultQuotaBytes: null, effectiveDefaultQuotaBytes: 1024 ** 3 }
+  const request = mockApi((url, method, body) => {
+    if (method === 'PATCH') Object.assign(domain, body, { effectiveDefaultQuotaBytes: body.defaultQuotaBytes ?? 1024 ** 3 })
+    if (url.pathname.endsWith('/domains')) return { domains: [domain] }
+    if (url.pathname.endsWith('/dns')) return { records: [], checks: [] }
+    return {}
+  })
+  renderConsole(<DomainsPage username="scoped" superAdmin={false} />)
+  await userEvent.click(await screen.findByRole('button', { name: '路由与域名状态' }))
+  for (const [name, bytes, caption] of [['5 GB', 5 * 1024 ** 3, '本域独立设置（5 GB）'], ['继承全站默认', null, '继承全站默认（1 GB）']] as const) {
+    await userEvent.click(screen.getByRole('button', { name }))
+    await userEvent.click(screen.getByRole('button', { name: '保存域名默认配额' }))
+    expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/admin/domains/d'), 'PATCH', { defaultQuotaBytes: bytes })
+    expect(await screen.findByText(caption)).toBeVisible()
+  }
+})

@@ -549,6 +549,10 @@ type mailboxScope struct {
 }
 
 func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
+	return api.authorizedMailboxPage(w, r, mailboxPage{})
+}
+
+func (api *API) authorizedMailboxPage(w http.ResponseWriter, r *http.Request, page mailboxPage) (mailboxScope, bool) {
 	active, ok := api.currentSession(r)
 	if !ok {
 		fail(w, 401, "请先登录")
@@ -558,6 +562,19 @@ func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mai
 	if status != 0 {
 		fail(w, status, msg)
 		return mailboxScope{}, false
+	}
+	if page.exact || page.managed {
+		// Scope both the stats read and its identity check without mutating session grants.
+		var ids []string
+		owners := make(map[string]string)
+		for _, id := range scope.ids {
+			if (page.exact && id != page.address) || (page.managed && !active.allowDomain(addressDomain(id))) {
+				continue
+			}
+			ids = append(ids, id)
+			owners[id] = scope.owners[id]
+		}
+		scope.ids, scope.owners = ids, owners
 	}
 	return scope, true
 }
@@ -631,13 +648,17 @@ type domainSummary struct {
 	UnreadCount int64  `json:"unreadCount"`
 }
 type mailboxPage struct {
-	term, domain, order string
-	unread              bool
-	limit, offset       int
+	term, domain, order, address string
+	unread, managed, exact       bool
+	limit, offset                int
 }
 
 func parseMailboxPage(params url.Values) (mailboxPage, error) {
-	p := mailboxPage{term: strings.ToLower(strings.TrimSpace(params.Get("q"))), domain: strings.ToLower(strings.TrimSpace(params.Get("domain"))), order: params.Get("sort"), unread: params.Get("unreadOnly") == "true"}
+	normalized := func(key string) string { return strings.ToLower(strings.TrimSpace(params.Get(key))) }
+	p := mailboxPage{
+		address: normalized("address"), exact: params.Has("address"), managed: params.Get("managed") == "true",
+		term: normalized("q"), domain: normalized("domain"), order: params.Get("sort"), unread: params.Get("unreadOnly") == "true",
+	}
 	switch p.order {
 	case "", "address", "usage", "unread", "recent":
 	default:
@@ -700,16 +721,16 @@ func (p mailboxPage) compare(a, b mailboxSummary) int {
 	return cmp.Or(c, strings.Compare(a.Address, b.Address))
 }
 func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
-	ids, records := scope.ids, scope.records
-	if !ok {
-		return
-	}
 	page, err := parseMailboxPage(r.URL.Query())
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
 	}
+	scope, ok := api.authorizedMailboxPage(w, r, page)
+	if !ok {
+		return
+	}
+	ids, records := scope.ids, scope.records
 	var stats map[string]inbox.MailboxStats
 	if api.Store != nil && len(ids) > 0 {
 		stats, err = api.Store.StatsVerified(r.Context(), ids, scope.owners)

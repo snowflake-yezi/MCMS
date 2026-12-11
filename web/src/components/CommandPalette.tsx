@@ -14,7 +14,8 @@ import {
   Users,
   Webhook,
 } from 'lucide-react'
-import type { Domain, MailboxItem } from '../api/types'
+import { useMailboxes } from '../api/queries'
+import type { Domain } from '../api/types'
 import { cn } from '../lib/cn'
 
 interface CommandPaletteProps {
@@ -22,7 +23,7 @@ interface CommandPaletteProps {
   onClose: () => void
   isAdmin: boolean
   domains: Domain[]
-  mailboxes: MailboxItem[]
+  username: string
 }
 
 interface CommandItem {
@@ -35,7 +36,7 @@ interface CommandItem {
   keywords: string
 }
 
-export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: CommandPaletteProps) {
+export function CommandPalette({ open, onClose, isAdmin, domains, username }: CommandPaletteProps) {
   const navigate = useNavigate()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -46,6 +47,13 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
       setActiveIndex(0)
     }
   }, [open])
+
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250)
+    return () => window.clearTimeout(timer)
+  }, [query])
+  const { data } = useMailboxes(username, open, { q: debouncedQuery, limit: 20 }, { refetchInterval: false })
 
   const allItems = useMemo<CommandItem[]>(() => {
     const pages: CommandItem[] = isAdmin
@@ -82,18 +90,18 @@ export function CommandPalette({ open, onClose, isAdmin, domains, mailboxes }: C
         }))
       : []
 
-    const mbItems: CommandItem[] = mailboxes.slice(0, 20).map((m) => ({
+    const mbItems: CommandItem[] = (data?.mailboxes ?? []).map((m) => ({
       id: `mb-${m.address}`,
       group: '邮箱账号',
       title: m.address,
       subtitle: m.description ? `${m.description} · ${m.messageCount ?? 0} 封邮件` : `${m.messageCount ?? 0} 封邮件`,
       to: `/mail?mailbox=${encodeURIComponent(m.address)}`,
       icon: Inbox,
-      keywords: `mailbox ${m.address} ${m.description ?? ''}`,
+      keywords: `mailbox ${m.address} ${m.description ?? ''} ${(m.aliases ?? []).map(a => a.address).join(' ')}`,
     }))
 
     return [...pages, ...domItems, ...mbItems]
-  }, [domains, isAdmin, mailboxes])
+  }, [domains, isAdmin, data])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()

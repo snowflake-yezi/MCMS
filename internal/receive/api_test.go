@@ -259,6 +259,57 @@ func TestMailboxListPages(t *testing.T) {
 		}
 	}
 }
+func TestMailboxExactAndManagedScope(t *testing.T) {
+	const external = "a@external.test"
+	const first = "b@managed.test"
+	const second = "c@managed.test"
+	api := &API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: external}, {Address: first}, {Address: second}, {Address: "hidden@external.test"}}}}
+	router := chi.NewRouter()
+	api.Register(router)
+	api.sessions[sha256.Sum256([]byte("operator"))] = session{
+		identity: auth.SessionRecord{Role: auth.DomainAdmin, AuthSource: auth.DBUser, UserID: "operator", DomainGrants: []string{"managed.test"}},
+		user:     receiveconfig.User{Name: "operator"}, MailboxUIDs: map[string]string{external: "static:" + external}, expires: time.Now().Add(time.Hour),
+	}
+	for _, tc := range []struct {
+		query string
+		want  []string
+		total int
+		more  bool
+	}{
+		{"limit=1", []string{external}, 3, true},
+		{"managed=true&limit=1", []string{first}, 2, true},
+		{"managed=true&limit=1&offset=1", []string{second}, 2, false},
+		{"managed=true&address=+B%40MANAGED.TEST+", []string{first}, 1, false},
+		{"address=a%40external.test", []string{external}, 1, false},
+		{"managed=true&address=a%40external.test", []string{}, 0, false},
+		{"address=hidden%40external.test", []string{}, 0, false},
+		{"address=managed.test", []string{}, 0, false},
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/mailboxes?"+tc.query, nil)
+		r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "operator"})
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		var got struct {
+			Mailboxes       []mailboxSummary
+			Total, TotalAll int
+			Summary         struct{ MailboxCount int }
+			Domains         []domainSummary
+			HasMore         bool
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Mailboxes == nil || len(got.Mailboxes) != len(tc.want) || got.Total != tc.total || got.TotalAll != tc.total || got.Summary.MailboxCount != tc.total || got.HasMore != tc.more {
+			t.Fatalf("%s: %s", tc.query, w.Body.String())
+		}
+		for i, id := range tc.want {
+			if got.Mailboxes[i].ID != id {
+				t.Fatalf("%s: got %s, want %s", tc.query, got.Mailboxes[i].ID, id)
+			}
+		}
+		if strings.HasPrefix(tc.query, "managed=true&limit") && !slices.Equal(got.Domains, []domainSummary{{Name: "managed.test", Count: 2}}) {
+			t.Fatalf("%s facets: %+v", tc.query, got.Domains)
+		}
+	}
+}
+
 func TestMailboxListRejectsReplacementStats(t *testing.T) {
 	pool := openAPITestDB(t)
 	ctx := t.Context()

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react'
 import { cn } from '../../lib/cn'
 
@@ -24,7 +24,18 @@ let nextId = 1
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
 
+  const timers = useRef(new Map<number, number>())
+  useEffect(() => {
+    const pending = timers.current
+    return () => {
+      for (const timer of pending.values()) window.clearTimeout(timer)
+      pending.clear()
+    }
+  }, [])
+
   const dismiss = useCallback((id: number) => {
+    window.clearTimeout(timers.current.get(id))
+    timers.current.delete(id)
     setItems((prev) => prev.filter((item) => item.id !== id))
   }, [])
 
@@ -32,7 +43,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (kind: ToastKind, title: string, description?: string) => {
       const id = nextId++
       setItems((prev) => [...prev.slice(-4), { id, kind, title, description }])
-      window.setTimeout(() => dismiss(id), kind === 'error' ? 5000 : 3200)
+      timers.current.set(id, window.setTimeout(() => dismiss(id), kind === 'error' ? 5000 : 3200))
     },
     [dismiss],
   )

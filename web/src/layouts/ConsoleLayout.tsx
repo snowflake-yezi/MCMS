@@ -24,7 +24,7 @@ import {
   Webhook,
   X,
 } from 'lucide-react'
-import { useDomains, useMailboxes, useOverview } from '../api/queries'
+import { useDomains, useMailboxSummary, useOverview } from '../api/queries'
 import type { User } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { AccountSecurity } from '../components/AccountSecurity'
@@ -71,14 +71,13 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
   const [paletteOpen, setPaletteOpen] = useState(false)
 
   const managesDomains = user.admin || !!user.domainAdmin
-  const boxesQuery = useMailboxes(sessionScope(user), true)
+  const boxesQuery = useMailboxSummary(sessionScope(user))
   const domainsQuery = useDomains(sessionScope(user), managesDomains)
   const overviewQuery = useOverview(sessionScope(user), managesDomains)
 
   const totalUnread = boxesQuery.data?.summary?.unread ?? 0
   const totalJunk = boxesQuery.data?.summary?.junk ?? 0
-  const mailboxes = boxesQuery.data?.mailboxes ?? []
-  const totalBoxes = mailboxes.length
+  const totalBoxes = boxesQuery.data?.totalAll ?? boxesQuery.data?.mailboxes.length ?? 0
   const domains = domainsQuery.data?.domains ?? []
   const attentionDomains = domains.filter((d) => d.health === 'attention' || !d.enabled).length
   const rulesEnabled = overviewQuery.data?.ops?.rulesEnabled ?? 0
@@ -516,7 +515,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
         onClose={() => setPaletteOpen(false)}
         isAdmin={user.admin}
         domains={domains}
-        mailboxes={mailboxes}
+        username={sessionScope(user)}
       />
     </div>
   )

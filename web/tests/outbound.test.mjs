@@ -361,7 +361,7 @@ test('webmail session, draft and send lifecycle', async t => {
           if (offline) throw new Error('network offline')
           return Response.json({user,configured:true})
         }
-        if (path.endsWith('mailboxes')) return Response.json({mailboxes:[{id:box,address:box}]})
+        if (new URL(path, 'http://localhost').pathname === '/api/v1/mailboxes') return Response.json({mailboxes:[{id:box,address:box}]})
         if (path.endsWith('capabilities')) return cap(true)
         if (method === 'POST') return Response.json({id:'saved',revision:1})
         return Response.json({items:[],total:0,count:0})
@@ -385,7 +385,7 @@ test('webmail session, draft and send lifecycle', async t => {
         let active = first
         const {cache,calls} = await mount(t, ({path,method,sessionKey}) => {
           if (path.endsWith('/session')) return Response.json({user:active,configured:true})
-          if (path.endsWith('mailboxes')) return Response.json({mailboxes:[{id:box,address:box}]})
+          if (new URL(path, 'http://localhost').pathname === '/api/v1/mailboxes') return Response.json({mailboxes:[{id:box,address:box}]})
           if (path.endsWith('capabilities')) return cap(true)
           if (method === 'POST') {
             assert.equal(sessionKey,first.sessionKey)
@@ -418,7 +418,7 @@ test('webmail session, draft and send lifecycle', async t => {
       const user={name:'member',principalKey:'p',sessionKey:'s',admin:false}
       const items=['applied','applied_refresh_pending','failed','unattempted'].map((status,i)=>({id:String(i),mailboxId:box,mailboxUid:'incarnation',subject:status,from:box,to:box,receivedAt:'2026-01-01T00:00:00Z',snippet:'test'}))
       const {calls}=await mount(t,({path})=>{
-        if(path.endsWith('mailboxes'))return Response.json({mailboxes:[{id:box,address:box}]})
+        if(new URL(path, 'http://localhost').pathname === '/api/v1/mailboxes')return Response.json({mailboxes:[{id:box,address:box}]})
         if(path.includes('/messages?'))return Response.json({items,hasMore:false})
         if(path.endsWith('/bulk'))return Response.json({appliedCount:2,refreshPendingCount:1,failedCount:1,unattemptedCount:1,results:items.map(m=>({...m,status:m.subject}))})
         return Response.json({count:0,total:0})
@@ -452,7 +452,7 @@ test('webmail session, draft and send lifecycle', async t => {
         if(path.includes('/drafts?'))return Response.json({items:[summary],total:1})
         if(path.endsWith('/drafts/row'))return Response.json({...summary,text:'full draft detail'})
         if(path.endsWith('capabilities'))return cap(true)
-        if(path.endsWith('mailboxes'))return Response.json({mailboxes:[{id:box,address:box}]})
+        if(new URL(path, 'http://localhost').pathname === '/api/v1/mailboxes')return Response.json({mailboxes:[{id:box,address:box}]})
         return Response.json({items:[],total:0})
       },h(App),cache=>cache.setQueryData(['session'],{user,configured:true}))
       assert.ok(calls.some(c=>c.path.includes('drafts/count')));assert.equal(calls.some(c=>c.path.includes('drafts?')),false)

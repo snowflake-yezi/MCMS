@@ -40,6 +40,8 @@ export interface ServiceStatusData {
 }
 
 export interface Domain {
+  defaultQuotaBytes?: number | null
+  effectiveDefaultQuotaBytes?: number
   id: string
   name: string
   enabled: boolean
@@ -112,6 +114,10 @@ export interface VacationConfig {
 }
 
 export interface MailboxesSummary {
+  usedBytes?: number
+  quotaBytes?: number
+  mailboxCount?: number
+  aliasCount?: number
   total: number
   unread: number
   starred: number
@@ -122,7 +128,31 @@ export interface MailboxesSummary {
   trash: number
 }
 
+export interface DomainFacet {
+  name: string
+  count: number
+  unreadCount: number
+}
+
+export type MailboxSortKey = 'address' | 'unread' | 'usage' | 'recent'
+
+export interface MailboxQueryParams {
+  address?: string
+  managed?: boolean
+  q?: string
+  domain?: string
+  sort?: MailboxSortKey
+  unreadOnly?: boolean
+  limit?: number
+  offset?: number
+}
+
 export interface MailboxesResponse {
+  total?: number
+  totalAll?: number
+  hasMore?: boolean
+  domains?: DomainFacet[]
+  defaultQuotaBytes?: number
   mailboxes: MailboxItem[]
   mxHost?: string
   summary?: MailboxesSummary
