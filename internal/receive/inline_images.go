@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"mime"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -17,6 +19,20 @@ const inlineBudget = 3 << 20
 
 var cssCID = regexp.MustCompile(`(?i)url\(\s*["']?(cid:[^()\s"']+)["']?\s*\)`)
 
+func sniffSafeRasterImage(data []byte) string {
+	switch typ := http.DetectContentType(data); typ {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp":
+		return typ
+	}
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "avif", "avis":
+			return "image/avif"
+		}
+	}
+	return ""
+}
+
 func expandInlineImages(ctx context.Context, msg stalwart.Message, download func(context.Context, string) (io.ReadCloser, error)) string {
 	if msg.HTML == "" || len(msg.InlineParts) == 0 {
 		return msg.HTML
@@ -25,9 +41,12 @@ func expandInlineImages(ctx context.Context, msg stalwart.Message, download func
 	defer cancel()
 	parts := map[string]stalwart.InlinePart{}
 	for _, p := range msg.InlineParts {
-		p.Type = strings.ToLower(p.Type)
-		switch p.Type {
-		case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif":
+		typ, _, err := mime.ParseMediaType(p.Type)
+		if err != nil {
+			typ = strings.ToLower(strings.TrimSpace(p.Type))
+		}
+		switch typ {
+		case "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/avif", "application/octet-stream", "":
 			parts[p.CID] = p
 		}
 	}
@@ -50,7 +69,8 @@ func expandInlineImages(ctx context.Context, msg stalwart.Message, download func
 		}
 		data, cached := cache[id]
 		if !cached {
-			if len(cache) >= 20 || ctx.Err() != nil || remaining <= 0 || part.Size > remaining {
+			// JMAP may report the transfer-encoded size. Use it only as a coarse prefilter.
+			if len(cache) >= 20 || ctx.Err() != nil || remaining <= 0 || part.Size > remaining*2 {
 				return ref
 			}
 			cache[id] = ""
@@ -58,17 +78,22 @@ func expandInlineImages(ctx context.Context, msg stalwart.Message, download func
 			if err != nil {
 				return ref
 			}
-			limit := remaining
-			if part.Size > 0 && part.Size < remaining {
-				limit = part.Size + 1
-			}
-			bytes, err := io.ReadAll(io.LimitReader(stream, limit))
+			bytes, err := io.ReadAll(io.LimitReader(stream, remaining+1))
 			stream.Close()
-			remaining -= int64(len(bytes))
-			if err != nil || len(bytes) == 0 || part.Size > 0 && int64(len(bytes)) != part.Size || part.Size == 0 && int64(len(bytes)) == limit {
+			size := int64(len(bytes))
+			if size > remaining {
+				remaining = 0
 				return ref
 			}
-			data = "data:" + part.Type + ";base64," + base64.StdEncoding.EncodeToString(bytes)
+			remaining -= size
+			if err != nil || size == 0 {
+				return ref
+			}
+			sniffed := sniffSafeRasterImage(bytes)
+			if sniffed == "" {
+				return ref
+			}
+			data = "data:" + sniffed + ";base64," + base64.StdEncoding.EncodeToString(bytes)
 			cache[id] = data
 		}
 		if data == "" || len(data) > outputBudget {
