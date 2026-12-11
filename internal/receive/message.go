@@ -119,6 +119,20 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 	}
 	item := inbox.Summarize(box, msg)
 	item.MailboxUID = uid
+	// Include current roles on direct links too (the message may be outside the list page).
+	if len(msg.FolderIDs) > 0 {
+		folderCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		folders, err := client.Folders(folderCtx)
+		cancel()
+		if err == nil {
+			for _, folder := range folders {
+				if folder.Role != "" && has(msg.FolderIDs, folder.ID) {
+					item.FolderRoles = append(item.FolderRoles, folder.Role)
+				}
+			}
+		}
+	}
+	msg.HTML = expandInlineImages(r.Context(), msg, client.Download)
 	answer(w, 200, struct {
 		inbox.Item
 		ReplyTo     []string         `json:"replyTo"`

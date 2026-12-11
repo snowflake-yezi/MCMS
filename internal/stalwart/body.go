@@ -13,17 +13,16 @@ func readHTML(body string, formatted bool) (string, string) {
 	if err != nil {
 		return "", ""
 	}
-	var text, markup strings.Builder
+	if formatted {
+		return "", richHTML(document)
+	}
+	var text strings.Builder
 	var visit func(*htmlnode.Node)
 	visit = func(node *htmlnode.Node) {
-		tag := ""
 		lineBreak := false
 		switch node.Type {
 		case htmlnode.TextNode:
 			text.WriteString(node.Data)
-			if formatted {
-				markup.WriteString(html.EscapeString(node.Data))
-			}
 			return
 		case htmlnode.ElementNode:
 			if node.Namespace != "" {
@@ -34,13 +33,7 @@ func readHTML(body string, formatted bool) (string, string) {
 				return
 			case "p", "div", "ul", "ol", "li", "pre", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "br", "hr":
 				lineBreak = true
-				tag = node.Data
-			case "strong", "b", "em", "i", "u", "s", "code", "sub", "sup", "tbody", "thead", "tfoot":
-				tag = node.Data
 			}
-		}
-		if formatted && tag != "" {
-			markup.WriteString("<" + tag + ">")
 		}
 		if lineBreak && text.Len() != 0 {
 			text.WriteByte('\n')
@@ -48,15 +41,12 @@ func readHTML(body string, formatted bool) (string, string) {
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
 			visit(child)
 		}
-		if formatted && tag != "" && tag != "br" && tag != "hr" {
-			markup.WriteString("</" + tag + ">")
-		}
-		if lineBreak && tag != "br" && tag != "hr" {
+		if lineBreak && node.Data != "br" && node.Data != "hr" {
 			text.WriteByte('\n')
 		}
 	}
 	visit(document)
-	return strings.TrimSpace(text.String()), strings.TrimSpace(markup.String())
+	return strings.TrimSpace(text.String()), ""
 }
 
 func limitUTF8(value string, maximum int) (string, bool) {

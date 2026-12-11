@@ -20,7 +20,7 @@ func TestHTMLOnlyBody(t *testing.T) {
 		t.Fatalf("plain body = %q, truncated = %v", text, clipped)
 	}
 	formatted, clipped := message.body(message.HTMLBody, 2048, true)
-	if clipped || formatted != `<p>您好，<strong>退款</strong> 已到账 &amp; 核对。</p>查看说明` {
+	if clipped || formatted != `<p>您好，<strong>退款</strong> 已到账 &amp; 核对。</p><img src="https://example.invalid/image.png"><a href="https://example.invalid/" target="_blank" rel="noopener noreferrer">查看说明</a>` {
 		t.Fatalf("formatted body = %q, truncated = %v", formatted, clipped)
 	}
 }
@@ -47,5 +47,46 @@ func TestBodyUTF8BudgetAcrossParts(t *testing.T) {
 	message.BodyValues["a"] = part
 	if got, clipped := message.body(message.TextBody, 128, false); !clipped || !strings.HasPrefix(got, "邮件") {
 		t.Errorf("upstream clipping lost: got %q, truncated %v", got, clipped)
+	}
+}
+
+func TestNewsletterHTML(t *testing.T) {
+	raw := `<head><style>@charset "utf-8"; @import "https://invalid"; @media (max-width:600px){.card{width:100%;behavior:url(bad);color:blue}}</style></head><body><style>.footer{color:gray}</style><table bgcolor="#eee" width="600" align="center"><tr><td colspan="2" style="color:red;position:fixed;z-index:expression(1)"><a href="https://example.com">Read</a><img src="https://example.com/logo.png"><img src="cid:logo" onerror="bad"><picture><source srcset="data:image/png;base64,YQ== 1x, javascript:bad 2x, //cdn.example/logo 600w"></picture><img src="data:image/svg+xml,bad"><a href="javascript:bad" onclick="bad">label</a><script>bad</script><iframe>bad</iframe></td></tr></table>`
+	_, got := readHTML(raw, true)
+	for _, want := range []string{`<style>@media`, `.card{width:100%;color:blue;}`, `<style>.footer{color:gray;}</style>`, `<table bgcolor="#eee" width="600" align="center">`, `<td colspan="2" style="color:red;position:static;">`, `<a href="https://example.com" target="_blank" rel="noopener noreferrer">Read</a>`, `<img src="https://example.com/logo.png">`, `<img src="cid:logo">`, `srcset="data:image/png;base64,YQ== 1x, //cdn.example/logo 600w"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	for _, bad := range []string{"onclick", "onerror", "javascript:", "svg+xml", "bad", "<iframe", "<script", "@import", "@charset", "fixed", "expression"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("retained %q", bad)
+		}
+	}
+	text, _ := readHTML(raw, false)
+	if strings.TrimSpace(text) != "Readlabel" {
+		t.Fatal(text)
+	}
+	if css := safeCSS(`p{content:"</StYle><x>";width:2px}`, false); strings.Contains(css, "<") || !strings.Contains(css, "width:2px") {
+		t.Fatal(css)
+	}
+}
+
+func TestNewsletterMediaAndBody(t *testing.T) {
+	_, got := readHTML(`<style media="print">.hide{display:none}</style><style media="print;">.unsafe{display:none}</style><body class="mail-root" dir="rtl" bgcolor="#f4f4f5" style="color:#222" onload="bad"><p>Hello</p></body>`, true)
+	for _, want := range []string{`<style media="print">.hide{display:none;}</style>`, `<div data-mcms-body="1"`, `class="mail-root"`, `dir="rtl"`, `bgcolor="#f4f4f5"`, `style="background-color:#f4f4f5;color:#222;"`, `<p>Hello</p></div>`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "onload") || strings.Contains(got, ".unsafe") {
+		t.Fatal(got)
+	}
+}
+
+func TestCSSCIDsAndSelectors(t *testing.T) {
+	got := safeCSS(`.mail>td{background-image:url('cid:<logo@host>')}`, false)
+	if !strings.Contains(got, `.mail>td{`) || !strings.Contains(got, `cid:logo@host`) {
+		t.Fatal(got)
 	}
 }

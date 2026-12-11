@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"mcms/internal/domain"
 	"mcms/internal/testpg"
 	"os"
 	"testing"
@@ -89,6 +90,9 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	store := New(pool)
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -142,6 +146,13 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	source.messages[featured.ID] = featured
 	source.state = "next"
 	source.change = stalwart.Delta{Changed: []string{featured.ID}, Destroyed: []string{"1"}, State: source.state}
+	notifications := 0
+	store.OnMailboxChanged = func(_ context.Context, id, uid string, created []NewMessageEvent) {
+		if uid != "static:"+mailbox || id != mailbox || len(created) != 0 {
+			t.Fatalf("unexpected change for %s: %v", id, created)
+		}
+		notifications++
+	}
 	source.brokenID = featured.ID
 	if err := store.Sync(ctx, mailbox, source); err == nil {
 		t.Fatal("incomplete JMAP response advanced cursor")
@@ -152,6 +163,15 @@ func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	source.brokenID = ""
 	if err := store.Sync(ctx, mailbox, source); err != nil {
 		t.Fatal(err)
+	}
+	if notifications != 1 {
+		t.Fatalf("change callbacks including failed transaction: %d", notifications)
+	}
+	if err := store.Sync(ctx, mailbox, source); err != nil || notifications != 1 {
+		t.Fatalf("idle sync: %d, %v", notifications, err)
+	}
+	if err := store.Refresh(ctx, mailbox, source, featured.ID); err != nil || notifications != 2 {
+		t.Fatalf("refresh: %d, %v", notifications, err)
 	}
 	if items := search("退款", "archive"); len(items) != 1 || items[0].Unread {
 		t.Fatalf("move and read flag missing: %+v", items)
@@ -201,6 +221,9 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	}
 	defer pool.Close()
 
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	store := New(pool)
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -258,8 +281,22 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	srcB.state = "s1"
 	srcB.change = stalwart.Delta{Created: []string{"b1"}, Changed: []string{"b1"}, State: "s1"}
 
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	store.OnMailboxChanged = func(_ context.Context, id, uid string, _ []NewMessageEvent) {
+		if id == boxA {
+			cancelRequest()
+		}
+	}
+	ruleRan := make(chan bool, 1)
+	store.OnNewMessage = func(ruleCtx context.Context, evt NewMessageEvent) {
+		if evt.Item.MailboxID == boxA {
+			_, bounded := ruleCtx.Deadline()
+			ruleRan <- bounded && ruleCtx.Err() == nil && requestCtx.Err() != nil
+		}
+	}
 	errA := make(chan error, 1)
-	go func() { errA <- store.Sync(ctx, boxA, srcA) }()
+	go func() { errA <- store.Sync(requestCtx, boxA, srcA) }()
 	<-enteredA
 
 	errB := make(chan error, 1)
@@ -278,6 +315,14 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	close(releaseA)
 	if err := <-errA; err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case ok := <-ruleRan:
+		if !ok {
+			t.Fatal("post-commit rule inherited request cancellation or lacked deadline")
+		}
+	default:
+		t.Fatal("post-commit rule did not run")
 	}
 	if err := <-errB; err != nil {
 		t.Fatal(err)

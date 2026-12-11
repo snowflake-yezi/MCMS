@@ -96,7 +96,7 @@ export function SentDetail({ username, id, onBack, onEdit, onDeleted }: {
         {message.status === 'failed' && message.errorMessage && <p className="break-words rounded-xl border border-rose-500/25 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300">{message.errorMessage}</p>}
         <section className={card}>
           {message.html && <div className="flex gap-1">{[true, false].map(mode => <Button key={String(mode)} variant={htmlMode === mode ? 'outline' : 'ghost'} size="xs" aria-pressed={htmlMode === mode} onClick={() => setHtmlMode(mode)}>{mode ? 'HTML' : '纯文本'}</Button>)}</div>}
-          {message.html && htmlMode ? <div className="overflow-hidden rounded-xl border border-zinc-200/80 dark:border-white/[0.08]"><MailHtmlPreview key={message.id} html={message.html} /></div> : <pre className="whitespace-pre-wrap break-words font-sans leading-7">{message.text || '（无文本正文）'}</pre>}
+          {message.html && htmlMode ? <div className="overflow-hidden rounded-xl border border-zinc-200/80 dark:border-white/[0.08]"><MailHtmlPreview sanitized={false} key={message.id} html={message.html} /></div> : <pre className="whitespace-pre-wrap break-words font-sans leading-7">{message.text || '（无文本正文）'}</pre>}
         </section>
         {message.attachments.length > 0 && <section className={card}>
           <h2 className="flex items-center gap-2 font-semibold"><Paperclip size={15} />附件</h2>

@@ -68,6 +68,7 @@ func run() error {
 		smtpProbeAddr = net.JoinHostPort(stalwartHost, "25")
 	}
 	receiver := &receive.API{
+		ShutdownCtx:   ctx,
 		SMTPProbeAddr: smtpProbeAddr,
 		WebHost:       strings.TrimSpace(os.Getenv("MCMS_WEB_HOST")),
 		Secure:        os.Getenv("MCMS_SECURE_COOKIES") == "true",
@@ -136,6 +137,9 @@ func run() error {
 			return err
 		}
 		receiver.Ops = opsStore
+		receiver.Store.OnMailboxChanged = func(_ context.Context, mailboxID, mailboxUID string, events []inbox.NewMessageEvent) {
+			receiver.PublishMailboxChange(mailboxID, mailboxUID, events)
+		}
 		receiver.Store.OnNewMessageTx = integrations.EnqueueNewMessagesTx
 		receiver.Store.OnNewMessage = func(eventCtx context.Context, ev inbox.NewMessageEvent) {
 			receiver.ApplyInboundRules(eventCtx, ev)
@@ -227,7 +231,7 @@ func run() error {
 	if address == "" {
 		address = "127.0.0.1:8080"
 	}
-	server := &http.Server{Addr: address, Handler: httpserver.New(assets, checks, receiver.Register), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, WriteTimeout: 2 * time.Minute}
+	server := &http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Addr: address, Handler: httpserver.New(assets, checks, receiver.Register), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, WriteTimeout: 2 * time.Minute}
 	finished := make(chan error, 1)
 	go func() { finished <- server.ListenAndServe() }()
 	slog.Info("MCMS starting", "address", address)

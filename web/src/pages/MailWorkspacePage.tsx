@@ -188,7 +188,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       offset,
     ],
     enabled: !isDrafts && !isSent && mailboxes.length > 0,
-    refetchInterval: 8_000,
+    refetchInterval: 10_000,
     queryFn: ({ signal }) => {
       const params = new URLSearchParams({
         mailbox: selectedBox,
@@ -202,6 +202,44 @@ export function MailWorkspacePage({ user }: { user: User }) {
       return api<MessagesResponse>(`/api/v1/messages?${params}`, 'GET', undefined, signal)
     },
   })
+
+  const notify = toast.push
+  useEffect(() => {
+    const refetch = () => {
+      for (const key of ['messages', 'boxes']) void cache.refetchQueries({ queryKey: [key, scope], type: 'active' })
+    }
+    const visible = () => { if (document.visibilityState === 'visible') refetch() }
+    window.addEventListener('focus', refetch)
+    document.addEventListener('visibilitychange', visible)
+    const stream = typeof EventSource !== 'undefined' ? new EventSource('/api/v1/events') : null
+    let nextToast = 0
+    stream?.addEventListener('mail', (event: MessageEvent<string>) => {
+      for (const key of ['messages', 'boxes', 'overview']) void cache.invalidateQueries({ queryKey: [key, scope] })
+      try {
+        const data = JSON.parse(event.data)
+        if (data.createdCount > 0 && Date.now() >= nextToast) {
+          nextToast = Date.now() + 3000
+          notify('info', data.folders?.includes('junk') ? '收到新邮件（已归入垃圾箱）' : '收到新邮件')
+        }
+      } catch { /* A malformed notification still invalidates the list. */ }
+    })
+    return () => {
+      stream?.close()
+      window.removeEventListener('focus', refetch)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [cache, scope, notify])
+
+  async function refreshMail() {
+    try {
+      const result = await api<{ partial: boolean; synced: number; total: number }>(`/api/v1/mailboxes/sync${selectedBox ? `?${new URLSearchParams({ mailbox: selectedBox })}` : ''}`, 'POST', undefined, undefined, user.sessionKey)
+      if (result.partial) toast.error(`同步未完全成功（已同步 ${result.synced}/${result.total} 个邮箱），列表可能不是最新`)
+    } catch (err) {
+      toast.error('邮箱同步失败，列表可能不是最新', String(err))
+    }
+    await Promise.all(['messages', 'boxes', 'draft-count', 'sent', 'drafts'].map(key =>
+      cache.refetchQueries({ queryKey: [key, scope], type: 'active' })))
+  }
 
   const detailQuery = useQuery({
     queryKey: ['mail', scope, selectedRef?.mailboxId, selectedRef?.id, selectedRef?.mailboxUid],
@@ -526,7 +564,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => { void listQuery.refetch(); if (isSent) void sentCountQuery.refetch() }}
+              onClick={() => void refreshMail()}
               title="刷新邮件列表"
               aria-label="刷新邮件列表"
               className="h-8.5 w-8.5"
@@ -974,10 +1012,16 @@ export function MailWorkspacePage({ user }: { user: User }) {
                           {detail.to || detail.address}
                         </span>
                       </p>
+                      {!!detail.cc?.length && <p className="break-all text-zinc-500 dark:text-zinc-400">抄送 (Cc)：{detail.cc.join('、')}</p>}
                     </div>
                   </div>
                 </div>
 
+                {(detail.folderRoles ?? items.find(item => keyOf(item) === keyOf(detail))?.folderRoles ?? [folder]).includes('junk') &&
+                  <div className="flex items-center justify-between rounded-xl bg-amber-50 px-4 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                    此邮件位于垃圾箱
+                    <Button size="xs" variant="outline" disabled={working} onClick={() => void mutateMessage(detail, { folder: 'inbox' }, '已移回收件箱')}>移回收件箱</Button>
+                  </div>}
                 {/* Message Body */}
                 <div className="overflow-hidden rounded-2xl border border-zinc-200/85 bg-white shadow-[0_1px_2px_rgba(9,9,11,0.04)] dark:border-white/[0.08] dark:bg-[#0d0f14]">
                   {richHtml && detail.html ? (

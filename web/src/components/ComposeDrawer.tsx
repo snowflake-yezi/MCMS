@@ -431,7 +431,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
           }}>{mode ? 'HTML 代码' : '纯文本'}</Button>)}</div></div>
           <textarea aria-label={htmlMode ? 'HTML 代码' : '纯文本正文'} className={cn(field, 'min-h-44 resize-y leading-relaxed', htmlMode && 'font-mono')} value={htmlMode ? html : text} onChange={e => (htmlMode ? setHtml : setText)(e.target.value)} />
           {htmlMode && <label className="flex items-center gap-2"><input type="checkbox" checked={preview} onChange={e => setPreview(e.target.checked)} />实时预览</label>}
-          {htmlMode && preview && <div className="overflow-hidden rounded-xl border border-zinc-200/85 dark:border-white/[0.08]"><MailHtmlPreview html={html} compact /></div>}
+          {htmlMode && preview && <div className="overflow-hidden rounded-xl border border-zinc-200/85 dark:border-white/[0.08]"><MailHtmlPreview sanitized={false} html={html} compact /></div>}
         </div>
         <label className="flex cursor-pointer flex-wrap items-center gap-2 rounded-xl border border-dashed border-zinc-300 px-4 py-3 focus-within:ring-2 focus-within:ring-indigo-500 dark:border-white/[0.15]" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
           <Paperclip size={15} />选择或拖入附件<span className="ml-auto text-zinc-500">最多 5 个，共 10 MiB</span>

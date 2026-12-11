@@ -129,7 +129,7 @@ export function useMailboxes(username: string, enabled = true) {
     queryKey: ['boxes', username],
     enabled,
     retry: false,
-    refetchInterval: 12_000,
+    refetchInterval: 10_000,
     queryFn: ({ signal }) => api<MailboxesResponse>('/api/v1/mailboxes', 'GET', undefined, signal),
   })
 }

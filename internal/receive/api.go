@@ -37,6 +37,10 @@ type session struct {
 func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
 
 type API struct {
+	ShutdownCtx                                               context.Context
+	syncs                                                     syncCoordinator
+	events                                                    eventHub
+	syncRates                                                 syncLimiter
 	WebHost, SMTPProbeAddr                                    string
 	ProbeMXTLS                                                func(context.Context, string, string) domain.MXTLSReport
 	tlsProbeOnce                                              sync.Once
@@ -71,6 +75,22 @@ type API struct {
 	failures                                                  map[string]failureWindow
 	sweep                                                     time.Time
 	refreshStatic                                             func(context.Context) error
+}
+
+func (api *API) serverContext() context.Context {
+	if api.ShutdownCtx != nil {
+		return api.ShutdownCtx
+	}
+	return context.Background()
+}
+
+func requireSessionKey(w http.ResponseWriter, r *http.Request, active session) bool {
+	keys := r.Header.Values("X-MCMS-Session-Key")
+	if len(keys) == 1 && keys[0] != "" && keys[0] == active.publicKey() {
+		return true
+	}
+	answer(w, http.StatusConflict, map[string]string{"error": "登录会话已变更，请刷新后重试", "code": "session_changed"})
+	return false
 }
 
 func answer(w http.ResponseWriter, status int, body any) {
@@ -111,7 +131,7 @@ func (api *API) currentSession(r *http.Request) (session, bool) {
 	if cached, ok := r.Context().Value(sessionKey{}).(session); ok {
 		return cached, !cached.expires.IsZero()
 	}
-	return api.loadSession(r)
+	return api.loadSession(r, true)
 }
 
 type sessionKey struct{}
@@ -122,13 +142,17 @@ func configVersion(user receiveconfig.User) int64 {
 	sum := sha256.Sum256(encoded)
 	return int64(binary.BigEndian.Uint64(sum[:8]))
 }
-func (api *API) loadSession(r *http.Request) (session, bool) {
+func (api *API) loadSession(r *http.Request, refresh bool) (session, bool) {
 	cookie, err := r.Cookie("mcms_session")
 	if err != nil {
 		return session{}, false
 	}
 	if api.Auth != nil {
-		rec, err := api.Auth.LoadSession(r.Context(), cookie.Value)
+		load := api.Auth.LoadSession
+		if !refresh {
+			load = api.Auth.CheckSession
+		}
+		rec, err := load(r.Context(), cookie.Value)
 		if err != nil {
 			return session{}, false
 		}
@@ -166,7 +190,7 @@ func (api *API) Register(router chi.Router) {
 	group = group.With(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/v1/login" && r.URL.Path != "/api/v1/logout" {
-				active, ok := api.loadSession(r)
+				active, ok := api.loadSession(r, true)
 				if ok && active.identity.Refreshed {
 					cookie, _ := r.Cookie("mcms_session")
 					api.cookie(w, cookie.Value, 12*3600)
@@ -207,6 +231,8 @@ func (api *API) Register(router chi.Router) {
 		api.cookie(w, "", -1)
 		answer(w, 200, map[string]bool{"ok": true})
 	})
+	group.Get("/api/v1/events", api.streamEvents)
+	group.Post("/api/v1/mailboxes/sync", api.syncMailboxes)
 	group.Get("/api/v1/mailboxes", api.listBoxes)
 	group.Get("/api/v1/messages", api.listMessages)
 	group.Get("/api/v1/send/capabilities", api.sendCapabilities)
@@ -520,35 +546,41 @@ type mailboxScope struct {
 }
 
 func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
-	var scope mailboxScope
 	active, ok := api.currentSession(r)
 	if !ok {
 		fail(w, 401, "请先登录")
-		return scope, false
+		return mailboxScope{}, false
 	}
+	scope, status, msg := api.resolveMailboxScope(r, active)
+	if status != 0 {
+		fail(w, status, msg)
+		return mailboxScope{}, false
+	}
+	return scope, true
+}
+
+func (api *API) resolveMailboxScope(r *http.Request, active session) (mailboxScope, int, string) {
+	var scope mailboxScope
 	records, err := api.mailboxRecords(r)
 	if err != nil {
-		fail(w, 503, "读取邮箱身份失败")
-		return scope, false
+		return scope, 503, "读取邮箱身份失败"
 	}
 	scope.records = records
 	scope.user = active.user
 	scope.draftOwner = api.principal(active)
 	if scope.draftOwner == "" {
-		fail(w, 403, "登录身份已变更")
-		return scope, false
+		return scope, 403, "登录身份已变更"
 	}
 	if active.role() == auth.DomainAdmin {
 		scope.senderScope = append([]string{}, active.identity.DomainGrants...)
 	}
 	if !active.user.Admin && active.identity.AuthSource != auth.DBUser {
 		if active.identity.AuthSource == auth.Mailbox && records[active.user.Name].CredVersion != active.identity.CredVersion || !api.bindingsMatch(active, records) {
-			fail(w, 403, "邮箱身份已变更，请重新登录")
-			return scope, false
+			return scope, 403, "邮箱身份已变更，请重新登录"
 		}
 		scope.ids = active.user.Mailboxes
 		scope.owners = active.MailboxUIDs
-		return scope, true
+		return scope, 0, ""
 	}
 	scope.owners = map[string]string{}
 	for _, addr := range api.addresses() {
@@ -560,7 +592,7 @@ func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mai
 			scope.ids = append(scope.ids, addr)
 		}
 	}
-	return scope, true
+	return scope, 0, ""
 }
 func has(values []string, value string) bool {
 	for _, item := range values {

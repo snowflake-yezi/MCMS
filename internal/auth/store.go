@@ -373,7 +373,16 @@ func (s *Store) CreateSession(ctx context.Context, r SessionRecord) error {
 		return e
 	})
 }
-func (s *Store) LoadSession(ctx context.Context, raw string) (r SessionRecord, err error) {
+func (s *Store) LoadSession(ctx context.Context, raw string) (SessionRecord, error) {
+	return s.readSession(ctx, raw, true)
+}
+
+// CheckSession revalidates a long-lived connection without extending its login lifetime.
+func (s *Store) CheckSession(ctx context.Context, raw string) (SessionRecord, error) {
+	return s.readSession(ctx, raw, false)
+}
+
+func (s *Store) readSession(ctx context.Context, raw string, refresh bool) (r SessionRecord, err error) {
 	r.TokenHash = TokenHash(raw)
 
 	err = s.pool.QueryRow(ctx, `SELECT s.auth_source,s.user_id,s.username,
@@ -382,6 +391,9 @@ func (s *Store) LoadSession(ctx context.Context, raw string) (r SessionRecord, e
  FROM mcms_session s LEFT JOIN mcms_user u ON s.auth_source='db_user' AND u.id=s.user_id AND u.enabled AND u.token_version=s.token_version
  LEFT JOIN mcms_managed_mailbox m ON s.auth_source='mailbox' AND m.address=s.username
  WHERE (s.auth_source='db_user' OR NOT EXISTS(SELECT FROM jsonb_each_text(s.mailbox_bindings) b LEFT JOIN mcms_managed_mailbox mb ON mb.address=b.key LEFT JOIN mcms_static_mailbox st ON st.address=b.key WHERE b.value IS DISTINCT FROM coalesce(mb.mailbox_uid,st.mailbox_uid,'static:'||b.key))) AND (s.auth_source<>'mailbox' OR coalesce(m.cred_version,0)=s.cred_version AND (m.address IS NULL OR m.mailbox_uid=s.mailbox_bindings->>s.username)) AND s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND (s.auth_source<>'db_user' OR u.id IS NOT NULL)`, r.TokenHash).Scan(&r.AuthSource, &r.UserID, &r.Username, &r.DisplayName, &r.Role, &r.TokenVersion, &r.DomainGrants, &r.MailboxBindings, &r.CredVersion, &r.ExpiresAt, &r.Refreshed)
+	if !refresh {
+		r.Refreshed = false
+	}
 	if err == nil && r.Refreshed {
 		_, err = s.pool.Exec(ctx, `UPDATE mcms_session SET last_seen_at=now(),expires_at=now()+interval '12 hours' WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND last_seen_at<now()-interval '15 minutes'`, r.TokenHash)
 	}

@@ -24,6 +24,7 @@ type clientEntry struct {
 	client         *stalwart.Client
 	uid, accountID string
 	static         bool
+	work           context.Context
 }
 
 func (api *API) clientForUID(addr, uid string) *stalwart.Client {
@@ -144,12 +145,12 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 				w.cancel()
 			}
 			api.boxesMutex.Lock()
-			api.Clients[addr] = clientEntry{c, uid, accountID, true}
-			api.boxesMutex.Unlock()
 			work, cancel := context.WithCancel(ctx)
+			api.Clients[addr] = clientEntry{client: c, uid: uid, accountID: accountID, static: true, work: work}
+			api.boxesMutex.Unlock()
 			workers[addr] = worker{uid, cancel}
 			if api.Store != nil {
-				go api.Store.Run(work, addr, c, 4*time.Second)
+				go api.pollMailbox(work, addr, uid)
 			}
 		}
 		return nil
@@ -246,9 +247,9 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			work, cancel := context.WithCancel(ctx)
 			workers[addr] = worker{uid, cancel}
 			client.PinAccount(records[addr].AccountID, uid)
-			api.Clients[addr] = clientEntry{client: client, uid: uid, accountID: records[addr].AccountID}
+			api.Clients[addr] = clientEntry{work: work, client: client, uid: uid, accountID: records[addr].AccountID}
 			if api.Store != nil {
-				go api.Store.Run(work, addr, client, 4*time.Second)
+				go api.pollMailbox(work, addr, uid)
 			}
 		}
 	}
@@ -435,10 +436,8 @@ func (api *API) mutateIngress(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		api.audit(r.WithContext(auditCtx), "", "admin", action, "ingress", host, summary, status, metadata)
 	}()
-	keys := r.Header.Values("X-MCMS-Session-Key")
-	if len(keys) != 1 || keys[0] == "" || keys[0] != adminSession(r).publicKey() {
+	if !requireSessionKey(w, r, adminSession(r)) {
 		reason = "session_changed"
-		answer(w, 409, map[string]string{"error": "登录会话已变更，请刷新后重试", "code": reason})
 		return
 	}
 	var settings domain.IngressSettings

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,6 +24,7 @@ type Source interface {
 }
 
 type cursor struct {
+	mailboxUID string
 	emailState string
 	epoch      int64
 	position   int
@@ -40,10 +40,9 @@ func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source)
 	}
 	err := tx.QueryRow(ctx, `SELECT email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state
 		FROM mcms_inbox_sync WHERE mailbox_id = $1 FOR UPDATE`, mailboxID).Scan(&state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState)
-	if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" {
-		var uid string
-		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&uid)
-		if err == nil && uid != bound.MailboxUID() {
+	if err == nil {
+		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&state.mailboxUID)
+		if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" && state.mailboxUID != bound.MailboxUID() {
 			err = ErrMailboxChanged
 		}
 	}
@@ -199,7 +198,7 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 	return filtered, nil
 }
 
-func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string) (bool, error) {
+func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string, changed *bool) (bool, error) {
 	if state.baseline == "" {
 		baseline, err := source.State(ctx)
 		if err != nil {
@@ -225,14 +224,17 @@ func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mai
 	if _, err := applyMessages(ctx, tx, source, mailboxID, state.epoch, roles, ids, nil, nil); err != nil {
 		return false, err
 	}
+	*changed = len(ids) > 0
 	state.queryState = queryState
 	state.position += len(ids)
 	if len(ids) == syncPageSize {
 		return true, nil
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch <> $2`, mailboxID, state.epoch); err != nil {
+	deleted, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch <> $2`, mailboxID, state.epoch)
+	if err != nil {
 		return false, err
 	}
+	*changed = *changed || deleted.RowsAffected() > 0
 	state.emailState = state.baseline
 	state.baseline = ""
 	state.position = 0
@@ -240,7 +242,7 @@ func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mai
 	return true, nil
 }
 
-func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string) (bool, []NewMessageEvent, error) {
+func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string, changed *bool) (bool, []NewMessageEvent, error) {
 	delta, err := source.Changes(ctx, state.emailState, syncPageSize)
 	if errors.Is(err, stalwart.ErrResync) {
 		state.rescan()
@@ -263,6 +265,7 @@ func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mail
 	if err != nil {
 		return false, nil, err
 	}
+	*changed = len(delta.Changed)+len(delta.Destroyed) > 0
 	state.emailState = delta.State
 	return delta.More, events, nil
 }
@@ -274,22 +277,24 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 	}
 	for ctx.Err() == nil {
 		pageCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		var more bool
+		var more, changed bool
+		var mailboxUID string
 		var newEvents []NewMessageEvent
 		err := pgx.BeginFunc(pageCtx, store.pool, func(tx pgx.Tx) error {
 			state, err := loadCursor(pageCtx, tx, mailboxID, source)
 			if err != nil {
 				return err
 			}
+			mailboxUID = state.mailboxUID
 			previous := state
 			if state.roleState != folderSet.signature {
 				state.rescan()
 				state.roleState = folderSet.signature
 			}
 			if state.emailState == "" {
-				more, err = state.snapshot(pageCtx, tx, source, mailboxID, folderSet.roles)
+				more, err = state.snapshot(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
 			} else {
-				more, newEvents, err = state.changes(pageCtx, tx, source, mailboxID, folderSet.roles)
+				more, newEvents, err = state.changes(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
 			}
 			if err != nil || state == previous {
 				return err
@@ -305,9 +310,14 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 			return nil
 		})
 		cancel()
+		if err == nil && changed && store.OnMailboxChanged != nil {
+			store.OnMailboxChanged(ctx, mailboxID, mailboxUID, newEvents)
+		}
 		if err == nil && store.OnNewMessage != nil && len(newEvents) > 0 {
 			for _, evt := range newEvents {
-				store.OnNewMessage(ctx, evt)
+				ruleCtx, cancelRule := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+				store.OnNewMessage(ruleCtx, evt)
+				cancelRule()
 			}
 		}
 		if err != nil || !more {
@@ -324,36 +334,18 @@ func (store *Store) Refresh(ctx context.Context, mailboxID string, source Source
 	if err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+	var mailboxUID string
+	err = pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
 		state, err := loadCursor(ctx, tx, mailboxID, source)
 		if err != nil {
 			return err
 		}
+		mailboxUID = state.mailboxUID
 		_, err = applyMessages(ctx, tx, source, mailboxID, state.epoch, folderSet.roles, []string{id}, nil, nil)
 		return err
 	})
-}
-
-func (store *Store) Run(ctx context.Context, mailboxID string, source Source, interval time.Duration) {
-	if interval <= 0 {
-		interval = 10 * time.Second
+	if err == nil && store.OnMailboxChanged != nil {
+		store.OnMailboxChanged(ctx, mailboxID, mailboxUID, nil)
 	}
-	delay := interval
-	for ctx.Err() == nil {
-		err := store.Sync(ctx, mailboxID, source)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			slog.Warn("mailbox sync will retry", "mailbox", mailboxID, "error", err)
-			delay = min(delay*2, max(interval, 2*time.Minute))
-		} else {
-			delay = interval
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
-	}
+	return err
 }

@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { MailWorkspacePage } from '../MailWorkspacePage'
 import { box, message } from '../../test/fixtures'
 import { mockApi, renderConsole } from '../../test/renderConsole'
@@ -8,8 +8,9 @@ import { mockApi, renderConsole } from '../../test/renderConsole'
 const html = '<img src="https://cdn.example/pixel">'
 const items = [{ ...message, id: 'msg-1', html }, { ...message, id: 'msg-2', subject: 'Project follow-up', html }]
 const identities = items.map(({ mailboxId, mailboxUid, id }) => ({ mailboxId, mailboxUid, id }))
-async function openWorkspace(path = '/mail') {
+async function openWorkspace(path = '/mail', sync = (): unknown => ({ partial: false, synced: 1, total: 1 })) {
   const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes/sync')) return sync()
     if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [box] }
     if (url.pathname.endsWith('/bulk')) return { results: identities.map((item, i) => ({ ...item, status: i ? 'failed' : 'applied' })),
       appliedCount: 1, failedCount: 1, unattemptedCount: 0, refreshPendingCount: 0 }
@@ -25,7 +26,7 @@ async function openWorkspace(path = '/mail') {
 it('requires fresh remote-image consent when switching messages with identical HTML', async () => {
   await openWorkspace()
   const frame = () => screen.getByTitle('安全沙箱邮件正文')
-  const consent = () => screen.getByRole('button', { name: '显示远程图片' })
+  const consent = () => screen.getByRole('button', { name: '显示外部图片' })
   for (const item of items) {
     await userEvent.click(screen.getByText(item.subject))
     expect(await screen.findByRole('heading', { name: item.subject })).toBeVisible()
@@ -84,4 +85,52 @@ it('submits mailbox UIDs in bulk and retains only failed selections', async () =
   expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/messages/bulk'), 'POST', { action: 'mark_read', items: identities })
   await waitFor(() => expect(first).not.toBeChecked())
   expect(second).toBeChecked()
+})
+
+it('refetches on pushes and visibility, and synchronizes on manual refresh', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('EventSource', class {
+    constructor(url: string) { expect(url).toBe('/api/v1/events') }
+    addEventListener = events.addEventListener.bind(events)
+    close = vi.fn()
+  })
+  const request = await openWorkspace()
+  const count = (path: string) => request.mock.calls.filter(([url]) => url.pathname.endsWith(path)).length
+  for (const trigger of [
+    () => events.dispatchEvent(new MessageEvent('mail', { data: JSON.stringify({ createdCount: 1, folders: ['junk'] }) })),
+    () => fireEvent(document, new Event('visibilitychange')),
+    () => fireEvent.focus(window),
+    () => userEvent.click(screen.getByLabelText('刷新邮件列表')),
+  ]) {
+    const before = [count('/messages'), count('/mailboxes')]
+    await trigger()
+    await waitFor(() => {
+      expect(count('/messages')).toBeGreaterThan(before[0])
+      expect(count('/mailboxes')).toBeGreaterThan(before[1])
+    })
+  }
+  expect(screen.getByText('收到新邮件（已归入垃圾箱）')).toBeVisible()
+  expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/mailboxes/sync'), 'POST', {})
+})
+
+it.each([
+  [() => ({ partial: true, synced: 1, total: 2 }), '同步未完全成功（已同步 1/2 个邮箱），列表可能不是最新'],
+  [() => Response.json({ error: '暂时无法同步邮箱，请稍后重试' }, { status: 502 }), '邮箱同步失败，列表可能不是最新'],
+  [() => { throw new Error('offline') }, '邮箱同步失败，列表可能不是最新'],
+] as const)('warns on incomplete refresh and rereads local mail', async (sync, warning) => {
+  const request = await openWorkspace('/mail', sync)
+  const reads = () => request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages')).length
+  const before = reads()
+  await userEvent.click(screen.getByLabelText('刷新邮件列表'))
+  expect(await screen.findByText(warning)).toBeVisible()
+  await waitFor(() => expect(reads()).toBeGreaterThan(before))
+})
+
+it('shows Cc and restores the selected junk message', async () => {
+  const request = await openWorkspace('/mail?folder=junk')
+  await userEvent.click(screen.getByText(items[0].subject))
+  expect(await screen.findByText(/抄送 \(Cc\)：team@example.net/)).toBeVisible()
+  expect(screen.getByText('此邮件位于垃圾箱')).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: '移回收件箱' }))
+  expect(request).toHaveBeenCalledWith(new URL(`http://localhost/api/v1/mailboxes/${encodeURIComponent(box.id)}/messages/msg-1`), 'PATCH', { mailboxUid: message.mailboxUid, folder: 'inbox' })
 })

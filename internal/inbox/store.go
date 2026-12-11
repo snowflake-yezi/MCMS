@@ -31,9 +31,10 @@ type NewMessageEvent struct {
 }
 
 type Store struct {
-	pool           *pgxpool.Pool
-	OnNewMessageTx func(context.Context, pgx.Tx, []NewMessageEvent) error
-	OnNewMessage   func(context.Context, NewMessageEvent)
+	pool             *pgxpool.Pool
+	OnMailboxChanged func(context.Context, string, string, []NewMessageEvent)
+	OnNewMessageTx   func(context.Context, pgx.Tx, []NewMessageEvent) error
+	OnNewMessage     func(context.Context, NewMessageEvent)
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }

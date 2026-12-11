@@ -21,6 +21,7 @@ func (send roundTripFunc) RoundTrip(request *http.Request) (*http.Response, erro
 }
 
 type emailGet struct {
+	BodyProperties      []string
 	IDs                 []string
 	Properties          []string
 	MaxBodyValueBytes   int
@@ -203,5 +204,29 @@ func TestReplyHeaders(t *testing.T) {
 	m := ms[0]
 	if m.MessageID[0] != "<id@example.org>" || !slices.Equal(m.References, []string{"<parent@example.org>"}) || m.ReplyTo[0].Email != "reply@example.org" || m.DeliveredTo[0] != "alias@example.org" {
 		t.Fatal(m)
+	}
+}
+
+func TestDetailInlineParts(t *testing.T) {
+	client := fixtureClient(t, func(args emailGet) (*http.Response, error) {
+		if !slices.Contains(args.Properties, "bodyStructure") {
+			t.Fatal(args.Properties)
+		}
+		for _, name := range []string{"cid", "disposition", "subParts"} {
+			if !slices.Contains(args.BodyProperties, name) {
+				t.Fatal(args.BodyProperties)
+			}
+		}
+		logo := part{BlobID: "blob", CID: "<LOGO>", Disposition: "inline", Type: "image/png", Size: 12}
+		other := part{BlobID: "banner", CID: "<banner@host>", Type: "image/jpeg"}
+		return emailPage(t, []map[string]any{{"id": "m", "attachments": []part{logo}, "bodyStructure": part{SubParts: []part{{SubParts: []part{logo, other}}}}}}, nil), nil
+	})
+	messages, _, err := client.Get(t.Context(), []string{"m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := messages[0]
+	if !slices.Equal(msg.InlineParts, []InlinePart{{"blob", "logo", "image/png", 12}, {"banner", "banner@host", "image/jpeg", 0}}) || len(msg.Attachments) != 1 {
+		t.Fatal(msg)
 	}
 }

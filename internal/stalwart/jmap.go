@@ -41,8 +41,14 @@ type Attachment struct {
 	BlobID, Name, Type string
 	Size               int64
 }
+type InlinePart struct {
+	BlobID, CID, Type string
+	Size              int64
+}
+
 type Message struct {
-	State                                    string `json:"-"`
+	InlineParts                              []InlinePart `json:"-"`
+	State                                    string       `json:"-"`
 	ReplyTo                                  []Address
 	MessageID, InReplyTo, References         []string
 	DeliveredTo                              []string
@@ -254,12 +260,15 @@ func (client *Client) Changes(ctx context.Context, since string, limit int) (Del
 }
 
 type part struct {
-	PartID     string `json:"partId"`
-	BlobID     string `json:"blobId"`
-	Name, Type string
-	Size       int64
+	CID, Disposition string
+	SubParts         []part
+	PartID           string `json:"partId"`
+	BlobID           string `json:"blobId"`
+	Name, Type       string
+	Size             int64
 }
 type email struct {
+	BodyStructure                    part
 	ReplyTo                          []Address
 	MessageID, InReplyTo, References []string
 	DeliveredTo                      string `json:"header:Delivered-To:asText"`
@@ -273,6 +282,27 @@ type email struct {
 		Value       string
 		IsTruncated bool
 	}
+}
+
+func (item email) inlineParts() []InlinePart {
+	var result []InlinePart
+	seen := map[string]bool{}
+	var collect func(part)
+	collect = func(p part) {
+		cid := strings.ToLower(strings.Trim(strings.TrimSpace(p.CID), "<>"))
+		if cid != "" && p.BlobID != "" && !seen[cid] {
+			result = append(result, InlinePart{p.BlobID, cid, p.Type, p.Size})
+			seen[cid] = true
+		}
+		for _, child := range p.SubParts {
+			collect(child)
+		}
+	}
+	for _, p := range item.Attachments {
+		collect(p)
+	}
+	collect(item.BodyStructure)
+	return result
 }
 
 func threadIDs(ids []string) []string {
@@ -296,9 +326,12 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 	}
 	args := map[string]any{
 		"ids":            ids,
-		"bodyProperties": []string{"partId", "blobId", "name", "type", "size"},
+		"bodyProperties": []string{"partId", "blobId", "name", "type", "size", "cid", "disposition", "subParts"},
 	}
 	if partBudget > 0 {
+		if bodyBudget > indexBodyBudget {
+			properties = append(properties, "bodyStructure")
+		}
 		properties = append(properties, "textBody", "htmlBody", "bodyValues")
 		args["fetchTextBodyValues"] = true
 		args["fetchHTMLBodyValues"] = true
@@ -339,6 +372,9 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 		}
 		msg.Text, msg.BodyTruncated = item.body(parts, bodyBudget, false)
 		msg.BodyTruncated = msg.BodyTruncated || partBudget == 0
+		if bodyBudget > indexBodyBudget {
+			msg.InlineParts = item.inlineParts()
+		}
 		if bodyBudget > indexBodyBudget && len(item.HTMLBody) != 0 {
 			var clipped bool
 			msg.HTML, clipped = item.body(item.HTMLBody, bodyBudget, true)
