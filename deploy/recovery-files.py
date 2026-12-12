@@ -154,6 +154,8 @@ def validate(root, manifest, hashes):
 def seal(root, mode, timestamp):
     info = root / '.snapshot'
     manifest = json.loads(info.read_text())
+    require(manifest['schema_format'] == 'legacy' or manifest.get('logical_verified') is True,
+            'Refusing to seal an unverified current backup')
     info.unlink()
     if mode == 'full':
         networks = root / '.networks'
@@ -208,6 +210,8 @@ def prune(root, mode, days):
             require(not path.is_mount(), 'Backup is a mount point')
             manifest = verify(path, 'prune', 'allow-legacy')
             require(manifest['mode'] == mode, 'Wrong backup mode')
+            require(manifest['schema_format'] == 'current' and manifest.get('logical_verified') is True,
+                    'Missing logical verification')
         except (Exception, SystemExit):
             print(f'WARNING: skipping unverified backup {path.name}', file=sys.stderr)
             continue

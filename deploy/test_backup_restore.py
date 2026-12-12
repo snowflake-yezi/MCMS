@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live PG17 recovery drill. Requires Docker, Bash and a free loopback port 54333."""
+"""Live PG17 recovery drill. Requires Docker, Bash and a free loopback port 54335."""
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -21,10 +21,14 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 DEPLOY = Path(__file__).resolve().parent
-NAME = 'mcms-pg-m11'
+NAME = 'mcms-pg-f2'
+PG_PORT = '127.0.0.1:54335:5432'
 SEED = """
 INSERT INTO mcms_user(id,username,role,password_hash) VALUES ('admin','ops','domain_admin','test-hash');
 INSERT INTO mcms_user_domain_grant VALUES ('admin','a.test');
+INSERT INTO mcms_session(token_hash,auth_source,username,role,expires_at) VALUES
+ (repeat('b',64),'db_user','ops','domain_admin',now()+interval '1 day'),
+ (repeat('c',64),'mailbox','ops@a.test','member',now()+interval '1 day');
 INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES
  ('a','a.test',true,'[]'), ('b','b.test',false,'[]');
 INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,quota_bytes,aliases) VALUES
@@ -93,7 +97,7 @@ class RecoveryDrill(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        temp = tempfile.TemporaryDirectory(prefix='mcms-m11-')
+        temp = tempfile.TemporaryDirectory(prefix='mcms-f2-')
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name)
         shared = cls.root / 'shared'
@@ -117,7 +121,7 @@ class RecoveryDrill(unittest.TestCase):
             path.mkdir()
             (path / 'fixture').write_text('synthetic Stalwart data')
 
-        pg = subprocess.check_output(['docker', 'create', '--name', NAME, '-p', '127.0.0.1:54333:5432',
+        pg = subprocess.check_output(['docker', 'create', '--name', NAME, '-p', PG_PORT,
                                       '-e', 'POSTGRES_USER=mcms', '-e', 'POSTGRES_PASSWORD', 'postgres:17-alpine'],
                                      text=True, env=dict(os.environ, POSTGRES_PASSWORD=password)).strip()
         try:
@@ -143,11 +147,27 @@ class RecoveryDrill(unittest.TestCase):
             args = ('--postgres-only', '--postgres-container', pg, '--shared-dir', shared,
                     '--output-dir', cls.root / 'backups')
             cls.good = Path(cls.script('backup-mcms.sh', *args))
+
+            def rejected_snapshot(name, failure):
+                cls.script('backup-mcms.sh', *args, failure=failure)
+                if list(cls.good.parent.iterdir()) != [cls.good]:
+                    raise AssertionError('Failed backup published or left partial files')
+                # Simulate a checksum-valid archive from before the pre-seal audit.
+                path = shutil.copytree(cls.good, cls.root / name)
+                with (path / 'postgres.dump').open('wb') as out:
+                    subprocess.run(['docker', 'exec', pg, 'pg_dump', '-Fc', '-U', 'mcms', 'mcms'],
+                                   check=True, stdout=out)
+                manifest = json.loads((path / 'manifest.json').read_text())
+                del manifest['logical_verified']
+                cls.rehash(path, manifest)
+                return path
+
             docker(*psql, sql='UPDATE mcms_mailbox_stats SET archive_count=archive_count+1')
-            cls.drift = Path(cls.script('backup-mcms.sh', *args))
+            cls.drift = rejected_snapshot('drift', 'mcms_mailbox_stats parity failed')
             docker(*psql, sql="UPDATE mcms_mailbox_stats SET archive_count=archive_count-1; "
                               "UPDATE mcms_sent_message SET mailbox_uid=''")
-            cls.corrupt = Path(cls.script('backup-mcms.sh', *args))
+            cls.corrupt = rejected_snapshot('corrupt', 'Corrupt MCMS rows')
+            cls.script('backup-mcms.sh', *args, '--allow-legacy', failure='Corrupt MCMS rows')
             docker(*psql, sql="ALTER TABLE mcms_sent_message DROP COLUMN mailbox_uid; DROP TABLE mcms_mailbox_stats; "
                               "UPDATE mcms_webhook_subscription SET secret='legacy-hook'; "
                               "UPDATE mcms_outbound_relay SET password='legacy-pass'")
@@ -173,6 +193,8 @@ class RecoveryDrill(unittest.TestCase):
         self.assertTrue(manifest['postgres_version'].startswith('17.'))
         self.assertEqual(manifest['mcms_image'], 'caddy:2-alpine')
         self.assertEqual(manifest['schema_format'], 'current')
+        self.assertIs(manifest['logical_verified'], True)
+        self.assertEqual(manifest['table_counts']['mcms_session'], 2)
         self.assertCountEqual(self.tables, manifest['table_counts'])
         for table, count in {'inbox_message': 24, 'mailbox_stats': 2, 'managed_domain': 2, 'draft': 3,
                              'sent_message': 3, 'webhook_subscription': 1, 'outbound_relay': 1, 'api_key': 1}.items():
@@ -208,6 +230,10 @@ class RecoveryDrill(unittest.TestCase):
         self.preflight_failure(broken, '--apply', '--confirm-destructive', failure='SHA-256')
         self.preflight_failure(self.good, '--apply', failure='--confirm-destructive')
         self.preflight_failure(self.good, '--apply', '--confirm-destructive', failure='PostgreSQL-only')
+        self.preflight_failure(self.good, '--verify-isolated', '--min-sync-seq', '1', failure='requires --apply')
+        for value in ('-1', '1.2', '9223372036854775807'):
+            self.preflight_failure(self.good, '--apply', '--confirm-destructive', '--min-sync-seq', value,
+                                   failure='Invalid --min-sync-seq')
 
     @staticmethod
     def rehash(path, manifest):
@@ -236,6 +262,7 @@ class RecoveryDrill(unittest.TestCase):
     def test_legacy_checkpoint(self):
         self.check_metadata(self.legacy)
         self.assertEqual(json.loads((self.legacy / 'manifest.json').read_text())['schema_format'], 'legacy')
+        self.assertIs(json.loads((self.legacy / 'manifest.json').read_text())['logical_verified'], False)
         self.preflight_failure(self.legacy, '--verify-isolated', failure='--allow-legacy')
         result = self.script('restore-mcms.sh', '--allow-legacy', '--verify-isolated', self.legacy)
         self.assertIn('Verified legacy checkpoint', result)
@@ -266,6 +293,23 @@ class RecoveryDrill(unittest.TestCase):
 
     def test_statistics_drift(self):
         self.script('restore-mcms.sh', '--verify-isolated', self.drift, failure='parity failed')
+
+    def test_unverified_backups_do_not_displace_verified_floor(self):
+        base = self.root / 'floor'
+        base.mkdir()
+        for i, flag in enumerate((True, True, True, True, None, False, 1, 'true')):
+            path = shutil.copytree(self.good, base / f'mcms-postgres-2025010{i+1}T000000Z-abcdefgh')
+            manifest = json.loads((path / 'manifest.json').read_text())
+            if flag is None:
+                del manifest['logical_verified']
+            else:
+                manifest['logical_verified'] = flag
+            self.rehash(path, manifest)
+            os.utime(path, (1, 1))
+        subprocess.run(['python3', '-B', DEPLOY / 'recovery-files.py', 'prune', base, 'postgres', '14'],
+                       capture_output=True, check=True)
+        self.assertCountEqual([p.name for p in base.iterdir()],
+                              [f'mcms-postgres-2025010{i}T000000Z-abcdefgh' for i in range(2, 9)])
 
     def test_retention_preserves_latest_three_per_mode(self):
         base = self.root / 'retention'
@@ -304,7 +348,7 @@ class RecoveryDrill(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'Full apply requires root for chown')
     def test_full_synthetic_apply(self):
         # A random project owns all volumes. Never pass the production file to Compose.
-        project = 'dr-m11-' + secrets.token_hex(6)
+        project = 'dr-f2-' + secrets.token_hex(6)
         shared = shutil.copytree(self.root / 'shared', self.root / 'target')
         (shared / 'smtp-pause.json').write_text(json.dumps({
             'username': 'mcms_rcpt_0123456789abcdef', 'password': self.private[4]}))
@@ -315,7 +359,7 @@ class RecoveryDrill(unittest.TestCase):
         compose.write_text(json.dumps({
             'services': {
                 'postgres': {'image': 'postgres:17-alpine', 'container_name': NAME,
-                             'ports': ['127.0.0.1:54333:5432'], 'volumes': ['pgdata:/var/lib/postgresql/data'],
+                             'ports': [PG_PORT], 'volumes': ['pgdata:/var/lib/postgresql/data'],
                              'environment': {'POSTGRES_PASSWORD': '${MCMS_DB_PASSWORD}', 'POSTGRES_USER': 'mcms'},
                              'healthcheck': {'test': ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'mcms'],
                                              'interval': '1s', 'retries': 60}},
@@ -330,6 +374,16 @@ class RecoveryDrill(unittest.TestCase):
         dc = ('compose', '-p', project, '--env-file', str(shared / 'runtime.env'), '-f', str(compose))
         args = ('--project-name', project, '--compose-file', compose, '--shared-dir', shared)
         try:
+            bad_stop = json.loads(compose.read_text())
+            bad_stop['services']['stalwart']['command'] = ["trap 'exit 1' TERM; while :; do sleep 1; done"]
+            abnormal = self.root / 'abnormal.json'
+            abnormal.write_text(json.dumps(bad_stop))
+            docker(*dc[:-1], str(abnormal), 'up', '-d', '--wait')
+            self.script('backup-mcms.sh', *args, '--compose-file', abnormal, '--output-dir', self.root / 'failed',
+                        failure='Unclean stalwart shutdown (exited:1)')
+            self.assertFalse(list((self.root / 'failed').iterdir()))
+            for service in ('mcms', 'stalwart'):
+                self.assertTrue(docker(*dc, 'ps', '-q', service))
             docker(*dc, 'up', '-d', '--wait')
             pg = docker(*dc, 'ps', '-q', 'postgres')
             with (self.good / 'postgres.dump').open('rb') as dump:
@@ -341,6 +395,8 @@ class RecoveryDrill(unittest.TestCase):
             full = Path(self.script('backup-mcms.sh', *args, '--output-dir', self.root / 'backups'))
             self.check_metadata(full)
             manifest = json.loads((full / 'manifest.json').read_text())
+            self.assertIs(manifest['logical_verified'], True)
+            self.assertEqual(manifest['table_counts']['mcms_session'], 2)
             self.assertTrue(manifest['network_cidrs'])
             apply = ('--apply', '--confirm-destructive')
             wrong = self.changed_key(full, 'wrong-full', 'MCMS_SECRETS_KEY', secrets.token_hex(32))
@@ -375,7 +431,8 @@ class RecoveryDrill(unittest.TestCase):
             self.assertEqual(docker(*dc, 'ps', '-q', 'stalwart'), mail)
             self.assertEqual(docker(*dc, 'ps', '-q', 'postgres'), pg)
             docker('exec', mail, 'sh', '-ec', 'rm /etc/stalwart/fixture; touch /var/lib/stalwart/.stale')
-            docker('exec', pg, 'psql', '-U', 'mcms', '-c', 'DELETE FROM mcms_api_key')
+            docker('exec', pg, 'psql', '-U', 'mcms', '-c', 'DELETE FROM mcms_api_key; DELETE FROM mcms_session; '
+                   "SELECT setval(pg_get_serial_sequence('mcms_inbox_message','sync_seq'),12000,true)")
             (shared / 'receive.json').write_text('{}')
             # Exercise the second key check, inside the unswitched database.
             checks = wrong / 'credential-checks.json'
@@ -388,9 +445,14 @@ class RecoveryDrill(unittest.TestCase):
             self.assertEqual((shared / 'receive.json').read_text(), '{}')
             self.assertEqual(docker('exec', pg, 'psql', '-U', 'mcms', '-Atc',
                                     'SELECT count(*) FROM mcms_api_key'), '0')
-            result = self.script('restore-mcms.sh', '--apply', '--confirm-destructive', full, *args)
+            result = self.script('restore-mcms.sh', *apply, full, *args, '--min-sync-seq', '11000',
+                                 warning='SECURITY WARNING')
             self.assertIn('Restore healthy', result)
+            self.assertIn('pre-restore=12000 snapshot=24 minimum=11000 post-restore=13000', result)
             pg = docker(*dc, 'ps', '-q', 'postgres')
+            check = "SELECT count(*),pg_sequence_last_value(pg_get_serial_sequence('mcms_inbox_message'," \
+                    "'sync_seq')::regclass) FROM mcms_session"
+            self.assertEqual(docker('exec', pg, 'psql', '-U', 'mcms', '-Atc', check), '0|13000')
             self.assertEqual(docker('exec', pg, 'psql', '-U', 'mcms', '-Atc',
                                     'SELECT count(*) FROM mcms_api_key'), '1')
             mail = docker(*dc, 'ps', '-q', 'stalwart')
@@ -404,7 +466,10 @@ class RecoveryDrill(unittest.TestCase):
                 self.assertTrue(path.read_bytes() == (self.root / 'shared' / name).read_bytes())
             docker(*dc, 'down', '-v')
             sums = (expired / 'SHA256SUMS').read_bytes()
-            self.script('restore-mcms.sh', *apply, expired, *args, '--tls-dir', replacement, warning='CIDRs changed')
+            result = self.script('restore-mcms.sh', *apply, expired, *args, '--tls-dir', replacement,
+                                 '--min-sync-seq', '15000', warning='CIDRs changed')
+            self.assertIn('pre-restore=0 snapshot=24 minimum=15000 post-restore=16000', result)
+            self.assertEqual(docker('exec', NAME, 'psql', '-U', 'mcms', '-Atc', check), '0|16000')
             for name in ('fullchain.pem', 'privkey.pem'):
                 self.assertTrue((replacement / name).read_bytes() == (shared / 'tls' / name).read_bytes())
             self.assertEqual(sums, (expired / 'SHA256SUMS').read_bytes())

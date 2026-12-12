@@ -7,8 +7,8 @@ compose=$here/receive.compose.yaml
 project=mcms-receive
 shared=/opt/mcms/shared
 backup= action= confirm= disposable= network= stopped=
-staging= switched= tls_dir= policy=current
-usage='restore-mcms.sh --backup-dir DIR (--verify-isolated | --apply --confirm-destructive [--tls-dir DIR]) [--allow-legacy] [--compose-file PATH] [--project-name NAME] [--shared-dir DIR]'
+staging= switched= tls_dir= policy=current min_sync_seq=
+usage='restore-mcms.sh --backup-dir DIR (--verify-isolated | --apply --confirm-destructive [--tls-dir DIR] [--min-sync-seq N]) [--allow-legacy] [--compose-file PATH] [--project-name NAME] [--shared-dir DIR]'
 die() { printf '%s\n' "$1" >&2; exit 1; }
 while (($#)); do
     case $1 in
@@ -16,6 +16,7 @@ while (($#)); do
         --confirm-destructive) confirm=yes ;;
         --allow-legacy) policy=allow-legacy ;;
         --tls-dir) tls_dir=${2:?}; shift ;;
+        --min-sync-seq) min_sync_seq=${2:?}; shift ;;
         --backup-dir) backup=${2:?}; shift ;;
         --compose-file) compose=${2:?}; shift ;;
         --project-name) project=${2:?}; shift ;;
@@ -30,6 +31,11 @@ done
 [[ $action != apply || $confirm == yes ]] || die 'Refusing --apply without --confirm-destructive'
 [[ -f $backup/SHA256SUMS ]] || die 'Missing SHA256SUMS'
 [[ -z $tls_dir || $action == apply ]] || die '--tls-dir requires --apply'
+if [[ -n $min_sync_seq ]]; then
+    [[ $action == apply ]] || die '--min-sync-seq requires --apply'
+    [[ $min_sync_seq =~ ^[0-9]{1,19}$ ]] || die 'Invalid --min-sync-seq'
+    python3 -c 'import sys; sys.exit(int(sys.argv[1]) + 1000 >= 2**63 - 1)' "$min_sync_seq" || die 'Invalid --min-sync-seq'
+fi
 files=(python3 -B "$here/recovery-files.py")
 "${files[@]}" verify "$backup" "$action" "$policy" "$tls_dir"
 
@@ -64,8 +70,8 @@ if [[ $action == verify-isolated ]]; then
     # network, volumes, credentials or Compose operations in this branch.
     export POSTGRES_PASSWORD
     POSTGRES_PASSWORD=$(openssl rand -hex 32)
-    network=$(docker network create --internal "mcms-dr-m11-$$")
-    disposable=$(docker create --name mcms-pg-m11 --network "$network" -p 127.0.0.1:54333:5432 \
+    network=$(docker network create --internal "mcms-dr-f2-$$")
+    disposable=$(docker create --name mcms-pg-f2 --network "$network" -p 127.0.0.1:54335:5432 \
         -e POSTGRES_USER=mcms -e POSTGRES_PASSWORD postgres:17-alpine 2>/dev/null)
     unset POSTGRES_PASSWORD
     pg=$disposable
@@ -119,6 +125,10 @@ docker exec -i "$pg" pg_restore --exit-on-error --single-transaction --clean --i
 phase='row counts, mailbox statistics and corrupt rows'
 "${db[@]}" audit "$backup" "$pg" "$database" </dev/null
 if [[ $action == verify-isolated ]]; then exit 0; fi
+
+phase='session invalidation and sync_seq reconciliation'
+"${db[@]}" prepare "$backup" "$pg" "$database" "${min_sync_seq:-0}" </dev/null
+echo 'SECURITY WARNING: Restored sessions cleared. Keep external traffic blocked until you reconcile revoked API keys (mcms_api_key), disabled users, password resets and Open API consumer cursors. All users must sign in again.' >&2
 
 phase='SMTP policy grants'
 if [[ -f $backup/smtp-pause.json ]]; then

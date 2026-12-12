@@ -102,11 +102,20 @@ certbot renew --cert-name mcms-receive --dry-run
 
 ## 已有实例升级
 
+**单机升级需要短维护窗口，不保证零停机。** 窗口前把新发布解包到 `/opt/mcms/releases/<tag>`，预先构建或拉取不可变版本标签的镜像（例如 `mcms-receive:v1.0.1`），核对并记录摘要，不复用旧标签或 `latest`。记录旧目录、镜像标签和摘要，保留旧镜像及配置。以下假定 `/opt/mcms/current` 是指向旧发布的软链接；若现为实体目录，先另行安排迁移到版本目录，勿覆盖。
+
+窗口开始后隔离外部流量，暂停任务和其他写入者，直到验收通过。全备会暂时停止 SMTP/IMAP，结束后尝试重启原先运行的服务。普通升级停机时，MCMS 收到 `SIGTERM` 后最多用 20 秒排空请求和后台任务，Compose 的 `stop_grace_period: 25s` 为退出留有余量；不要用强杀代替。按演练耗时另留备份、迁移、验收和回退时间。
+
 **先保留原样检查点，再改配置或迁移数据。** 在带本版恢复工具的发布目录中运行（Linux root，需 `python3-cryptography` 和 OpenSSL）。`old` 指向当前正在运行的旧发布，使用原 Compose 和原 `runtime.env`。当前格式默认严格检查：
 
 ```bash
 set -euo pipefail
-old=/opt/mcms/current/deploy/receive.compose.yaml
+tag=v1.0.1  # 替换为已核验的版本
+release=/opt/mcms/releases/$tag
+cd "$release"
+test -L /opt/mcms/current
+previous=$(readlink -f /opt/mcms/current)
+old=$previous/deploy/receive.compose.yaml
 backup=$(deploy/backup-mcms.sh --compose-file "$old")
 deploy/restore-mcms.sh --verify-isolated --backup-dir "$backup"
 ```
@@ -123,7 +132,7 @@ deploy/restore-mcms.sh --allow-legacy --verify-isolated --backup-dir "$backup"
 **先归档没有邮箱 UID 的已发邮件。** 迁移使用 `SELECT count(*) FROM mcms_sent_message WHERE mailbox_uid = '' AND deleted_at IS NULL` 检查活跃旧记录。表不存在或计数为零时直接升级。计数大于零时，启动会报告行数并退出。历史版本可能还没有这两列，以下等价查询也适用于这种旧表。在 `/opt/mcms/current` 运行，先停止旧 MCMS 写入，保留 PostgreSQL 运行。
 
 ```bash
-dc=(docker compose --env-file /opt/mcms/shared/runtime.env -f deploy/receive.compose.yaml)
+dc=(docker compose -p mcms-receive --env-file /opt/mcms/shared/runtime.env -f "$old")
 "${dc[@]}" stop mcms
 pg=("${dc[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U mcms -d mcms)
 "${pg[@]}" -Atc "SELECT to_regclass('mcms_sent_message')"   # 空结果可跳过下面的查询
@@ -155,12 +164,20 @@ PY
 
 MCMS 启动时会自动加密 PostgreSQL 中已有的中继密码和 Webhook 签名密钥。轮换时，在同一私有文件中将原主密钥放入 `MCMS_SECRETS_KEY_PREVIOUS`（多个旧值用逗号分隔），再将新的 64 位十六进制密钥设为 `MCMS_SECRETS_KEY`。用下方 `up -d --wait` 重建服务，使其读取新环境并重加密。等待 MCMS 健康检查成功后可移除旧值并再次重建，旧备份仍应配套保管对应密钥。
 
-`config --quiet` 仅检查编排，密钥为空也可通过。发布对应版本镜像后，在 `/opt/mcms/current` 运行以下命令，让 Caddy、Stalwart 与 MCMS 读取相同站点配置。
+**激活新发布。** 在私有 `runtime.env` 中把 `MCMS_IMAGE` 改为已验证的新标签（如 `mcms-receive:v1.0.1`），清除 shell 中同名覆盖变量。确认旧 MCMS 已停止，继续在同一 Bash 会话中执行。`config --quiet` 仅检查编排，不能确认密钥有效。
 
 ```bash
-docker compose --env-file /opt/mcms/shared/runtime.env -f deploy/receive.compose.yaml config --quiet
-docker compose --env-file /opt/mcms/shared/runtime.env -f deploy/receive.compose.yaml up -d --wait
+unset MCMS_IMAGE
+dc=(docker compose -p mcms-receive --env-file /opt/mcms/shared/runtime.env)
+"${dc[@]}" -f "$release/deploy/receive.compose.yaml" config --quiet
+ln -sT "$release" /opt/mcms/current.next
+mv -Tf /opt/mcms/current.next /opt/mcms/current
+cd /opt/mcms/current
+"${dc[@]}" -f deploy/receive.compose.yaml up -d --wait --wait-timeout 180
+curl -fsS http://127.0.0.1:18082/api/v1/status
 ```
+
+确认实际镜像摘要正确、状态接口返回 200，核对管理员和邮箱登录、目录、检索、收发及附件，再按下节验收并分阶段恢复流量。**回退**：若启动或验收失败，保持隔离并停止新 MCMS。确认数据库、配置和密钥向后兼容后，恢复旧 `MCMS_IMAGE` 和配置，将 `release` 设为 `$previous`，重复激活及健康检查。若已发生不兼容迁移，按[整机恢复与回退](../docs/backup-restore-runbook.md#4-整机恢复与回退)用旧 Compose、旧镜像和升级前的同批完整备份恢复，完成凭据与游标对账后才可放流。
 
 ## 验收
 

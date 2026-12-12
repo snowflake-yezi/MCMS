@@ -68,12 +68,15 @@ if [[ $mode == full ]]; then
     grep -Fxq "${project}_mail_data /var/lib/stalwart" <<<"$mounts"
     phase=quiesce
     for service in mcms stalwart; do
-        cid=$("${dc[@]}" ps -q "$service" 2>/dev/null)
-        if [[ -n $cid ]]; then
+        cid=$("${dc[@]}" ps -aq "$service" 2>/dev/null)
+        [[ -n $cid ]] || die "Missing $service container"
+        running=$(docker inspect -f '{{.State.Running}}' "$cid")
+        if [[ $running == true ]]; then
             restart=("$service" "${restart[@]}")
             "${dc[@]}" stop -t 120 "$service" >/dev/null 2>&1
-            [[ $(docker inspect -f '{{.State.ExitCode}}' "$cid") != 137 ]] || die 'Forced stop; refusing unclean copy'
         fi
+        state=$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' "$cid")
+        [[ $state == exited:0 || $state == exited:143 ]] || die "Unclean $service shutdown ($state); refusing backup"
     done
     phase=volumes
     for volume in mail_config mail_data; do
@@ -82,7 +85,7 @@ if [[ $mode == full ]]; then
             caddy:2-alpine --numeric-owner -czf - -C /mail . >"$stage/$volume.tar.gz" 2>/dev/null
     done
 fi
-phase=postgres
+phase='PostgreSQL snapshot and logical verification'
 python3 -B "$here/recovery-db.py" snapshot "$stage" "$pg" mcms "$policy" "$mode" >"$stage/.snapshot"
 if ((${#restart[@]})); then
     phase=restart

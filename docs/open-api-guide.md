@@ -134,18 +134,21 @@ if (items.length) {
 
 ### cURL + jq：从检索页提取下载地址
 
-环境变量同 Node.js 示例。`jq @uri` 分别编码两个路径段。下载成功后再将临时文件交给下游解析。
+环境变量同 Node.js 示例。用 Bash 内置 `printf` 把密钥通过标准输入传给 `curl -K -`，避免密钥出现在进程参数中。不要启用命令跟踪或 cURL 调试日志。`jq @uri` 分别编码两个路径段。下载成功后再将临时文件交给下游解析。
 
 ```bash
-set -eu
+set +x
+set -euo pipefail
 base=${MCMS_API%/}
-header="Authorization: Bearer $MCMS_KEY"
-page=$(curl -fsSG -H "$header" --data-urlencode "mailbox=$MAILBOX" \
+api_get() {
+  printf 'header = "Authorization: Bearer %s"\n' "$MCMS_KEY" | curl -fsS -K - "$@"
+}
+page=$(api_get -G --data-urlencode "mailbox=$MAILBOX" \
   --data-urlencode "q=${QUERY:-}" --data 'limit=1' "$base/messages")
 path=$(printf '%s' "$page" | jq -er '.items[0] | select(. != null) | [.mailboxId,.id] | map(@uri) | join("/")')
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-curl -fsS -H "$header" "$base/messages/$path/raw" -o "$tmp"
+api_get "$base/messages/$path/raw" -o "$tmp"
 mv "$tmp" message.eml
 ```
 
@@ -169,7 +172,7 @@ mv "$tmp" message.eml
 
 |方法与路径|权限、参数或请求 JSON|成功响应示例与注意事项|
 |---|---|---|
-|`GET /mailboxes`|`mailboxes:read`。见下表|200 `{"mailboxes":[{"address":"ops@example.org","aliases":[],"messageCount":12,"unreadCount":2}],"total":1,"totalAll":1,"hasMore":false,"domains":[{"name":"example.org","count":1,"unreadCount":2}],"defaultQuotaBytes":0,"mxHost":"mx.example.org","summary":{"total":12,"unread":2,"mailboxCount":1,"aliasCount":0}}`|
+|`GET /mailboxes`|`mailboxes:read`。见下表|200 `{"mailboxes":[{"address":"ops@example.org","mailboxUid":"mb_42","aliases":[],"messageCount":12,"unreadCount":2}],"total":1,"totalAll":1,"hasMore":false,"domains":[{"name":"example.org","count":1,"unreadCount":2}],"defaultQuotaBytes":0,"mxHost":"mx.example.org","summary":{"total":12,"unread":2,"mailboxCount":1,"aliasCount":0}}`|
 |`POST /mailboxes`|`mailboxes:write`。`{"domain":"example.org","localPart":"ops","autoGeneratePassword":true,"description":"工单","quotaBytes":1073741824,"aliases":[]}`。`domainId` 优先于 `domain`；也可传 `password`|201 `{"mailbox":{"id":"ops@example.org","address":"ops@example.org","domain":"example.org","quotaBytes":1073741824,"description":"工单","aliases":[]},"passwordOnlyReturnedOnce":true,"password":"示例占位"}`。可带幂等键，配置后附 `connection`|
 |`PATCH /mailboxes/{address}/settings`|`mailboxes:write`。路径为完整地址；`{"description":"值班","quotaBytes":0}`，可单独更新一个字段|200 `{"mailbox":{"address":"ops@example.org","description":"值班","quotaBytes":0}}`。配额以字节计，0 表示不限|
 |`PATCH /mailboxes/{address}/password`|`mailboxes:write`。`{"autoGeneratePassword":true}` 或 `{"password":"replace-this-password"}`|200 `{"ok":true,"address":"ops@example.org","password":"示例占位"}`。仅自动生成时返回密码|
@@ -185,6 +188,10 @@ mv "$tmp" message.eml
 |`limit`、`offset`|可选 1–200 条，偏移量从 0 开始。省略 limit 返回全部匹配项|
 
 `total` 是过滤后的邮箱数，`totalAll`、`domains` 和 `summary` 在授权和精确地址限定后、搜索和分页前统计。`summary` 提供 total、unread、starred、inbox、inboxUnread、archive、junk、trash、usedBytes、quotaBytes、mailboxCount、aliasCount。每行另有 id、domain、description、usedBytes、quotaBytes、starredCount、inboxCount、inboxUnread、archiveCount、junkCount、trashCount、lastReceivedAt（无邮件时为 null）。
+
+|`GET /mailboxes` 响应字段|身份边界|
+|---|---|
+|`mailboxes[].mailboxUid`|必需字符串，标识邮箱的这一代实例，不是 IMAP UID。删箱后用相同地址重建会得到新 UID。按 `(address, mailboxUid)` 隔离缓存、授权映射与任务；发现 UID 改变时停止旧任务，重新核对授权并初始化同步，不把旧邮件归给新账号。|
 
 ### 收件搜索、详情和导出
 
@@ -211,6 +218,12 @@ mv "$tmp" message.eml
 |`limit`、`offset`|每页 1–100，默认 30；偏移量非负，默认 0。并发收件时 offset 页可能移动|
 
 `/sync/messages` 适合持续拉取新增索引行，其游标不能用来追踪所有标志变更或删除。`/export/messages` 适合有界的摘要导出，获取原文仍需 `/raw` 或 IMAPS。Webhook 和游标消费都应允许幂等重放。
+
+### 灾备后的游标对账与重放
+
+1. 恢复前暂停消费者，按密钥及查询范围保存已提交的 `nextCursor`。把最高值报给运维，尤其在旧主机丢失时，供[恢复脚本](backup-restore-runbook.md#4-整机恢复与回退)设置 `--min-sync-seq`。内部称为 `afterSeq` 的下界，在 HTTP 请求中写作 `GET /sync/messages?cursor=12000`，不要传 `?afterSeq=12000`。
+2. 恢复后必须核对脚本报告的 `sync_seq` 高水位、权限和邮箱 UID。提高序列只能防止新邮件落在旧游标之后的盲区，不能补回快照之后丢失的数据。不要把序列值直接当作已消费游标。
+3. 从确认无缺口的较早检查点重放；不确定时从 `cursor=0` 全量分页。按邮箱实例和邮件 ID 幂等写入，逐页提交后再保存 `nextCursor`。对照独立归档、Webhook 记录和下游副本核查缺件、删除与重复，完成对账再恢复常规轮询。
 
 ### 发信与回执
 
