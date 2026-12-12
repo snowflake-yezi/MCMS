@@ -11,7 +11,7 @@ MCMS 是面向个人和团队的自建多域名邮件管理系统。管理员可
 | 阅读与整理 | 按发件人、邮箱域名、本地时区日期、未读、星标和附件筛选，突出显示关键词。安全 HTML 预览默认拦截远程图片，可为单封邮件放行。支持下载附件和 EML。批量整理会校验邮箱 UID 并逐项返回结果，在工作台按 `?` 查看快捷键。 |
 | 账号权限与安全 | PostgreSQL 持久化会话，服务重启后有效会话可继续使用。超级管理员、域管理员和普通成员按角色操作，域授权和绑定邮箱 UID 的授权实时生效。平台用户可修改密码、撤销其他会话，当前 Cookie 随之轮换，登录状态跨标签页同步。`secretbox` 用 AES-256-GCM 加密中继密码与 Webhook 签名密钥，支持密钥轮换。Webhook 在拨号时检查目标地址，防御 SSRF。 |
 | 运维与出站管理 | 配置 SMTP 中继并一键发送测试邮件，按发件域选择出站路由，以通道每日限额控制发送量。可设置入站规则、处置隔离邮件、按游标翻阅统一入站和出站投递流水、查看审计日志并运行系统诊断。 |
-| 第三方开放平台 | `/open/v1` 支持域名、邮箱及限域别名管理，邮件检索、原文和附件下载。发信需要 `messages:send`，已发送查询接受 `messages:send` 或 `messages:read`。创建域名、创建邮箱和发信支持原子 `Idempotency-Key`。每个 Key 分别限制读写频率，写操作记录审计。支持按提交序游标增量同步、NDJSON 批量导出，以及事务性 Webhook Outbox 投递、重试和重放。[OpenAPI 3.1 规范](docs/openapi-open-v1.yaml) |
+| 第三方开放平台 | `/open/v1` 支持域名、邮箱及限域别名管理，邮件检索、原文和附件下载。发信需要 `messages:send`，已发送查询接受 `messages:send` 或 `messages:read`。创建域名、创建邮箱和发信支持原子 `Idempotency-Key`。每个 Key 分别限制读写频率，写操作记录审计。支持按提交序游标增量同步、NDJSON 批量导出，以及事务性 Webhook Outbox 投递、重试和重放。[中文开发指南](docs/open-api-guide.md) · [OpenAPI 3.1 规范](docs/openapi-open-v1.yaml) |
 
 Stalwart 保存入站邮件原文。Go 控制面通过 JMAP 读取邮件，将正文前 128 KiB 等可搜索内容同步到 PostgreSQL，并通过 SMTP 执行出站投递。React 界面随 Go 程序发布，Caddy 提供网页入口。实现与原始设计的对照见[架构文档](docs/architecture-design.md)。
 

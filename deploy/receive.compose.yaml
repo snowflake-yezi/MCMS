@@ -21,6 +21,7 @@ services:
       STALWART_RECOVERY_ADMIN: ${STALWART_RECOVERY_ADMIN:-}
     ports:
       - '25:25'
+      - '993:993'
       - '127.0.0.1:18081:8080'
       - '127.0.0.1:18443:443'
     networks:

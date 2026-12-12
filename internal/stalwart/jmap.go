@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const coreCapability = "urn:ietf:params:jmap:core"
@@ -305,12 +306,22 @@ func (item email) inlineParts() []InlinePart {
 	return result
 }
 
+// NormalizeMessageID returns the bracketed header value, or empty for malformed input.
+func NormalizeMessageID(id string) string {
+	if strings.HasPrefix(id, "<") && strings.HasSuffix(id, ">") {
+		id = id[1 : len(id)-1]
+	}
+	if id == "" || len(id) > 254 || !utf8.ValidString(id) || strings.ContainsAny(id, "<>") || strings.IndexFunc(id, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return ""
+	}
+	return "<" + id + ">"
+}
+
 func threadIDs(ids []string) []string {
 	out := []string{}
 	for _, v := range ids {
-		id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(v), "<"), ">")
-		if id != "" && len(id) <= 254 && !strings.ContainsAny(id, "<> \t\r\n") && strings.IndexFunc(id, unicode.IsControl) < 0 {
-			out = append(out, "<"+id+">")
+		if id := NormalizeMessageID(v); id != "" {
+			out = append(out, id)
 		}
 	}
 	return out
@@ -322,7 +333,7 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 		NotFound []string
 	}
 	if properties == nil {
-		properties = []string{"id", "blobId", "subject", "preview", "from", "to", "cc", "receivedAt", "mailboxIds", "keywords", "attachments"}
+		properties = []string{"id", "messageId", "blobId", "subject", "preview", "from", "to", "cc", "receivedAt", "mailboxIds", "keywords", "attachments"}
 	}
 	args := map[string]any{
 		"ids":            ids,
@@ -338,7 +349,7 @@ func (client *Client) fetch(ctx context.Context, ids []string, partBudget, bodyB
 		args["maxBodyValueBytes"] = partBudget
 	}
 	if bodyBudget > indexBodyBudget {
-		properties = append(properties, "replyTo", "messageId", "inReplyTo", "references", "header:Delivered-To:asText", "header:X-Original-To:asText")
+		properties = append(properties, "replyTo", "inReplyTo", "references", "header:Delivered-To:asText", "header:X-Original-To:asText")
 	}
 	args["properties"] = properties
 	err := client.call(ctx, "Email/get", args, &data)
@@ -428,7 +439,7 @@ func (client *Client) fitBatch(ctx context.Context, ids []string, bodyBudget int
 			return messages, missing, err
 		}
 	}
-	compact := []string{"id", "blobId", "receivedAt", "mailboxIds", "keywords", "preview"}
+	compact := []string{"id", "messageId", "blobId", "receivedAt", "mailboxIds", "keywords", "preview"}
 	messages, missing, err = client.fetch(ctx, ids, 0, bodyBudget, append(slices.Clone(compact), "attachments"))
 	if !errors.Is(err, errResponseTooLarge) {
 		return messages, missing, err

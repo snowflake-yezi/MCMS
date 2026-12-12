@@ -1,0 +1,300 @@
+# MCMS Open API v1 开发指南
+
+外部系统可以把目录查询、中文检索和授权判断交给 MCMS，再根据搜索结果下载邮件。服务地址形如 `https://mail.example.org/open/v1`。调用前用 `GET /health` 核对密钥权限、可见域名和服务器公布的连接地址。本文路径均相对于 `/open/v1`。
+
+## 凭据与最小权限
+
+每个 HTTP 请求发送 `Authorization: Bearer <API Key>`。写入 JSON 时使用 `Content-Type: application/json`。密钥由管理员签发，只存于服务端的密钥管理系统。使用 HTTPS，并校验服务器证书。邮箱密码用于 IMAPS 登录，独立于 HTTP 密钥。
+
+|任务|最小 scope|
+|---|---|
+|探活、下载规范|任意有效密钥|
+|列域名、查看 DNS 配置或检查结果|`domains:read`|
+|创建域名|`domains:write`|
+|查邮箱、配额及汇总|`mailboxes:read`|
+|开箱、改配置、重置密码、替换别名、删箱|`mailboxes:write`|
+|搜索、详情、附件、原文、同步、导出|`messages:read`|
+|发信|`messages:send`|
+|查看已发送回执|`messages:send` 或 `messages:read`|
+
+`allowedDomains` 为空表示此密钥没有域名限制。非空时按完整域名授权，跨域别名也受限制。读写权限独立。`webhooks:manage` 为保留权限，订阅在管理端配置。密钥的域名白名单只约束 Open API 调用。掌握邮箱密码的 IMAP 客户端具有该邮箱自身的权限。
+
+## 限流、重试与错误
+
+每个实例按密钥分读写两个令牌桶。默认读取每分钟补充 120 次（突发 30），写入每分钟补充 30 次（突发 10）。`X-RateLimit-Limit` 是当前桶的每分钟速率，`X-RateLimit-Remaining` 是剩余整数令牌。`Retry-After` 出现时按其秒数等待，多个工作进程应共享退避状态并加入随机抖动。
+
+创建域名、创建邮箱、发信支持请求头 `Idempotency-Key`（最多 128 字节）。每项业务操作生成一个唯一键，重试时保留密钥、方法、路径和**完全相同的请求体字节**。缓存回执带 `X-Idempotency-Replayed: true`。同键内容变更返回 409，处理中的请求可带 `Retry-After: 2`。自动生成的邮箱密码仅首次响应可见，应立即安全保存。其他写操作需自行核对状态后重试。
+
+常规错误体形如 `{"error":"检索参数无效"}`。请根据 HTTP 状态码分支处理，文本用于诊断。
+
+|状态码|处理方式|
+|---|---|
+|400|修正 JSON、日期、分页范围、密码或业务参数|
+|401|检查 Bearer 格式、密钥有效性及停用状态|
+|403|核对 scope、目标域名及别名授权|
+|404|检查邮箱、域名、邮件、附件或回执是否仍可见|
+|409|检查资源冲突、身份变更、幂等键冲突或处理中状态|
+|415|将请求体编码为 JSON 并声明媒体类型|
+|429|降低并发，遵守退避时间，同时检查发送配额|
+|500|存储或回执持久化失败，先核对提交结果|
+|502|上游邮件服务失败。发信可返回 `error` 和 `message` 回执，按收件人核对部分成功或未知结果|
+|503|索引、目录或依赖暂不可用，延时重试读取|
+
+## 专题：一次搜索，两种原文导出方式
+
+先用 `GET /messages` 组合 `mailbox`、`q`、`sender` 和时间范围缩小结果。数据库对中文词元和子串建立索引。响应中的 `(mailboxId, id)` 定位 MCMS 邮件，`messageId` 保存 RFC 5322 头值（含尖括号）。`syncSeq` 供增量读取使用。IMAP UID 只在指定账号、文件夹及 UIDVALIDITY 内有效。
+
+|方案|凭据与网络|从结果到字节流|
+|---|---|---|
+|纯 API|Bearer 密钥，HTTPS 443|把 `mailboxId` 和 `id` 分别作 URL 路径段编码，下载 `/messages/{mailbox}/{id}/raw`。适合精确归档或没有邮箱密码的作业。|
+|MCMS + IMAPS|Bearer 搜索；邮箱地址、密码和 TLS 993 读取|登录结果所属邮箱，选择文件夹，执行 `UID SEARCH HEADER Message-ID "<…>"`，再用 `UID FETCH ... (BODY.PEEK[])` 只读获取原文。适合复用已有 IMAP 流水线。|
+
+`folderRoles` 是角色名，实际 IMAP 文件夹名称由服务器提供。以下示例将搜索限定在收件箱并只读选择 `INBOX`。跨文件夹应先 `LIST`，逐个选择业务范围内的文件夹。IMAP HEADER 搜索按子串匹配，同一 Message-ID 可能属于多个副本。必须校验返回的完整邮件头；无头值、零命中、多命中或需要精确区分副本时，按 API 的 `(mailboxId, id)` 下载 `/raw`。新旧索引切换时，历史邮件的 `messageId` 随后台分批重建逐步补齐。抓取期间移动、删除邮件会改变命中结果。
+
+### 网络与部署
+
+|方向|端口|用途|
+|---|---|---|
+|集成客户端 → MCMS HTTPS 入口|TCP 443|Open API。代理需允许长时间原文及 NDJSON 响应|
+|IMAP 客户端 → Stalwart|TCP 993|隐式 TLS；设置 `MCMS_PUBLIC_IMAP_HOST` 与 `MCMS_PUBLIC_IMAP_PORT`，检查 DNS、证书 SAN、安全组、主机防火墙及 NAT|
+|其他邮件服务器 → Stalwart|TCP 25|接收 SMTP 邮件|
+|MCMS → Webhook 接收端|通常 TCP 443|允许实际回调地址的出站连接及接收端入站连接|
+
+Compose 发布 `993:993`。应确认 Stalwart 正在该端口监听并提供正确的证书链，例如 `openssl s_client -connect imap.example.org:993 -servername imap.example.org -verify_hostname imap.example.org -verify_return_error`。发布地址元数据本身不会配置监听器。SMTP 客户端提交用的 465/587 和 JMAP 仅在配置并开放相应服务后可用。搜索与导出客户端无需访问 PostgreSQL。
+
+### Python 3：搜索、按头定位并回退到原文
+
+设置环境变量 `MCMS_API`（包含 `/open/v1`）、`MCMS_KEY`、`MAILBOX`、`MAIL_PASSWORD`。下例将第一个匹配结果写入当前目录的新文件 `message.eml`。可用 `QUERY` 指定中文检索词。凭据不要写入日志。
+
+```python
+import email, imaplib, json, os, ssl
+from email import policy
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+base = os.environ['MCMS_API'].rstrip('/')
+box = os.environ['MAILBOX']
+
+def read(path):
+    req = Request(base + path, headers={'Authorization': 'Bearer ' + os.environ['MCMS_KEY']})
+    with urlopen(req, timeout=60) as res:
+        return res.read()
+
+query = urlencode(dict(mailbox=box, folder='inbox', limit=1, q=os.getenv('QUERY', '')))
+rows = json.loads(read('/messages?' + query))['items']
+if not rows:
+    raise SystemExit('没有匹配邮件')
+row = rows[0]
+mid = row.get('messageId')
+endpoint = json.loads(read('/health')).get('connection', {}).get('imap')
+raw = None
+if endpoint and mid and mid.isascii() and all(32 < ord(c) < 127 for c in mid):
+    term = '"' + mid.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    with imaplib.IMAP4_SSL(endpoint['host'], endpoint['port'],
+                           ssl_context=ssl.create_default_context(), timeout=60) as client:
+        client.login(box, os.environ['MAIL_PASSWORD'])
+        if client.select('INBOX', readonly=True)[0] == 'OK':
+            status, data = client.uid('SEARCH', None, 'HEADER', 'Message-ID', term)
+            ids = data[0].split() if status == 'OK' and data[0] else []
+            if len(ids) == 1:
+                status, parts = client.uid('FETCH', ids[0], '(BODY.PEEK[])')
+                for part in parts if status == 'OK' else []:
+                    if isinstance(part, tuple):
+                        msg = email.message_from_bytes(part[1], policy=policy.default)
+                        if msg.get_all('Message-ID', []) == [mid]:
+                            raw = part[1]
+if raw is None:
+    raw = read('/messages/{}/{}/raw'.format(quote(row['mailboxId'], safe=''), quote(row['id'], safe='')))
+with open('message.eml', 'xb') as out:
+    out.write(raw)
+```
+
+### Node.js 20+：用相同的搜索结果归档原文
+
+以下脚本只需要 `MCMS_API`、`MCMS_KEY` 和 `MAILBOX`。保存为 `export.mjs`，运行 `node export.mjs`。通过流复制保留 MIME 内容和附件字节。
+
+```js
+import {createWriteStream} from 'node:fs';
+import {Readable} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+const base = process.env.MCMS_API.replace(/\/$/, '');
+async function get(path) {
+  const r = await fetch(base + path, {headers: {Authorization: `Bearer ${process.env.MCMS_KEY}`}});
+  if (!r.ok) throw Error(`HTTP ${r.status}: ${await r.text()}`);
+  return r;
+}
+const qs = new URLSearchParams({mailbox: process.env.MAILBOX, q: process.env.QUERY || '', limit: '1'});
+const {items} = await (await get('/messages?' + qs)).json();
+if (items.length) {
+  const {mailboxId, id} = items[0];
+  const response = await get(`/messages/${encodeURIComponent(mailboxId)}/${encodeURIComponent(id)}/raw`);
+  await pipeline(Readable.fromWeb(response.body), createWriteStream('message.eml', {flags: 'wx'}));
+}
+```
+
+### cURL + jq：从检索页提取下载地址
+
+环境变量同 Node.js 示例。`jq @uri` 分别编码两个路径段。下载成功后再将临时文件交给下游解析。
+
+```bash
+set -eu
+base=${MCMS_API%/}
+header="Authorization: Bearer $MCMS_KEY"
+page=$(curl -fsSG -H "$header" --data-urlencode "mailbox=$MAILBOX" \
+  --data-urlencode "q=${QUERY:-}" --data 'limit=1' "$base/messages")
+path=$(printf '%s' "$page" | jq -er '.items[0] | select(. != null) | [.mailboxId,.id] | map(@uri) | join("/")')
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+curl -fsS -H "$header" "$base/messages/$path/raw" -o "$tmp"
+mv "$tmp" message.eml
+```
+
+## 接口参考
+
+下表给出全部 20 个方法与路径组合。GET 和 DELETE 均无需请求体。表中 JSON 是请求示例及响应字段节选，完整类型、必需字段和各状态码可从当前实例的 `/open/v1/openapi.yaml` 获取。[OpenAPI 3.1 规范](openapi-open-v1.yaml)
+
+### 服务与域名
+
+|方法与路径|权限、参数与用途|成功响应示例|
+|---|---|---|
+|`GET /openapi.yaml`|有效密钥。`download=1` 设置附件文件名|200 `application/yaml`，首行为 `openapi: 3.1.0`|
+|`GET /health`|有效密钥。无参数；发现当前密钥权限与已配置的公网连接|200 `{"ok":true,"keyId":"key_1","keyName":"archive","scopes":["messages:read"],"allowedDomains":["example.org"],"mxHost":"mx.example.org","connection":{"imap":{"host":"imap.example.org","port":993,"security":"TLS"}}}`|
+|`GET /domains`|`domains:read`。仅列可见域名。`defaultQuotaBytes:null` 表示继承|200 `{"domains":[{"id":"d1","name":"example.org","defaultQuotaBytes":null,"effectiveDefaultQuotaBytes":1073741824}]}`|
+|`POST /domains`|`domains:write`。请求 `{"name":"example.org"}`，可带幂等键|201 `{"domain":{"id":"d1","name":"example.org","enabled":true}}`|
+|`GET /domains/{id}/dns`|`domains:read`。路径接受 ID 或域名；可选 `check=true` 触发检查|200 `{"records":[{"type":"MX","name":"example.org","value":"10 mx.example.org."}],"checks":[]}`|
+
+管理员可凭管理会话从 `/api/v1/admin/openapi.yaml?download=1` 下载同一文件，超级管理员和域管理员均可使用。
+
+### 邮箱目录与管理
+
+|方法与路径|权限、参数或请求 JSON|成功响应示例与注意事项|
+|---|---|---|
+|`GET /mailboxes`|`mailboxes:read`。见下表|200 `{"mailboxes":[{"address":"ops@example.org","aliases":[],"messageCount":12,"unreadCount":2}],"total":1,"totalAll":1,"hasMore":false,"domains":[{"name":"example.org","count":1,"unreadCount":2}],"defaultQuotaBytes":0,"mxHost":"mx.example.org","summary":{"total":12,"unread":2,"mailboxCount":1,"aliasCount":0}}`|
+|`POST /mailboxes`|`mailboxes:write`。`{"domain":"example.org","localPart":"ops","autoGeneratePassword":true,"description":"工单","quotaBytes":1073741824,"aliases":[]}`。`domainId` 优先于 `domain`；也可传 `password`|201 `{"mailbox":{"id":"ops@example.org","address":"ops@example.org","domain":"example.org","quotaBytes":1073741824,"description":"工单","aliases":[]},"passwordOnlyReturnedOnce":true,"password":"示例占位"}`。可带幂等键，配置后附 `connection`|
+|`PATCH /mailboxes/{address}/settings`|`mailboxes:write`。路径为完整地址；`{"description":"值班","quotaBytes":0}`，可单独更新一个字段|200 `{"mailbox":{"address":"ops@example.org","description":"值班","quotaBytes":0}}`。配额以字节计，0 表示不限|
+|`PATCH /mailboxes/{address}/password`|`mailboxes:write`。`{"autoGeneratePassword":true}` 或 `{"password":"replace-this-password"}`|200 `{"ok":true,"address":"ops@example.org","password":"示例占位"}`。仅自动生成时返回密码|
+|`PUT /mailboxes/{address}/aliases`|`mailboxes:write`。`{"aliases":[{"localPart":"help","domain":"example.org","enabled":true}]}`。传入完整目标列表|200 `{"address":"ops@example.org","aliases":[{"address":"help@example.org","enabled":true}]}`。空列表清除别名；替换要求具有相关域的权限|
+|`DELETE /mailboxes/{address}`|`mailboxes:write`。路径为目标完整地址，删除前确认账号及别名范围|200 `{"deleted":true,"address":"ops@example.org"}`|
+
+|`GET /mailboxes` 查询参数|含义|
+|---|---|
+|`address`|精确地址；存在但为空时结果为空。地址限定也用于汇总|
+|`q`、`domain`|分别按地址、描述、可见别名的子串及精确域名过滤，忽略大小写|
+|`unreadOnly=true`|仅列有未读邮件的邮箱|
+|`sort`|`address`（默认）、`unread`、`usage`、`recent`。后三种依次按未读数、配额使用率、最近收件时间降序，平局按地址排序，使用率相同时先比较用量|
+|`limit`、`offset`|可选 1–200 条，偏移量从 0 开始。省略 limit 返回全部匹配项|
+
+`total` 是过滤后的邮箱数，`totalAll`、`domains` 和 `summary` 在授权和精确地址限定后、搜索和分页前统计。`summary` 提供 total、unread、starred、inbox、inboxUnread、archive、junk、trash、usedBytes、quotaBytes、mailboxCount、aliasCount。每行另有 id、domain、description、usedBytes、quotaBytes、starredCount、inboxCount、inboxUnread、archiveCount、junkCount、trashCount、lastReceivedAt（无邮件时为 null）。
+
+### 收件搜索、详情和导出
+
+以下六个接口都需要 `messages:read`。路径中的 `{mailbox}` 是完整邮箱地址，`{id}` 来自该邮箱搜索结果的 `id`。
+
+|方法与路径|参数|成功响应示例与注意事项|
+|---|---|---|
+|`GET /messages`|见下表|200 `{"items":[{"id":"M1","mailboxId":"ops@example.org","syncSeq":37,"messageId":"<abc@example.net>","folderRoles":["inbox"]}],"hasMore":false}`。按收件时间倒序浏览|
+|`GET /messages/{mailbox}/{id}`|路径参数，无查询参数|200 `{"id":"M1","messageId":"<abc@example.net>","replyTo":["help@example.net"],"toAddresses":["ops@example.org"],"cc":[],"inReplyTo":[],"references":[],"deliveredTo":["ops@example.org"],"folderRoles":["inbox"],"text":"正文","html":"<p>正文</p>","truncated":false,"attachments":[]}`。`from`、`to` 是展示字符串。角色查询有时间上限；有内嵌图片时服务端尝试展开 CID。展示 HTML 时仍需隔离不可信内容|
+|`GET /messages/{mailbox}/{id}/raw`|同上|200 `application/octet-stream`，附件 `message.eml`，内容是完整 MIME 字节。适用于 `truncated=true` 或需要保真的情况|
+|`GET /messages/{mailbox}/{id}/attachments/{part}`|`part` 取详情中 `attachments[].id`|200 `application/octet-stream`，文件名从 Content-Disposition 读取。写盘时自行分配安全路径|
+|`GET /sync/messages`|可选 `domain`、`mailbox`、`cursor`（非负，初始 0）、`limit`（1–200，默认 50）|200 `{"items":[{"syncSeq":37,"id":"M1","messageId":"<abc@example.net>"}],"nextCursor":37,"hasMore":false}`。按 syncSeq 升序。先提交下游数据，再持久化 nextCursor；每个权限范围独立保存游标|
+|`GET /export/messages`|可选 `domain`、`mailbox`、`q`、`folder`、`limit`（1–5000，默认 1000）|200 `application/x-ndjson`，每行一个摘要对象，如 `{"id":"M1","messageId":"<abc@example.net>","syncSeq":37}`。按 syncSeq 升序；导出中断会断开传输，完整读取后再提交文件|
+
+|`GET /messages` 查询参数|语义|
+|---|---|
+|`q`|最多 256 字符；支持搜索文本中的中文、主题、地址和已索引的 Message-ID|
+|`mailbox`、`domain`|精确地址及域。未授权域查询返回空页；无权访问指定邮箱通常返回 404|
+|`sender`|发件人展示字符串的子串，忽略大小写，最多 320 字符|
+|`after`、`before`|日期 `YYYY-MM-DD` 包含指定 UTC 当天。RFC 3339 时间戳的下界包含、上界排除|
+|`messageId`|精确匹配、保留大小写。接受 `abc@example.net` 或 `<abc@example.net>`，含尖括号最多 256 字节，禁用空白与控制字符|
+|`folder`|`all`（默认）、`inbox`、`archive`、`junk`、`trash`、`starred`|
+|`unread`、`starred`、`attachments`|设为 `true` 分别只取未读、星标、有附件的邮件|
+|`limit`、`offset`|每页 1–100，默认 30；偏移量非负，默认 0。并发收件时 offset 页可能移动|
+
+`/sync/messages` 适合持续拉取新增索引行，其游标不能用来追踪所有标志变更或删除。`/export/messages` 适合有界的摘要导出，获取原文仍需 `/raw` 或 IMAPS。Webhook 和游标消费都应允许幂等重放。
+
+### 发信与回执
+
+|方法与路径|范围、参数与请求示例|成功响应示例与注意事项|
+|---|---|---|
+|`POST /messages/send`|`messages:send`。`{"fromMailbox":"ops@example.org","to":["it@example.net"],"subject":"工单更新","text":"已处理"}`。可带 `fromAddress`（主地址或已启用的授权别名）、`fromName`、cc、bcc、html、inReplyTo、references、retryOf、attachments|200 `{"message":{"id":"S1","mailboxId":"ops@example.org","status":"sent","deliveries":[]}}`。使用 Idempotency-Key。单次 to/cc/bcc 总数最多 50，附件最多 5 个、解码合计 10 MiB，请求体最多 16 MiB。每个附件含 name、type、contentBase64。路由按域/默认配置决定|
+|`GET /sent`|`messages:send` 或 `messages:read`。可选 `mailbox`、`q`、`limit`（1–100，默认 30）、`offset`（默认 0）|200 `{"items":[{"id":"S1","mailboxId":"ops@example.org","subject":"工单更新"}],"total":1,"hasMore":false}`。仅显示当前授权邮箱身份的记录|
+|`GET /sent/{id}`|同上。`id` 是提交回执 ID|200 `{"message":{"id":"S1","status":"sent","subject":"工单更新","deliveries":[]}}`。重试前检查每个收件人投递结果，避免向已成功的收件人重复发送|
+
+## Webhook：接收新邮件通知
+
+管理员配置目标 HTTPS URL、订阅事件、域名和邮箱等过滤条件，并将签名密钥安全交给接收端。新邮件通知与索引写入同一事务。需要补偿时结合 `/sync/messages` 和已持久化的游标。订阅可选择包含 `text_body`，正文可能截断，完整内容从原文端点读取。
+
+```json
+{
+  "event": "message.received",
+  "delivery_id": "whd_123",
+  "occurred_at": "2026-04-01T10:00:02Z",
+  "data": {
+    "message_id": "M1", "sync_seq": 37, "domain": "example.org",
+    "mailbox": "ops@example.org", "from": "Alice <alice@example.net>",
+    "to": "ops@example.org", "subject": "工单", "snippet": "请处理",
+    "has_attachments": true, "received_at": "2026-04-01T10:00:00Z",
+    "attachments": [{"id":"blob1","filename":"ticket.txt","content_type":"text/plain","size":123}]
+  }
+}
+```
+
+`data.message_id` 对应 MCMS 的 `id`。要与 IMAP 联动，请先用 `data.mailbox` 和 `data.message_id` 查询详情，再读取响应的 `messageId`。
+
+|请求头|含义|
+|---|---|
+|`X-MCMS-Event`|事件类型，如 `message.received`|
+|`X-MCMS-Delivery`|投递标识，兼容头 `X-MCMS-Delivery-ID` 提供同一值|
+|`X-MCMS-Timestamp`|本次投递的 Unix 时间戳（秒，十进制字符串）|
+|`X-MCMS-Signature`|`sha256=` 加小写十六进制 HMAC-SHA256|
+
+验签输入为**时间戳的 ASCII 字节 + 一个英文句点 + HTTP 原始请求体字节**，密钥为订阅 secret 的文本字节。先按原始字节校验，再解析 JSON。以下函数采用五分钟容差，接收端需保持时钟同步。验证通过后使用签名体内的 `delivery_id` 去重，以事务方式持久化事件，再返回 2xx。重复投递应返回成功，只有已经落库的事件才能被跳过。
+
+**Python 3**（传入 `request.get_data()` 等返回的 bytes）
+
+```python
+import hashlib, hmac, re, time
+
+def verify(secret, ts, signature, body):
+    if not re.fullmatch(r'[0-9]{1,12}', ts or '') or abs(time.time() - int(ts)) > 300:
+        return False
+    digest = hmac.new(secret.encode(), ts.encode('ascii') + b'.' + body, hashlib.sha256)
+    return hmac.compare_digest(('sha256=' + digest.hexdigest()).encode(), (signature or '').encode())
+```
+
+**Node.js**（`body` 为原始 Buffer）
+
+```js
+import {createHmac, timingSafeEqual} from 'node:crypto';
+export function verify(secret, ts, signature, body) {
+  if (!/^\d{1,12}$/.test(ts ?? '') || Math.abs(Date.now()/1000 - Number(ts)) > 300) return false;
+  const expected = Buffer.from('sha256=' + createHmac('sha256', secret)
+    .update(ts + '.', 'ascii').update(body).digest('hex'));
+  const actual = Buffer.from(signature ?? '');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+```
+
+**Go**（`body` 为读取并限制大小后的 `[]byte`）
+
+```go
+package webhook
+
+import (
+    "crypto/hmac"
+    "crypto/sha256"
+    "encoding/hex"
+    "strconv"
+    "time"
+)
+
+func Verify(secret, ts, signature string, body []byte) bool {
+    sec, err := strconv.ParseInt(ts, 10, 64)
+    now := time.Now().Unix()
+    if err != nil || sec < now-300 || sec > now+300 { return false }
+    mac := hmac.New(sha256.New, []byte(secret))
+    mac.Write([]byte(ts + "."))
+    mac.Write(body)
+    return hmac.Equal([]byte("sha256="+hex.EncodeToString(mac.Sum(nil))), []byte(signature))
+}
+```

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { lazy, Suspense, useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -15,7 +15,7 @@ import {
   Webhook,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useAPIKeys, useDomains, useWebhookDeliveries, useWebhooks } from '../api/queries'
+import { useAPIKeys, useDomains, useMailboxes, useWebhookDeliveries, useWebhooks } from '../api/queries'
 import type { APIKeyItem, CreatedAPIKey, WebhookDelivery, WebhookSubscription } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -456,215 +456,7 @@ function WebhookDrawer({
   )
 }
 
-function DeveloperDocsTab({ origin, sampleDomain }: { origin: string; sampleDomain: string }) {
-  const [lang, setLang] = useState<'curl' | 'python' | 'node'>('curl')
-  const dom = sampleDomain || 'example.org'
-
-  const snippets = {
-    curl: `# 1. 远程创建邮箱账号（支持 Idempotency-Key 幂等与自动生成强密码）
-curl -X POST "${origin}/open/v1/mailboxes" \\
-  -H "Authorization: Bearer $MCMS_API_KEY" \\
-  -H "Idempotency-Key: create-alice-20261129-001" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "domain": "${dom}",
-    "localPart": "alice",
-    "autoGeneratePassword": true,
-    "aliases": [{ "localPart": "hi", "description": "对外联系别名" }]
-  }'
-
-# 2. 全局跨邮箱按主题/正文检索邮件
-curl "${origin}/open/v1/messages?q=验证码&domain=${dom}&limit=20" \\
-  -H "Authorization: Bearer $MCMS_API_KEY"
-
-# 3. 游标增量导入第三方系统（断点续传，不漏信）
-curl "${origin}/open/v1/sync/messages?cursor=0&limit=100" \\
-  -H "Authorization: Bearer $MCMS_API_KEY"
-
-# 4. 流式导出 JSONL 批量导入数据仓库
-curl -o messages.jsonl "${origin}/open/v1/export/messages?domain=${dom}&limit=1000" \\
-  -H "Authorization: Bearer $MCMS_API_KEY"
-
-# 5. 使用授权邮箱发信；重试时保持相同的幂等键和请求正文
-curl -X POST "${origin}/open/v1/messages/send" \\
-  -H "Authorization: Bearer $MCMS_API_KEY" \\
-  -H "Idempotency-Key: send-alice-001" \\
-  -H "Content-Type: application/json" \\
-  -d '{"fromMailbox":"alice@${dom}","to":["recipient@example.net"],"subject":"Hello","text":"Hello from MCMS"}'`,
-
-    python: `import hashlib, hmac, os, requests
-
-BASE = "${origin}"
-HEADERS = {"Authorization": "Bearer " + os.environ["MCMS_API_KEY"]}
-
-# 1. 远程创建邮箱账号
-resp = requests.post(
-    f"{BASE}/open/v1/mailboxes",
-    headers={**HEADERS, "Idempotency-Key": "reg-alice-001"},
-    json={"domain": "${dom}", "localPart": "alice", "autoGeneratePassword": True},
-    timeout=15,
-)
-print(resp.json())  # 返回 mailbox.address, password, connection(IMAP/SMTP/JMAP)
-
-# 2. 增量拉取邮件导入第三方数据库
-cursor = 0
-while True:
-    page = requests.get(f"{BASE}/open/v1/sync/messages", headers=HEADERS, params={"cursor": cursor, "limit": 100}).json()
-    for msg in page["items"]:
-        print(msg["syncSeq"], msg["address"], msg["subject"])
-    cursor = page["nextCursor"]
-    if not page["hasMore"]:
-        break
-
-# 3. 验证 MCMS Webhook HMAC-SHA256 签名
-def verify_webhook(secret: str, timestamp: str, raw_body: bytes, signature: str) -> bool:
-    expected = "sha256=" + hmac.new(secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)`,
-
-    node: `import crypto from "node:crypto";
-
-const BASE = "${origin}";
-const headers = { Authorization: "Bearer " + process.env.MCMS_API_KEY, "Content-Type": "application/json" };
-
-// 1. 远程创建邮箱账号
-const created = await fetch(\`\${BASE}/open/v1/mailboxes\`, {
-  method: "POST",
-  headers: { ...headers, "Idempotency-Key": "reg-alice-001" },
-  body: JSON.stringify({ domain: "${dom}", localPart: "alice", autoGeneratePassword: true }),
-}).then((r) => r.json());
-console.log(created);
-
-// 2. 游标增量同步邮件导入第三方
-const page = await fetch(\`\${BASE}/open/v1/sync/messages?cursor=0&limit=100\`, { headers }).then((r) => r.json());
-console.log("同步条数:", page.items.length, "下次游标:", page.nextCursor);
-
-// 3. 校验 Webhook HMAC-SHA256 签名
-export function verifySignature(secret, timestamp, rawBody, signature) {
-  const expected = "sha256=" + crypto.createHmac("sha256", secret).update(\`\${timestamp}.\`).update(rawBody).digest("hex");
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-}`,
-  }
-
-  const endpoints = [
-    ['GET', '/open/v1/health', '任意有效密钥', '查看连接与授权信息'],
-    ['GET', '/open/v1/domains', 'domains:read', '列出授权域名'],
-    ['POST', '/open/v1/domains', 'domains:write', '创建域名'],
-    ['GET', '/open/v1/domains/{id}/dns', 'domains:read', '查看 DNS 记录'],
-    ['GET', '/open/v1/mailboxes', 'mailboxes:read', '列出授权邮箱'],
-    ['PATCH', '/open/v1/mailboxes/{address}/settings', 'mailboxes:write', '更新配额与备注'],
-    ['GET', '/open/v1/messages/{mailbox}/{id}/attachments/{part}', 'messages:read', '下载附件'],
-    ['POST', '/open/v1/messages/send', 'messages:send', '使用域名路由或默认中继发信'],
-    ['GET', '/open/v1/sent', 'messages:send / messages:read', '列出授权邮箱的投递记录'],
-    ['GET', '/open/v1/sent/{id}', 'messages:send / messages:read', '按记录 ID 查询投递状态'],
-    ['POST', '/open/v1/mailboxes', 'mailboxes:write', '远程创建邮箱账号（支持幂等键、自动生成密码、附带别名）'],
-    ['PATCH', '/open/v1/mailboxes/{address}/password', 'mailboxes:write', '远程重置指定邮箱密码'],
-    ['PUT', '/open/v1/mailboxes/{address}/aliases', 'mailboxes:write', '远程配置或启停邮箱别名 / 掩码地址'],
-    ['DELETE', '/open/v1/mailboxes/{address}', 'mailboxes:write', '远程删除邮箱账号'],
-    ['GET', '/open/v1/messages', 'messages:read', '跨邮箱按正文/主题/发件人/域名全局检索'],
-    ['GET', '/open/v1/messages/{mailbox}/{id}', 'messages:read', '读取邮件完整结构化详情（文本/HTML/附件元信息）'],
-    ['GET', '/open/v1/messages/{mailbox}/{id}/raw', 'messages:read', '下载原始 .eml 邮件源码'],
-    ['GET', '/open/v1/sync/messages?cursor=0', 'messages:read', '单调递增游标增量同步，供第三方定时导入'],
-    ['GET', '/open/v1/export/messages', 'messages:read', '流式 JSONL 批量导出邮件数据'],
-  ]
-
-  return (
-    <div className="space-y-5">
-      <Card>
-        <CardHeader>
-          <div>
-            <CardTitle>快速接入代码示例</CardTitle>
-            <CardDescription>
-              调用 <code className="font-mono">/open/v1/*</code> 前，把 API Key 设置在运行示例的环境变量{' '}
-              <code className="font-mono">MCMS_API_KEY</code> 中。POST 可带 Idempotency-Key。24 小时内相同请求可重放，自动生成的密码只返回一次。
-              请求路径或正文字节不同会返回 409；正在处理时返回 409 和 Retry-After: 2。
-              X-RateLimit-Limit 表示每分钟的补充速率，X-RateLimit-Remaining 表示当前剩余令牌。
-              读写额度独立，超过额度时按 429 响应的 Retry-After 秒数等待。
-            </CardDescription>
-          </div>
-          <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 text-xs dark:border-white/[0.1] dark:bg-white/[0.06]">
-            {(['curl', 'python', 'node'] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setLang(item)}
-                className={cn(
-                  'rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer',
-                  lang === item
-                    ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-700 dark:text-white'
-                    : 'text-zinc-500 dark:text-zinc-400',
-                )}
-              >
-                {item === 'curl' ? 'cURL' : item === 'python' ? 'Python' : 'Node.js'}
-              </button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent className="relative">
-          <div className="absolute top-7 right-7">
-            <CopyButton
-              value={snippets[lang]}
-              toastLabel="示例代码"
-              className="bg-zinc-800 text-zinc-200 hover:bg-zinc-700 hover:text-white border-zinc-700"
-            />
-          </div>
-          <pre className="overflow-x-auto rounded-xl bg-[#0a0c12] border border-white/[0.08] p-4 font-mono text-xs leading-relaxed text-zinc-200">
-            <code>{snippets[lang]}</code>
-          </pre>
-        </CardContent>
-      </Card>
-
-      <Card className="overflow-hidden">
-        <CardHeader>
-          <div>
-            <CardTitle>开放接口端点清单（Open API v1）</CardTitle>
-            <CardDescription>覆盖远程建号、域名查询、全文搜信与第三方邮件数据导入</CardDescription>
-          </div>
-        </CardHeader>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-zinc-200 bg-zinc-50/70 text-[11px] font-semibold text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
-              <tr>
-                <th className="w-20 px-4 py-2.5">方法</th>
-                <th className="px-4 py-2.5">路径</th>
-                <th className="px-4 py-2.5">所需 Scope</th>
-                <th className="px-4 py-2.5">说明</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
-              {endpoints.map(([method, path, scope, desc]) => (
-                <tr key={`${method}:${path}`} className="hover:bg-zinc-50/60 dark:hover:bg-white/[0.06]/30">
-                  <td className="px-4 py-2.5">
-                    <Badge
-                      variant={
-                        method === 'GET'
-                          ? 'info'
-                          : method === 'POST'
-                            ? 'success'
-                            : method === 'DELETE'
-                              ? 'danger'
-                              : 'warning'
-                      }
-                      className="font-mono text-[10px]"
-                    >
-                      {method}
-                    </Badge>
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] font-medium text-zinc-900 dark:text-zinc-100">
-                    {path}
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] text-indigo-600 dark:text-indigo-400">
-                    {scope}
-                  </td>
-                  <td className="px-4 py-2.5 text-zinc-600 dark:text-zinc-300">{desc}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Card>
-    </div>
-  )
-}
+const DeveloperDocsTab = lazy(() => import('../components/integrations/DeveloperDocsTab'))
 
 export function IntegrationsPage({ username }: { username: string }) {
   const client = useQueryClient()
@@ -683,6 +475,7 @@ export function IntegrationsPage({ username }: { username: string }) {
   const webhooksQuery = useWebhooks(username, true)
   const deliveriesQuery = useWebhookDeliveries(username, '', tab === 'webhooks')
   const domainsQuery = useDomains(username, true)
+  const discovery = useMailboxes(username, tab === 'docs', { limit: 1 }, { refetchInterval: false })
 
   const domainNames = (domainsQuery.data?.domains ?? []).map((d) => d.name)
   const keys = keysQuery.data?.keys ?? []
@@ -1156,7 +949,9 @@ export function IntegrationsPage({ username }: { username: string }) {
 
       {/* TAB 3: DOCS */}
       {tab === 'docs' && (
-        <DeveloperDocsTab origin={window.location.origin} sampleDomain={domainNames[0] || ''} />
+        <Suspense fallback={<Skeleton className="h-40" />}>
+          <DeveloperDocsTab origin={window.location.origin} sampleDomain={domainNames[0] || ''} connection={discovery.data?.connection} mxHost={discovery.data?.mxHost || ''} loading={discovery.isLoading} failed={discovery.isError} />
+        </Suspense>
       )}
 
       {/* Modals & Drawers */}

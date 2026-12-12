@@ -40,16 +40,51 @@ type Store struct {
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 func (store *Store) Migrate(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(50478162703859)`); err != nil {
+	// Use a dedicated session so the migration lock also covers the concurrent
+	// index build after the schema transaction commits. Closing releases the lock.
+	pooled, err := store.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	conn := pooled.Hijack()
+	defer conn.Close(context.Background())
+	// A blocking advisory-lock statement holds a snapshot that a concurrent
+	// partial index build may need to drain. Wait between statements instead.
+	for {
+		var locked bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(50478162703859)`).Scan(&locked); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		if locked {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if _, err := conn.Exec(ctx, schema); err != nil {
 		return err
-	})
+	}
+	var invalid bool
+	err = conn.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_index i
+		JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE n.nspname=current_schema() AND c.relname='mcms_inbox_by_message_id' AND NOT i.indisvalid)`).Scan(&invalid)
+	if err != nil {
+		return err
+	}
+	if invalid {
+		if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY mcms_inbox_by_message_id`); err != nil {
+			return err
+		}
+	}
+	_, err = conn.Exec(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS mcms_inbox_by_message_id ON mcms_inbox_message (mailbox_id, message_id) WHERE message_id <> ''`)
+	return err
 }
 
 type Item struct {
+	MessageID      string    `json:"messageId,omitempty"`
 	MailboxUID     string    `json:"mailboxUid,omitempty"`
 	ID             string    `json:"id"`
 	SyncSeq        int64     `json:"syncSeq"`
@@ -86,11 +121,12 @@ type MailboxStats struct {
 }
 
 type Query struct {
+	MessageID string
 	// ScopeBindings pins explicit grants outside ScopeDomains to their authorized incarnation.
 	ScopeBindings     map[string]string
 	ExcludedAddresses []string
-	// A non-nil slice restricts the static branch to currently configured, available accounts.
-	ScopeStaticIDs                []string
+	// A non-nil map restricts the static branch to currently configured, available accounts.
+	ScopeStaticOwners             map[string]string
 	ScopeAll                      bool
 	ScopeDomains                  []string
 	Cursor                        *delivery.Cursor
@@ -120,8 +156,20 @@ type queryer interface {
 }
 
 func (store *Store) StatsVerified(ctx context.Context, mailboxIDs []string, owners map[string]string) (map[string]MailboxStats, error) {
+	if len(mailboxIDs) > 0 && owners == nil {
+		return nil, ErrMailboxChanged
+	}
+	tx, err := store.ownerSnapshot(ctx, mailboxIDs, owners)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	return readStats(ctx, tx, mailboxIDs)
+}
+
+func (store *Store) ownerSnapshot(ctx context.Context, mailboxIDs []string, owners map[string]string) (pgx.Tx, error) {
 	for _, addr := range mailboxIDs {
-		if owners[addr] == "" {
+		if owners != nil && owners[addr] == "" {
 			return nil, ErrMailboxChanged
 		}
 	}
@@ -129,11 +177,12 @@ func (store *Store) StatsVerified(ctx context.Context, mailboxIDs []string, owne
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+
 	if err := verifyOwners(ctx, tx, owners); err != nil {
+		tx.Rollback(ctx)
 		return nil, err
 	}
-	return readStats(ctx, tx, mailboxIDs)
+	return tx, nil
 }
 
 func verifyOwners(ctx context.Context, tx pgx.Tx, bindings map[string]string) error {
@@ -225,9 +274,9 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 			filters = []string{"(" + clause + ")"}
 		}
 		staticFilter := ""
-		if query.ScopeStaticIDs != nil {
-			args = append(args, query.ScopeStaticIDs)
-			staticFilter = fmt.Sprintf(" AND s.address = ANY($%d::text[])", len(args))
+		if query.ScopeStaticOwners != nil {
+			args = append(args, query.ScopeStaticOwners)
+			staticFilter = fmt.Sprintf(" AND s.mailbox_uid = ($%d::jsonb ->> s.address)", len(args))
 		}
 		ownerJoin = ` JOIN (SELECT address, mailbox_uid FROM mcms_managed_mailbox WHERE account_id <> ''
             UNION ALL SELECT s.address, s.mailbox_uid FROM mcms_static_mailbox s
@@ -261,6 +310,14 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	}
 	if query.HasAttachmentsOnly {
 		filters = append(filters, "has_attachments = true")
+	}
+	if query.MessageID != "" {
+		id := stalwart.NormalizeMessageID(query.MessageID)
+		if id == "" {
+			return result, ErrInvalidQuery
+		}
+		args = append(args, id)
+		filters = append(filters, fmt.Sprintf("message_id = $%d", len(args)))
 	}
 	if query.Sender != "" {
 		if utf8.RuneCountInString(query.Sender) > 320 || strings.ContainsRune(query.Sender, 0) {
@@ -309,7 +366,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		args = append(args, c.Timestamp, c.Direction, c.Mailbox, c.ID)
 	}
 	args = append(args, query.Limit+1, query.Offset)
-	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, ` + ownerColumn + `
+	statement := `SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, ` + ownerColumn + `
 		FROM mcms_inbox_message ` + ownerJoin + ` WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
 		" ORDER BY received_at DESC, mailbox_id COLLATE \"C\", email_id COLLATE \"C\" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 	var db queryer = store.pool
@@ -342,7 +399,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var item Item
-		if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles, &item.MailboxUID); err != nil {
+		if err := rows.Scan(&item.ID, &item.MessageID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles, &item.MailboxUID); err != nil {
 			return result, err
 		}
 		item.Address = item.MailboxID
@@ -359,6 +416,10 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 }
 
 func (store *Store) SyncAfter(ctx context.Context, mailboxIDs []string, afterSeq int64, limit int) (SyncPage, error) {
+	return store.SyncAfterVerified(ctx, mailboxIDs, nil, afterSeq, limit)
+}
+
+func (store *Store) SyncAfterVerified(ctx context.Context, mailboxIDs []string, owners map[string]string, afterSeq int64, limit int) (SyncPage, error) {
 	page := SyncPage{Items: []Item{}, NextCursor: afterSeq}
 	if limit <= 0 {
 		limit = 50
@@ -369,8 +430,13 @@ func (store *Store) SyncAfter(ctx context.Context, mailboxIDs []string, afterSeq
 	if len(mailboxIDs) == 0 {
 		return page, nil
 	}
-	rows, err := store.pool.Query(ctx, `
-		SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
+	tx, err := store.ownerSnapshot(ctx, mailboxIDs, owners)
+	if err != nil {
+		return page, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `
+		SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
 		FROM mcms_inbox_message
 		WHERE mailbox_id = ANY($1::text[]) AND sync_seq > $2
 		ORDER BY sync_seq ASC
@@ -381,7 +447,7 @@ func (store *Store) SyncAfter(ctx context.Context, mailboxIDs []string, afterSeq
 	defer rows.Close()
 	for rows.Next() {
 		var item Item
-		if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
+		if err := rows.Scan(&item.ID, &item.MessageID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
 			return page, err
 		}
 		item.Address = item.MailboxID
@@ -429,28 +495,35 @@ func (store *Store) OpenExportJSONL(ctx context.Context, query Query) (func(io.W
 		filters = append(filters, fmt.Sprintf("search_vector @@ plainto_tsquery('simple', $%d)", len(args)))
 	}
 	args = append(args, query.Limit)
-	statement := `SELECT email_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
+	statement := `SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
 		FROM mcms_inbox_message WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
 		" ORDER BY sync_seq ASC LIMIT $%d", len(args))
-	rows, err := store.pool.Query(ctx, statement, args...)
+	tx, err := store.ownerSnapshot(ctx, query.MailboxIDs, query.Owners)
 	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, statement, args...)
+	if err != nil {
+		tx.Rollback(ctx)
 		return nil, err
 	}
 	// pgx may surface server errors on the first Next call.
 	if !rows.Next() {
 		err := rows.Err()
 		rows.Close()
+		tx.Rollback(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return func(io.Writer) error { return nil }, nil
 	}
 	return func(w io.Writer) error {
+		defer tx.Rollback(ctx)
 		defer rows.Close()
 		enc := json.NewEncoder(w)
 		for {
 			var item Item
-			if err := rows.Scan(&item.ID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
+			if err := rows.Scan(&item.ID, &item.MessageID, &item.SyncSeq, &item.MailboxID, &item.Subject, &item.From, &item.To, &item.ReceivedAt, &item.Snippet, &item.Unread, &item.Starred, &item.HasAttachments, &item.FolderRoles); err != nil {
 				return err
 			}
 			item.Address = item.MailboxID
@@ -586,7 +659,11 @@ func Summarize(mailboxID string, message stalwart.Message) Item {
 	if preview == "" {
 		preview = strings.Join(strings.Fields(clean(message.Text, 1024)), " ")
 	}
-	return Item{
+	var mid string
+	if len(message.MessageID) > 0 {
+		mid = stalwart.NormalizeMessageID(message.MessageID[0])
+	}
+	return Item{MessageID: mid,
 		ID: message.ID, MailboxID: mailboxID, Address: mailboxID,
 		Subject: clean(message.Subject, 8192), From: addresses(message.From), To: addresses(message.To),
 		ReceivedAt: message.ReceivedAt, Snippet: clean(preview, 512),
@@ -595,10 +672,10 @@ func Summarize(mailboxID string, message stalwart.Message) Item {
 }
 
 const upsertMessage = `INSERT INTO mcms_inbox_message
-	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14)
-	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch) =
-	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles, EXCLUDED.search_text, EXCLUDED.search_vector, EXCLUDED.scan_epoch)
+	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14,$15)
+	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id) =
+	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles, EXCLUDED.search_text, EXCLUDED.search_vector, EXCLUDED.scan_epoch, EXCLUDED.message_id)
 	RETURNING email_id, sync_seq`
 
 func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalwart.Message, roles map[string]string) {
@@ -613,6 +690,6 @@ func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalw
 	for _, file := range message.Attachments {
 		names = append(names, file.Name)
 	}
-	text := strings.Join([]string{item.Subject, item.From, item.To, addresses(message.Cc), mailboxID, clean(strings.Join(names, " "), 8192), clean(message.Text, 128<<10)}, "\n")
-	batch.Queue(upsertMessage, mailboxID, item.ID, item.Subject, item.From, item.To, item.ReceivedAt, item.Snippet, item.Unread, item.Starred, item.HasAttachments, folderRoles, text, hanTerms(text), epoch)
+	text := strings.Join([]string{item.MessageID, item.Subject, item.From, item.To, addresses(message.Cc), mailboxID, clean(strings.Join(names, " "), 8192), clean(message.Text, 128<<10)}, "\n")
+	batch.Queue(upsertMessage, mailboxID, item.ID, item.Subject, item.From, item.To, item.ReceivedAt, item.Snippet, item.Unread, item.Starred, item.HasAttachments, folderRoles, text, hanTerms(text), epoch, item.MessageID)
 }

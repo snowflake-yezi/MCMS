@@ -24,22 +24,24 @@ type Source interface {
 }
 
 type cursor struct {
-	mailboxUID string
-	emailState string
-	epoch      int64
-	position   int
-	baseline   string
-	queryState string
-	roleState  string
+	messageIDBackfilled     bool
+	messageIDBackfillCursor string
+	mailboxUID              string
+	emailState              string
+	epoch                   int64
+	position                int
+	baseline                string
+	queryState              string
+	roleState               string
 }
 
 func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source) (cursor, error) {
 	var state cursor
-	if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id) VALUES ($1) ON CONFLICT DO NOTHING", mailboxID); err != nil {
+	if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id,message_id_backfilled) VALUES ($1,true) ON CONFLICT DO NOTHING", mailboxID); err != nil {
 		return state, err
 	}
-	err := tx.QueryRow(ctx, `SELECT email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state
-		FROM mcms_inbox_sync WHERE mailbox_id = $1 FOR UPDATE`, mailboxID).Scan(&state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState)
+	err := tx.QueryRow(ctx, `SELECT email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state, message_id_backfilled, message_id_backfill_cursor
+		FROM mcms_inbox_sync WHERE mailbox_id = $1 FOR UPDATE`, mailboxID).Scan(&state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState, &state.messageIDBackfilled, &state.messageIDBackfillCursor)
 	if err == nil {
 		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&state.mailboxUID)
 		if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" && state.mailboxUID != bound.MailboxUID() {
@@ -51,7 +53,7 @@ func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source)
 
 func (state cursor) save(ctx context.Context, tx pgx.Tx, mailboxID string) error {
 	_, err := tx.Exec(ctx, `UPDATE mcms_inbox_sync SET email_state=$2, scan_epoch=$3, scan_position=$4, scan_baseline=$5,
-		query_state=$6, role_state=$7 WHERE mailbox_id=$1`, mailboxID, state.emailState, state.epoch, state.position, state.baseline, state.queryState, state.roleState)
+		query_state=$6, role_state=$7, message_id_backfilled=$8, message_id_backfill_cursor=$9 WHERE mailbox_id=$1`, mailboxID, state.emailState, state.epoch, state.position, state.baseline, state.queryState, state.roleState, state.messageIDBackfilled, state.messageIDBackfillCursor)
 	return err
 }
 
@@ -270,6 +272,59 @@ func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mail
 	return delta.More, events, nil
 }
 
+func (state *cursor) backfillMessageIDs(ctx context.Context, tx pgx.Tx, source Source, mailboxID string) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND message_id='' AND email_id>$2 ORDER BY email_id LIMIT $3`, mailboxID, state.messageIDBackfillCursor, syncPageSize)
+	if err != nil {
+		return false, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return false, err
+	}
+	if len(ids) > 0 {
+		messages, missing, err := source.GetForIndex(ctx, ids)
+		if err != nil {
+			return false, err
+		}
+		pending := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			pending[id] = true
+		}
+		batch := &pgx.Batch{}
+		for _, m := range messages {
+			if !pending[m.ID] {
+				return false, errors.New("unexpected email in backfill response")
+			}
+			delete(pending, m.ID)
+			if len(m.MessageID) > 0 {
+				if mid := stalwart.NormalizeMessageID(m.MessageID[0]); mid != "" {
+					batch.Queue(`UPDATE mcms_inbox_message SET message_id=$3 WHERE mailbox_id=$1 AND email_id=$2 AND message_id=''`, mailboxID, m.ID, mid)
+				}
+			}
+		}
+		for _, id := range missing {
+			if !pending[id] {
+				return false, errors.New("unexpected missing email in backfill response")
+			}
+			delete(pending, id)
+		}
+		if len(pending) > 0 {
+			return false, errors.New("incomplete backfill response")
+		}
+		if batch.Len() > 0 {
+			if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+				return false, err
+			}
+		}
+		state.messageIDBackfillCursor = ids[len(ids)-1]
+	}
+	state.messageIDBackfilled = len(ids) < syncPageSize
+	if state.messageIDBackfilled {
+		state.messageIDBackfillCursor = ""
+	}
+	return !state.messageIDBackfilled, nil
+}
+
 func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) error {
 	_, err := store.SyncBounded(ctx, mailboxID, source, 0, 0)
 	return err
@@ -302,6 +357,14 @@ func (store *Store) SyncBounded(ctx context.Context, mailboxID string, source So
 				more, err = state.snapshot(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
 			} else {
 				more, newEvents, err = state.changes(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
+				if err == nil && !more && !state.messageIDBackfilled {
+					// Commit deltas and release their publish lock before fetching history.
+					if changed {
+						more = true
+					} else {
+						more, err = state.backfillMessageIDs(pageCtx, tx, source, mailboxID)
+					}
+				}
 			}
 			if err != nil || state == previous {
 				return err

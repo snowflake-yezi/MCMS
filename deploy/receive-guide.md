@@ -161,7 +161,7 @@ python3 deploy/verify-receive.py --check-token '投递生成的唯一编号' --w
 
 Caddy 用 TCP 对端覆盖 `X-Real-IP`。`MCMS_TRUSTED_PROXIES` 接受逗号分隔的 IP、CIDR 或代理主机名。Compose 默认仅信任 `caddy` 主机名解析出的容器 IP，并定期刷新 DNS 缓存。经 SSH 隧道直连时，登录限流与审计日志均使用 TCP 对端地址。
 
-默认收件编排只发布 SMTP 25 和 Web 服务。若已另行部署客户端入口，在 `runtime.env` 设置 `MCMS_PUBLIC_IMAP_HOST`（`MCMS_PUBLIC_IMAP_PORT` 默认 993）、`MCMS_PUBLIC_SMTP_HOST`（`MCMS_PUBLIC_SMTP_SSL_PORT` 默认 465，`MCMS_PUBLIC_SMTP_STARTTLS_PORT` 默认 587）或 `MCMS_PUBLIC_JMAP_URL`。`POST /open/v1/mailboxes` 仅在 `connection` 中返回已配置的协议，未配置时省略 `connection`。这些变量仅控制响应内容。
+收件 Compose 将宿主机 TCP 993 映射到 Stalwart（`993:993`）。开放公网 IMAPS 时，在防火墙和云安全组放行 TCP 993。Stalwart 复用收件 TLS 证书，证书需覆盖对外公布的 IMAP 主机名。在 `runtime.env` 设置 `MCMS_PUBLIC_IMAP_HOST`（`MCMS_PUBLIC_IMAP_PORT` 默认 993）、`MCMS_PUBLIC_SMTP_HOST`（`MCMS_PUBLIC_SMTP_SSL_PORT` 默认 465，`MCMS_PUBLIC_SMTP_STARTTLS_PORT` 默认 587）或 `MCMS_PUBLIC_JMAP_URL`。经认证的 `GET /open/v1/health` 与 `POST /open/v1/mailboxes` 仅在 `connection` 中返回已配置的协议，未配置时省略 `connection`。这些变量仅控制响应内容。
 
 ## 产品与端口
 

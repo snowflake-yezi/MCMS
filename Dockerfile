@@ -9,6 +9,7 @@ FROM golang:1.26-alpine AS backend
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY docs/embed.go docs/openapi-open-v1.yaml ./docs/
 COPY cmd/ cmd/
 COPY internal/ internal/
 COPY web/embed.go web/embed.go

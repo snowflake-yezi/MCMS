@@ -2,6 +2,10 @@
 !Dockerfile
 !go.mod
 !go.sum
+!docs/
+docs/*
+!docs/embed.go
+!docs/openapi-open-v1.yaml
 !cmd/
 !cmd/**
 !internal/

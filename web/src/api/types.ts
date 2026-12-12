@@ -147,7 +147,14 @@ export interface MailboxQueryParams {
   offset?: number
 }
 
+export interface ConnectionInfo {
+  imap?: { host: string; port: number; security?: string }
+  smtp?: { host: string; sslPort: number; starttlsPort: number }
+  jmap?: { url: string }
+}
+
 export interface MailboxesResponse {
+  connection?: ConnectionInfo
   total?: number
   totalAll?: number
   hasMore?: boolean

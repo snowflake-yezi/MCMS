@@ -76,6 +76,9 @@ func TestEmailGetNormalIndexPage(t *testing.T) {
 	calls := 0
 	client := fixtureClient(t, func(args emailGet) (*http.Response, error) {
 		calls++
+		if !slices.Contains(args.Properties, "messageId") {
+			t.Fatal("index fetch omitted messageId")
+		}
 		if !slices.Equal(ids, args.IDs) || !args.FetchTextBodyValues || !args.FetchHTMLBodyValues || args.MaxBodyValueBytes != indexBodyBudget {
 			t.Fatal("normal index page should request both body representations at the full budget")
 		}
@@ -228,5 +231,11 @@ func TestDetailInlineParts(t *testing.T) {
 	msg := messages[0]
 	if !slices.Equal(msg.InlineParts, []InlinePart{{"blob", "logo", "image/png", 12}, {"banner", "banner@host", "image/jpeg", 0}}) || len(msg.Attachments) != 1 {
 		t.Fatal(msg)
+	}
+}
+
+func TestThreadIDsRejectMalformedHeaders(t *testing.T) {
+	if ids := threadIDs([]string{"ok@host", "<also@ok>", "x\u00a0y", "x\u0085y", "x\x00y", "leading@space ", "<broken", "broken>", "<<nested>>"}); !slices.Equal(ids, []string{"<ok@host>", "<also@ok>"}) {
+		t.Fatal(ids)
 	}
 }

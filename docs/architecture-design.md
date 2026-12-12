@@ -19,7 +19,7 @@
 | 全局中文检索 | `internal/inbox` 用相邻汉字二元组（Han bigram）、PostgreSQL 全文索引和 `pg_trgm` 搜索。当前无需 `gse`。 |
 | 发信引擎与草稿 | `internal/ops` 按发件域选择通道，先预留投递记录和额度，再执行 SMTP 并记录逐收件人结果。支持中继与 Direct MX、失败收件人重试和 PostgreSQL 版本化草稿自动保存。 |
 | 静态凭据保护 | `internal/secretbox` 用 AES-256-GCM 加密中继密码与 Webhook 签名密钥，启动时迁移旧明文或用新主密钥重加密。 |
-| 第三方集成 | `internal/integration` 在索引事务中写入 Webhook Outbox，调度器投递、重试，拨号时执行 SSRF 检查。开放 API 共 19 个方法与路径组合，包含发信、提交序增量同步和 NDJSON 导出。[OpenAPI 3.1](openapi-open-v1.yaml) |
+| 第三方集成 | `internal/integration` 在索引事务中写入 Webhook Outbox，调度器投递、重试，拨号时执行 SSRF 检查。开放 API 共 20 个方法与路径组合，包含发信、提交序增量同步和 NDJSON 导出。[OpenAPI 3.1](openapi-open-v1.yaml) |
 | Web 工作台 | React 19 SPA 按路由拆包。前端自动化覆盖 72 项（40 项 Vitest、32 项 Node 生命周期套件测试）。 |
 
 ## 1. 背景反思与核心设计原则

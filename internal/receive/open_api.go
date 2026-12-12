@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"math/big"
 	"mime"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5"
+	"mcms/docs"
 	"mcms/internal/domain"
 
 	"mcms/internal/inbox"
@@ -69,6 +71,7 @@ func (api *API) registerOpenAPI(router chi.Router) {
 			})
 		})
 
+		r.Get("/openapi.yaml", serveOpenSpec)
 		r.Get("/health", api.openHealth)
 		r.Get("/domains", api.requireScope("domains:read", api.openListDomains))
 		r.Post("/domains", api.requireScope("domains:write", api.openCreateDomain))
@@ -106,28 +109,76 @@ func (api *API) requireAnyScope(next http.HandlerFunc, scopes ...string) http.Ha
 	}
 }
 
-func (api *API) openAllowedMailboxes(key integration.APIKey, domainFilter, mailboxFilter string) ([]string, bool) {
-	all := api.addresses()
-	domainFilter = strings.ToLower(strings.TrimSpace(domainFilter))
-	mailboxFilter = strings.ToLower(strings.TrimSpace(mailboxFilter))
-	out := make([]string, 0, len(all))
-	for _, addr := range all {
-		if !key.AllowsAddress(addr) {
-			continue
+// Static identities come from the currently admitted client registry. A row
+// left in the database by a removed or isolated client is insufficient.
+func (api *API) openStaticOwners(key integration.APIKey, dom, box string, excluded []string) map[string]string {
+	owners := map[string]string{}
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	for addr, entry := range api.Clients {
+		if entry.static && entry.uid != "" && openAddressAllowed(key, addr, dom, box, excluded) {
+			owners[addr] = entry.uid
 		}
-		_, dom, _ := strings.Cut(addr, "@")
-		if domainFilter != "" && dom != domainFilter {
-			continue
-		}
-		if mailboxFilter != "" && addr != mailboxFilter {
-			continue
-		}
-		out = append(out, addr)
 	}
-	if mailboxFilter != "" && len(out) == 0 {
-		return nil, false
+	return owners
+}
+
+func openAddressAllowed(key integration.APIKey, addr, dom, box string, excluded []string) bool {
+	return key.AllowsAddress(addr) && (dom == "" || dom == addressDomain(addr)) && (box == "" || box == addr) && !slices.Contains(excluded, addr)
+}
+
+func (api *API) resolveOpenScope(ctx context.Context, key integration.APIKey, dom, box string) ([]string, map[string]string, map[string]domain.MailboxRecord, bool, error) {
+	dom = strings.ToLower(strings.TrimSpace(dom))
+	box = strings.ToLower(strings.TrimSpace(box))
+	var excluded []string
+	var records map[string]domain.MailboxRecord
+	if api.Directory != nil {
+		var err error
+		records, err = api.Directory.ListMailboxRecords(ctx)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		excluded = api.Directory.ExcludedAddresses()
 	}
-	return out, true
+	owners := api.openStaticOwners(key, dom, box, excluded)
+	if api.Auth == nil && api.JMAPURL == "" {
+		for _, mb := range api.Config.Mailboxes {
+			addr := mb.Address
+			if owners[addr] == "" && openAddressAllowed(key, addr, dom, box, excluded) {
+				owners[addr] = "static:" + addr
+			}
+		}
+	}
+	for addr, rec := range records {
+		delete(owners, addr) // Managed records always take precedence, including unresolved ones.
+		if rec.AccountID != "" && rec.MailboxUID != "" && openAddressAllowed(key, addr, dom, box, excluded) {
+			owners[addr] = rec.MailboxUID
+		}
+	}
+	ids := slices.Sorted(maps.Keys(owners))
+	return ids, owners, records, box == "" || len(ids) > 0, nil
+}
+
+func serveOpenSpec(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	if r.URL.Query().Get("download") == "1" {
+		w.Header().Set("Content-Disposition", `attachment; filename="mcms-open-v1.openapi.yaml"`)
+	}
+	_, _ = w.Write(docs.OpenAPIOpenV1)
+}
+
+func (api *API) openConnectionInfo() map[string]any {
+	connection := map[string]any{}
+	if api.PublicIMAPHost != "" {
+		connection["imap"] = map[string]any{"host": api.PublicIMAPHost, "port": api.PublicIMAPPort, "security": "TLS"}
+	}
+	if api.PublicSMTPHost != "" {
+		connection["smtp"] = map[string]any{"host": api.PublicSMTPHost, "sslPort": api.PublicSMTPSSLPort, "starttlsPort": api.PublicSMTPStartTLSPort}
+	}
+	if api.PublicJMAPURL != "" {
+		connection["jmap"] = map[string]string{"url": api.PublicJMAPURL}
+	}
+	return connection
 }
 
 func (api *API) openHealth(w http.ResponseWriter, r *http.Request) {
@@ -136,14 +187,18 @@ func (api *API) openHealth(w http.ResponseWriter, r *http.Request) {
 	if api.Directory != nil {
 		mxHost = api.Directory.MXHost()
 	}
-	answer(w, 200, map[string]any{
+	body := map[string]any{
 		"ok":             true,
 		"keyId":          key.ID,
 		"keyName":        key.Name,
 		"scopes":         key.Scopes,
 		"allowedDomains": key.AllowedDomains,
 		"mxHost":         mxHost,
-	})
+	}
+	if connection := api.openConnectionInfo(); len(connection) > 0 {
+		body["connection"] = connection
+	}
+	answer(w, 200, body)
 }
 
 func (api *API) openListDomains(w http.ResponseWriter, r *http.Request) {
@@ -239,42 +294,37 @@ func (api *API) openDomainDNS(w http.ResponseWriter, r *http.Request) {
 
 func (api *API) openListMailboxes(w http.ResponseWriter, r *http.Request) {
 	key := api.openKey(r)
-	ids, _ := api.openAllowedMailboxes(key, r.URL.Query().Get("domain"), "")
+	page, err := parseMailboxPage(r.URL.Query())
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	ids, owners, records, _, err := api.resolveOpenScope(r.Context(), key, "", page.address)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
+	if page.exact && page.address == "" {
+		ids = nil
+	}
 	var stats map[string]inbox.MailboxStats
 	if api.Store != nil && len(ids) > 0 {
-		if loaded, err := api.Store.Stats(r.Context(), ids); err == nil {
-			stats = loaded
+		stats, err = api.Store.StatsVerified(r.Context(), ids, owners)
+		if errors.Is(err, inbox.ErrMailboxChanged) {
+			fail(w, 409, "邮箱身份已变更")
+			return
+		}
+		if err != nil {
+			fail(w, 503, "暂时无法读取索引")
+			return
 		}
 	}
-	var records map[string]domain.MailboxRecord
+	var excluded []string
 	if api.Directory != nil {
-		if loaded, err := api.Directory.ListMailboxRecords(r.Context()); err == nil {
-			records = loaded
-		}
+		excluded = api.Directory.ExcludedAddresses()
 	}
-	items := make([]map[string]any, 0, len(ids))
-	for _, addr := range ids {
-		_, dom, _ := strings.Cut(addr, "@")
-		st := stats[addr]
-		rec := records[addr]
-		aliases := rec.Aliases
-		if aliases == nil {
-			aliases = []domain.MailboxAlias{}
-		}
-		items = append(items, map[string]any{
-			"id":             addr,
-			"address":        addr,
-			"domain":         dom,
-			"description":    rec.Description,
-			"usedBytes":      rec.UsedBytes,
-			"quotaBytes":     rec.QuotaBytes,
-			"aliases":        aliases,
-			"messageCount":   st.TotalCount,
-			"unreadCount":    st.UnreadCount,
-			"lastReceivedAt": st.LastReceivedAt,
-		})
-	}
-	answer(w, 200, map[string]any{"mailboxes": items})
+	allowsAlias := func(addr string) bool { return key.AllowsAddress(addr) && !slices.Contains(excluded, addr) }
+	api.writeMailboxPage(w, r, page, ids, records, stats, allowsAlias, api.openConnectionInfo())
 }
 
 func generateRandomPassword(length int) string {
@@ -377,16 +427,7 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 				"aliases": aliases,
 			},
 		}
-		connection := map[string]any{}
-		if api.PublicIMAPHost != "" {
-			connection["imap"] = map[string]any{"host": api.PublicIMAPHost, "port": api.PublicIMAPPort}
-		}
-		if api.PublicSMTPHost != "" {
-			connection["smtp"] = map[string]any{"host": api.PublicSMTPHost, "sslPort": api.PublicSMTPSSLPort, "starttlsPort": api.PublicSMTPStartTLSPort}
-		}
-		if api.PublicJMAPURL != "" {
-			connection["jmap"] = map[string]string{"url": api.PublicJMAPURL}
-		}
+		connection := api.openConnectionInfo()
 		if len(connection) > 0 {
 			respBody["connection"] = connection
 		}
@@ -449,6 +490,7 @@ func (api *API) openUpdateMailboxSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	audit.id = address
+	rec.Aliases = slices.DeleteFunc(rec.Aliases, func(a domain.MailboxAlias) bool { return !key.AllowsAddress(a.Address) })
 	answer(w, 200, map[string]any{"mailbox": rec})
 }
 
@@ -542,17 +584,31 @@ func (api *API) openDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, map[string]any{"deleted": true, "address": address})
 }
 
+func (api *API) openHasOnlyPersistedMailboxes(key integration.APIKey) bool {
+	if api.Auth != nil {
+		return true
+	}
+	for _, box := range api.Config.Mailboxes {
+		if key.AllowsAddress(box.Address) {
+			return false
+		}
+	}
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	for addr, entry := range api.Clients {
+		if entry.static && key.AllowsAddress(addr) {
+			return false
+		}
+	}
+	return true
+}
+
 func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 	if api.Store == nil {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
 	params := r.URL.Query()
-	ids, ok := api.openAllowedMailboxes(api.openKey(r), params.Get("domain"), params.Get("mailbox"))
-	if !ok {
-		fail(w, 404, "找不到指定邮箱或无权限")
-		return
-	}
 	limit, offset := 30, 0
 	var err error
 	if v := params.Get("limit"); v != "" {
@@ -571,8 +627,8 @@ func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "all"
 	}
-	res, err := api.Store.Search(r.Context(), inbox.Query{
-		MailboxIDs:         ids,
+	query := inbox.Query{
+		Sender: params.Get("sender"), After: params.Get("after"), Before: params.Get("before"), MessageID: params.Get("messageId"),
 		Text:               params.Get("q"),
 		Folder:             folder,
 		UnreadOnly:         params.Get("unread") == "true",
@@ -580,7 +636,45 @@ func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 		HasAttachmentsOnly: params.Get("attachments") == "true",
 		Limit:              limit,
 		Offset:             offset,
-	})
+	}
+	key := api.openKey(r)
+	box := strings.ToLower(strings.TrimSpace(params.Get("mailbox")))
+	dom := strings.ToLower(strings.TrimSpace(params.Get("domain")))
+	if api.Directory != nil {
+		query.ExcludedAddresses = api.Directory.ExcludedAddresses()
+	}
+	switch {
+	case dom != "" && !key.AllowsDomain(dom):
+		answer(w, 200, inbox.Result{Items: []inbox.Item{}})
+		return
+	case box == "" && api.Directory != nil && api.openHasOnlyPersistedMailboxes(key):
+		query.ScopeStaticOwners = api.openStaticOwners(key, dom, "", query.ExcludedAddresses)
+		query.ScopeDomains = key.AllowedDomains
+		if dom != "" {
+			query.ScopeDomains = []string{dom}
+		}
+		query.ScopeAll = len(query.ScopeDomains) == 0
+	default:
+		ids, owners, _, ok, err := api.resolveOpenScope(r.Context(), key, dom, box)
+		if err != nil {
+			directoryError(w, err)
+			return
+		}
+		query.Owners = owners
+		if !ok {
+			fail(w, 404, "找不到指定邮箱或无权限")
+			return
+		}
+		query.MailboxIDs = ids
+		if box != "" {
+			api.promoteMailboxes(box)
+		}
+	}
+	res, err := api.Store.Search(r.Context(), query)
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
 	if errors.Is(err, inbox.ErrInvalidQuery) {
 		fail(w, 400, "检索参数无效")
 		return
@@ -595,16 +689,21 @@ func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 func (api *API) openFetchMessage(w http.ResponseWriter, r *http.Request, mode string) {
 	box := strings.ToLower(strings.TrimSpace(routeParam(r, "mailbox")))
 	id := routeParam(r, "id")
-	ids, ok := api.openAllowedMailboxes(api.openKey(r), "", box)
+	ids, owners, _, ok, err := api.resolveOpenScope(r.Context(), api.openKey(r), "", box)
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
 	if !ok || len(ids) == 0 {
 		fail(w, 404, "找不到邮箱或无权限")
 		return
 	}
-	client := api.client(box)
+	client := api.clientForUID(box, owners[box])
 	if client == nil {
-		fail(w, 503, "邮箱未连接")
+		fail(w, 409, "邮箱身份已变更")
 		return
 	}
+	api.promoteMailboxes(box)
 	messages, _, err := client.Get(r.Context(), []string{id})
 	if err != nil {
 		fail(w, 502, "暂时无法读取邮件")
@@ -642,17 +741,7 @@ func (api *API) openFetchMessage(w http.ResponseWriter, r *http.Request, mode st
 		copyDownload(w, stream)
 		return
 	}
-	attachments := make([]map[string]any, 0, len(msg.Attachments))
-	for _, att := range msg.Attachments {
-		attachments = append(attachments, map[string]any{"id": att.BlobID, "name": att.Name, "type": att.Type, "size": att.Size})
-	}
-	answer(w, 200, struct {
-		inbox.Item
-		Text        string           `json:"text"`
-		HTML        string           `json:"html,omitempty"`
-		Truncated   bool             `json:"truncated"`
-		Attachments []map[string]any `json:"attachments"`
-	}{inbox.Summarize(box, msg), msg.Text, msg.HTML, msg.BodyTruncated, attachments})
+	writeMessageDetail(w, r, client, box, owners[box], msg)
 }
 
 func (api *API) openMessageDetail(w http.ResponseWriter, r *http.Request) {
@@ -673,14 +762,17 @@ func (api *API) openSyncMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params := r.URL.Query()
-	ids, ok := api.openAllowedMailboxes(api.openKey(r), params.Get("domain"), params.Get("mailbox"))
+	ids, owners, _, ok, err := api.resolveOpenScope(r.Context(), api.openKey(r), params.Get("domain"), params.Get("mailbox"))
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
 	if !ok {
 		fail(w, 404, "找不到指定邮箱或无权限")
 		return
 	}
 	var cursor int64
 	limit := 50
-	var err error
 	if v := params.Get("cursor"); v != "" {
 		if cursor, err = strconv.ParseInt(v, 10, 64); err != nil || cursor < 0 {
 			fail(w, 400, "cursor 必须是非负整数")
@@ -693,7 +785,11 @@ func (api *API) openSyncMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := api.Store.SyncAfter(r.Context(), ids, cursor, limit)
+	page, err := api.Store.SyncAfterVerified(r.Context(), ids, owners, cursor, limit)
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
 	if err != nil {
 		fail(w, 503, "增量同步查询失败")
 		return
@@ -707,7 +803,11 @@ func (api *API) openExportMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params := r.URL.Query()
-	ids, ok := api.openAllowedMailboxes(api.openKey(r), params.Get("domain"), params.Get("mailbox"))
+	ids, owners, _, ok, err := api.resolveOpenScope(r.Context(), api.openKey(r), params.Get("domain"), params.Get("mailbox"))
+	if err != nil {
+		directoryError(w, err)
+		return
+	}
 	if !ok {
 		fail(w, 404, "找不到指定邮箱或无权限")
 		return
@@ -726,11 +826,15 @@ func (api *API) openExportMessages(w http.ResponseWriter, r *http.Request) {
 		folder = "all"
 	}
 	stream, err := api.Store.OpenExportJSONL(r.Context(), inbox.Query{
-		MailboxIDs: ids,
-		Text:       params.Get("q"),
-		Folder:     folder,
-		Limit:      limit,
+		MailboxIDs: ids, Owners: owners,
+		Text:   params.Get("q"),
+		Folder: folder,
+		Limit:  limit,
 	})
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
 	if errors.Is(err, inbox.ErrInvalidQuery) {
 		fail(w, 400, "检索参数无效")
 		return

@@ -639,7 +639,7 @@ type mailboxSummary struct {
 	ArchiveCount   int64                 `json:"archiveCount"`
 	JunkCount      int64                 `json:"junkCount"`
 	TrashCount     int64                 `json:"trashCount"`
-	LastReceivedAt *time.Time            `json:"lastReceivedAt,omitempty"`
+	LastReceivedAt *time.Time            `json:"lastReceivedAt"`
 }
 
 type domainSummary struct {
@@ -744,6 +744,10 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	api.writeMailboxPage(w, r, page, ids, records, stats, scope.allowsSender, api.openConnectionInfo())
+}
+
+func (api *API) writeMailboxPage(w http.ResponseWriter, r *http.Request, page mailboxPage, ids []string, records map[string]domain.MailboxRecord, stats map[string]inbox.MailboxStats, allowsAlias func(string) bool, connection map[string]any) {
 	boxes := make([]mailboxSummary, 0, len(ids))
 	var used, quota, aliasCount int64
 	byDomain := map[string]domainSummary{}
@@ -755,7 +759,7 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		}
 		st := stats[id]
 		rec := records[id]
-		aliases := slices.DeleteFunc(slices.Clone(rec.Aliases), func(a domain.MailboxAlias) bool { return !scope.allowsSender(a.Address) })
+		aliases := slices.DeleteFunc(slices.Clone(rec.Aliases), func(a domain.MailboxAlias) bool { return !allowsAlias(a.Address) })
 		if aliases == nil {
 			aliases = []domain.MailboxAlias{}
 		}
@@ -810,6 +814,7 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 		domains = append(domains, d)
 	}
 	slices.SortFunc(domains, func(a, b domainSummary) int { return strings.Compare(a.Name, b.Name) })
+	var err error
 	var global int64
 	mxHost := ""
 	if api.Directory != nil {
@@ -820,7 +825,7 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	answer(w, 200, map[string]any{
+	body := map[string]any{
 		"mailboxes":         boxes,
 		"total":             total,
 		"totalAll":          len(ids),
@@ -842,7 +847,11 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 			"junk":         totalJunk,
 			"trash":        totalTrash,
 		},
-	})
+	}
+	if len(connection) > 0 {
+		body["connection"] = connection
+	}
+	answer(w, 200, body)
 }
 func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 	scope, ok := api.authorizedMailboxes(w, r)
@@ -918,7 +927,7 @@ func (scope mailboxScope) applySearchScope(q *inbox.Query, box string, persisted
 		return
 	}
 	if persisted && (scope.user.Admin || len(scope.senderScope) > 0) {
-		staticIDs := []string{}
+		staticOwners := map[string]string{}
 		var extra []string
 		var bindings map[string]string
 		for _, addr := range scope.ids {
@@ -928,7 +937,7 @@ func (scope mailboxScope) applySearchScope(q *inbox.Query, box string, persisted
 				break
 			}
 			if scope.records[addr].DomainID == "" {
-				staticIDs = append(staticIDs, addr)
+				staticOwners[addr] = uid
 			}
 			if !scope.user.Admin && !slices.Contains(scope.senderScope, addressDomain(addr)) {
 				if bindings == nil {
@@ -941,7 +950,7 @@ func (scope mailboxScope) applySearchScope(q *inbox.Query, box string, persisted
 		if persisted {
 			q.ScopeAll = scope.user.Admin
 			q.ScopeDomains = scope.senderScope
-			q.ScopeStaticIDs = staticIDs
+			q.ScopeStaticOwners = staticOwners
 			q.MailboxIDs = extra
 			q.ScopeBindings = bindings
 			return

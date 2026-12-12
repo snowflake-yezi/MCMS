@@ -101,6 +101,10 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		copyDownload(w, stream)
 		return
 	}
+	writeMessageDetail(w, r, client, box, uid, msg)
+}
+
+func writeMessageDetail(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, uid string, msg stalwart.Message) {
 	attachments := make([]map[string]any, 0, len(msg.Attachments))
 	for _, att := range msg.Attachments {
 		attachments = append(attachments, map[string]any{"id": att.BlobID, "name": att.Name, "type": att.Type, "size": att.Size})

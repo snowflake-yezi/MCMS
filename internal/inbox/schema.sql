@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS mcms_inbox_sync (
 CREATE TABLE IF NOT EXISTS mcms_inbox_message (
     mailbox_id text NOT NULL REFERENCES mcms_inbox_sync(mailbox_id),
     email_id text NOT NULL,
+    message_id text NOT NULL DEFAULT '',
     subject text NOT NULL,
     sender text NOT NULL,
     recipients text NOT NULL,
@@ -29,6 +30,10 @@ CREATE TABLE IF NOT EXISTS mcms_inbox_message (
     PRIMARY KEY (mailbox_id, email_id)
 );
 
+ALTER TABLE mcms_inbox_message ADD COLUMN IF NOT EXISTS message_id text NOT NULL DEFAULT '';
+ALTER TABLE mcms_inbox_sync
+    ADD COLUMN IF NOT EXISTS message_id_backfilled boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS message_id_backfill_cursor text NOT NULL DEFAULT '';
 ALTER TABLE mcms_inbox_message ADD COLUMN IF NOT EXISTS sync_seq bigserial;
 CREATE UNIQUE INDEX IF NOT EXISTS mcms_inbox_sync_seq_uidx ON mcms_inbox_message (sync_seq);
 CREATE INDEX IF NOT EXISTS mcms_inbox_by_mailbox_date ON mcms_inbox_message (mailbox_id, received_at DESC, email_id);

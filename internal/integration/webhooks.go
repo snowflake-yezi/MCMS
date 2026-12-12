@@ -785,6 +785,7 @@ func (store *Store) deliverLeased(ctx context.Context, deliveryID, leaseToken st
 			req.Header.Set("User-Agent", "MCMS-Webhook/1.0")
 			req.Header.Set("X-MCMS-Event", d.EventType)
 			req.Header.Set("X-MCMS-Delivery-ID", d.ID)
+			req.Header.Set("X-MCMS-Delivery", d.ID)
 			req.Header.Set("X-MCMS-Timestamp", ts)
 			req.Header.Set("X-MCMS-Signature", sig)
 			client := store.httpClient

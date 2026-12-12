@@ -209,6 +209,9 @@ func TestWebhookOutboxAtomicityUTF8AndLeasedWorkers(t *testing.T) {
 		deliveredCount.Add(1)
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
+		if id := r.Header.Get("X-MCMS-Delivery"); id == "" || id != r.Header.Get("X-MCMS-Delivery-ID") {
+			t.Error("delivery identity missing")
+		}
 		receivedSig = r.Header.Get("X-MCMS-Signature")
 		receivedTS = r.Header.Get("X-MCMS-Timestamp")
 		receivedBody = body

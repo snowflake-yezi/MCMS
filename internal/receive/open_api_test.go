@@ -5,16 +5,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"mcms/docs"
+	"mcms/internal/auth"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
+	"mcms/internal/stalwart"
 	"mcms/internal/testpg"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,7 +438,7 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		want := `{"imap":{"host":"imap.allowed.test","port":1993},"jmap":{"url":"https://jmap.allowed.test/session"},"smtp":{"host":"smtp.allowed.test","sslPort":1465,"starttlsPort":1587}}`
+		want := `{"imap":{"host":"imap.allowed.test","port":1993,"security":"TLS"},"jmap":{"url":"https://jmap.allowed.test/session"},"smtp":{"host":"smtp.allowed.test","sslPort":1465,"starttlsPort":1587}}`
 		if string(body.Connection) != want {
 			t.Fatalf("public endpoints = %s", body.Connection)
 		}
@@ -690,7 +695,10 @@ func TestOpenExportFailures(t *testing.T) {
 			t.Fatal(w.Code, w.Header())
 		}
 	}
-	_, err := pool.Exec(t.Context(), `CREATE VIEW mcms_inbox_message AS SELECT 'me@test.example'::text AS mailbox_id,'msg'::text AS email_id,1::bigint AS sync_seq,''::text AS subject,''::text AS sender,''::text AS recipients,now() AS received_at,''::text AS snippet,false AS unread,false AS starred,false AS has_attachments,'{}'::text[] AS folder_roles`)
+	if err := domain.Migrate(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pool.Exec(t.Context(), `CREATE VIEW mcms_inbox_message AS SELECT 'me@test.example'::text AS mailbox_id,'msg'::text AS email_id,1::bigint AS sync_seq,''::text AS message_id,''::text AS subject,''::text AS sender,''::text AS recipients,now() AS received_at,''::text AS snippet,false AS unread,false AS starred,false AS has_attachments,'{}'::text[] AS folder_roles`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,5 +737,210 @@ func TestOpenRateDenialSkipsAuthenticationQuery(t *testing.T) {
 	pool.Close()
 	if code := request(); code != 429 {
 		t.Fatal(code)
+	}
+}
+
+func TestOpenSearchAndDiscovery(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.a.test", "", "svc@a.test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Directory: dir, Store: inbox.New(pool), Integrations: integration.New(pool), PublicIMAPHost: "imap.a.test", PublicIMAPPort: 993}
+	if err := api.Store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Integrations.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('a','a.test',true,'[]'),('b','b.test',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('me@a.test','a','1'),('svc@a.test','a','2'),('unresolved@a.test','a',''),('me@b.test','b','3');
+ UPDATE mcms_managed_mailbox SET aliases='[{"address":"hidden@b.test"},{"address":"work@a.test"},{"address":"svc@a.test"}]' WHERE address='me@a.test';
+ INSERT INTO mcms_inbox_sync(mailbox_id) SELECT address FROM mcms_managed_mailbox;
+ INSERT INTO mcms_inbox_message(mailbox_id,email_id,message_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
+ SELECT mailbox_id,'local','<abc@host>','report','Alice','','2024-01-05T12:00Z','',true,false,false,'{inbox}','report','','1' FROM mcms_inbox_sync;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(domains []string) string {
+		k, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: "read", AllowedDomains: domains, Scopes: []string{"messages:read", "mailboxes:read"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Token
+	}
+	scoped, all := create([]string{"a.test"}), create(nil)
+	router := chi.NewRouter()
+	api.Register(router)
+	get := func(path, token, cookie string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", path, nil)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		if cookie != "" {
+			r.AddCookie(&http.Cookie{Name: "mcms_session", Value: cookie})
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		return w
+	}
+	search := func(query, token string, boxes ...string) {
+		t.Helper()
+		w := get("/open/v1/messages?"+query, token, "", 200)
+		var result inbox.Result
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Items == nil || len(result.Items) != len(boxes) || result.HasMore {
+			t.Fatal(w.Body, err)
+		}
+		for i, box := range boxes {
+			if result.Items[i].Address != box || result.Items[i].MessageID != "<abc@host>" {
+				t.Fatal(result)
+			}
+		}
+	}
+	// Keep both persisted owners and messages after a configuration removal.
+	api.Auth = auth.New(pool)
+	api.Config.Mailboxes = []receiveconfig.Mailbox{{Address: "svc@a.test"}, {Address: "removed@a.test"}}
+	_, err = pool.Exec(ctx, `INSERT INTO mcms_static_mailbox(address,account_id,mailbox_uid) VALUES ('removed@a.test','old','old-uid'),('replaced@a.test','new','new-uid');
+ INSERT INTO mcms_inbox_sync(mailbox_id) SELECT address FROM mcms_static_mailbox;
+ INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
+ SELECT address,'secret','','','',now(),'',false,false,false,'{}','','',1 FROM mcms_static_mailbox`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Clients = map[string]clientEntry{"replaced@a.test": {static: true, uid: "prior-uid"}}
+	search("", all, "me@a.test", "me@b.test")
+	for _, path := range []string{"mailboxes?address=replaced@a.test", "messages?mailbox=replaced@a.test", "sync/messages?mailbox=replaced@a.test", "export/messages?mailbox=replaced@a.test", "messages/me@a.test/local/raw"} {
+		get("/open/v1/"+path, all, "", 409)
+	}
+	delete(api.Clients, "replaced@a.test")
+	for _, path := range []string{"mailboxes", "sync/messages", "export/messages"} {
+		body := get("/open/v1/"+path, all, "", 200).Body.String()
+		if !strings.Contains(body, "me@a.test") || strings.Contains(body, "svc@a.test") || strings.Contains(body, "removed@a.test") || strings.Contains(body, "unresolved@a.test") {
+			t.Fatal(path, body)
+		}
+	}
+	api.Auth = nil
+	api.Config.Mailboxes = nil
+	search("domain=b.test", all, "me@b.test")
+	search("", scoped, "me@a.test")
+	search("domain=b.test", scoped)
+	search("sender=ali&after=2024-01-05&before=2024-01-05&messageId=abc%40host&q=report", scoped, "me@a.test")
+	for _, query := range []string{"sender=Bob", "after=2025-01-01", "before=2023-01-01", "messageId=other", "q=unknown"} {
+		search(query, scoped)
+	}
+	api.AddStaticClient("me@a.test", nil)
+	api.AddStaticClient("empty@a.test", nil)
+	api.AddStaticClient("me@b.test", nil)
+	w := get("/open/v1/mailboxes?q=work&domain=a.test&address=me%40a.test&unreadOnly=true&sort=unread&limit=1&offset=0", scoped, "", 200)
+	var page struct {
+		Mailboxes       []mailboxSummary
+		Total, TotalAll int
+		HasMore         bool
+		Domains         []domainSummary
+		Summary         map[string]int
+		Connection      map[string]any
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || len(page.Mailboxes) != 1 || page.Mailboxes[0].UnreadCount != 1 || len(page.Mailboxes[0].Aliases) != 1 || page.Summary["aliasCount"] != 1 || page.Summary["unread"] != 1 || len(page.Domains) != 1 || page.Domains[0].Name != "a.test" || page.Connection["imap"] == nil || page.Total != 1 || page.TotalAll != 1 || page.HasMore || strings.Contains(w.Body.String(), "hidden") {
+		t.Fatal(w.Body, err)
+	}
+	for _, query := range []string{"q=hidden", "offset=2", "domain=b.test", "address="} {
+		if w := get("/open/v1/mailboxes?"+query, scoped, "", 200); !strings.Contains(w.Body.String(), `"mailboxes":[]`) {
+			t.Fatal(w.Body)
+		}
+	}
+	for _, query := range []string{"sort=oops", "limit=201", "offset=-1"} {
+		get("/open/v1/mailboxes?"+query, scoped, "", 400)
+	}
+	if w := get("/open/v1/health", scoped, "", 200); !strings.Contains(w.Body.String(), `"imap":{"host":"imap.a.test","port":993,"security":"TLS"}`) {
+		t.Fatal(w.Body)
+	}
+	spec := func(path, token, cookie string) {
+		t.Helper()
+		w := get(path+"?download=1", token, cookie, 200)
+		if w.Header().Get("Content-Type") != "application/yaml; charset=utf-8" || w.Header().Get("Content-Disposition") != `attachment; filename="mcms-open-v1.openapi.yaml"` || !bytes.Equal(w.Body.Bytes(), docs.OpenAPIOpenV1) {
+			t.Fatal(path, w.Header())
+		}
+	}
+	const open = "/open/v1/openapi.yaml"
+	const admin = "/api/v1/admin/openapi.yaml"
+	get(open, "", "", 401)
+	api.Directory = nil // The embedded spec is independent of directory availability.
+	get(admin, scoped, "", 401)
+	spec(open, scoped, "")
+	for _, role := range []string{auth.SuperAdmin, auth.DomainAdmin, auth.Member} {
+		api.sessions[sha256.Sum256([]byte(role))] = session{identity: auth.SessionRecord{Role: role, AuthSource: auth.DBUser}, expires: time.Now().Add(time.Hour)}
+		if role == auth.Member {
+			get(admin, "", role, 403)
+		} else {
+			spec(admin, "", role)
+		}
+	}
+}
+
+func TestOpenSpecRouteCoverage(t *testing.T) {
+	router := chi.NewRouter()
+	new(API).registerOpenAPI(router)
+	spec := strings.ReplaceAll(string(docs.OpenAPIOpenV1), "\r\n", "\n")
+	err := chi.Walk(router, func(method, path string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		p := strings.TrimPrefix(path, "/open/v1")
+		_, section, ok := strings.Cut(spec, "\n  "+p+":\n")
+		section, _, _ = strings.Cut(section, "\n  /")
+		if !ok || !strings.Contains("\n"+section, "\n    "+strings.ToLower(method)+":\n") {
+			t.Errorf("undocumented %s %s", method, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenMessageEnvelope(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			fmt.Fprint(w, `{"apiUrl":"/api","downloadUrl":"/{accountId}/{blobId}","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct"}}`)
+			return
+		}
+		var call struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+			t.Error(err)
+			return
+		}
+		switch string(call.MethodCalls[0][0]) {
+		case `"Mailbox/get"`:
+			fmt.Fprint(w, `{"methodResponses":[["Mailbox/get",{"accountId":"acct","list":[{"id":"I","role":"inbox"}]},"mcms"]]}`)
+		case `"Email/get"`:
+			fmt.Fprint(w, `{"methodResponses":[["Email/get",{"accountId":"acct","list":[{"id":"id","messageId":["id@a"],"replyTo":[{"email":"reply@a"}],"to":[{"email":"to@a"}],"cc":[{"email":"cc@a"}],"mailboxIds":{"I":true},"inReplyTo":["parent@a"],"references":["ref@a"],"header:Delivered-To:asText":"alias@a"}]},"mcms"]]}`)
+		default:
+			t.Error("unexpected call", call)
+		}
+	}))
+	defer srv.Close()
+	api := API{}
+	old := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+	client, err := stalwart.New(srv.URL, "me@a.test", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Clients = map[string]clientEntry{"me@a.test": {client: client, static: true, uid: "uid-me"}}
+	router := chi.NewRouter()
+	router.Get("/open/v1/messages/{mailbox}/{id}", api.openMessageDetail)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/open/v1/messages/me@a.test/id", nil))
+	var got map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || got["messageId"] != "<id@a>" {
+		t.Fatal(w.Body, err)
+	}
+	for field, value := range map[string]string{"replyTo": "reply@a", "cc": "cc@a", "toAddresses": "to@a", "inReplyTo": "<parent@a>", "references": "<ref@a>", "folderRoles": "inbox", "deliveredTo": "alias@a"} {
+		if !reflect.DeepEqual(got[field], []any{value}) {
+			t.Error(field, got[field])
+		}
 	}
 }

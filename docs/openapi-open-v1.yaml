@@ -12,6 +12,29 @@ servers:
 security:
 - BearerAuth: []
 paths:
+  /openapi.yaml:
+    get:
+      summary: Download the Open API v1 specification
+      description: Available to any authenticated key.
+      parameters:
+      - {name: download, in: query, schema: {type: string, enum: ['1']}, description: Request attachment disposition.}
+      responses:
+        '200':
+          description: Download the Open API v1 specification
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/yaml:
+              schema: {type: string}
+        '401':
+          $ref: '#/components/responses/401'
+        '429':
+          $ref: '#/components/responses/429'
+        '503':
+          $ref: '#/components/responses/503'
   /health:
     get:
       summary: Inspect key permissions and service health
@@ -170,6 +193,12 @@ paths:
         in: query
         schema:
           type: string
+      - {name: q, in: query, schema: {type: string}, description: Search address or description or visible alias.}
+      - {name: address, in: query, schema: {type: string}, description: Exact mailbox address.}
+      - {name: unreadOnly, in: query, schema: {type: boolean}}
+      - {name: sort, in: query, schema: {type: string, enum: [address, unread, usage, recent]}}
+      - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}, description: Omit to list all matches.}
+      - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
       responses:
         '200':
           description: List authorized mailboxes
@@ -182,16 +211,53 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [mailboxes]
+                required: [mailboxes, total, totalAll, hasMore, domains, mxHost, defaultQuotaBytes, summary]
                 properties:
                   mailboxes:
                     type: array
                     items:
                       $ref: '#/components/schemas/Mailbox'
+                  total: {type: integer}
+                  totalAll: {type: integer}
+                  hasMore: {type: boolean}
+                  domains:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, count, unreadCount]
+                      properties:
+                        name: {type: string}
+                        count: {type: integer}
+                        unreadCount: {type: integer}
+                  defaultQuotaBytes: {type: integer}
+                  mxHost: {type: string}
+                  connection: {$ref: '#/components/schemas/Connection'}
+                  summary:
+                    type: object
+                    required: [total, unread, starred, inbox, inboxUnread, archive, junk, trash, usedBytes, quotaBytes, mailboxCount, aliasCount]
+                    properties:
+                      total: {type: integer}
+                      unread: {type: integer}
+                      starred: {type: integer}
+                      inbox: {type: integer}
+                      inboxUnread: {type: integer}
+                      archive: {type: integer}
+                      junk: {type: integer}
+                      trash: {type: integer}
+                      usedBytes: {type: integer}
+                      quotaBytes: {type: integer}
+                      mailboxCount: {type: integer}
+                      aliasCount: {type: integer}
+        '400':
+          $ref: '#/components/responses/400'
+        '502':
+          $ref: '#/components/responses/502'
         '401':
           $ref: '#/components/responses/401'
         '403':
           $ref: '#/components/responses/403'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '503':
@@ -212,6 +278,8 @@ paths:
                   type: string
                 domainId:
                   type: string
+                quotaBytes: {type: integer, minimum: 0, maximum: 10995116277760}
+                description: {type: string}
                 localPart:
                   type: string
                 aliases:
@@ -227,6 +295,15 @@ paths:
                   type: boolean
               required:
               - localPart
+              allOf:
+              - anyOf:
+                - required: [domain]
+                - required: [domainId]
+              - anyOf:
+                - required: [password]
+                - required: [autoGeneratePassword]
+                  properties:
+                    autoGeneratePassword: {const: true}
               description: Supply domain or domainId (domainId takes precedence), and password or autoGeneratePassword=true.
                 All aliases must be in authorized domains. Generated passwords are omitted from idempotent replays.
               additionalProperties: false
@@ -280,10 +357,12 @@ paths:
           application/json:
             schema:
               type: object
+              description: An empty object keeps current settings and returns the mailbox.
               properties:
                 quotaBytes:
                   type: integer
                   minimum: 0
+                  maximum: 10995116277760
                 description:
                   type: string
                   description: Trimmed and truncated to 120 characters.
@@ -503,6 +582,10 @@ paths:
         in: query
         schema:
           type: string
+      - {name: sender, in: query, schema: {type: string, maxLength: 320}, description: Case-insensitive substring.}
+      - {name: after, in: query, schema: {type: string}, description: Inclusive UTC date or RFC3339 timestamp.}
+      - {name: before, in: query, schema: {type: string}, description: Inclusive UTC date or exclusive RFC3339 timestamp.}
+      - {name: messageId, in: query, schema: {type: string, maxLength: 256}, description: Exact case-sensitive RFC 5322 ID with optional angle brackets (256 bytes including brackets).}
       - name: folder
         in: query
         schema:
@@ -558,6 +641,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '503':
@@ -595,6 +680,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '502':
@@ -638,6 +725,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '502':
@@ -686,6 +775,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '502':
@@ -737,6 +828,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '503':
@@ -787,6 +880,8 @@ paths:
             application/x-ndjson:
               schema:
                 type: string
+                description: Each nonempty line is a serialized Item (including messageId when indexed).
+                x-line-schema: {$ref: '#/components/schemas/Item'}
         '400':
           $ref: '#/components/responses/400'
         '401':
@@ -795,6 +890,8 @@ paths:
           $ref: '#/components/responses/403'
         '404':
           $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
         '503':
@@ -1185,6 +1282,8 @@ components:
     Entry:
       type: object
       properties:
+        defaultQuotaBytes: {type: [integer, 'null']}
+        effectiveDefaultQuotaBytes: {type: integer}
         id:
           type: string
         name:
@@ -1209,6 +1308,8 @@ components:
       - name
       - enabled
       - catchAll
+      - defaultQuotaBytes
+      - effectiveDefaultQuotaBytes
       - dkimCount
       - mailboxCount
       - health
@@ -1498,6 +1599,8 @@ components:
     Item:
       type: object
       properties:
+        mailboxUid: {type: string}
+        messageId: {type: string, description: Bracketed RFC 5322 Message-ID when available.}
         id:
           type: string
         syncSeq:
@@ -1594,9 +1697,30 @@ components:
             - webhooks:manage
         mxHost:
           type: string
+        connection: {$ref: '#/components/schemas/Connection'}
+    Connection:
+      type: object
+      description: Only explicitly configured public client endpoints are advertised.
+      properties:
+        imap:
+          type: object
+          properties:
+            host: {type: string}
+            port: {type: integer, default: 993}
+            security: {type: string, const: TLS}
+        smtp:
+          type: object
+          properties:
+            host: {type: string}
+            sslPort: {type: integer, default: 465}
+            starttlsPort: {type: integer, default: 587}
+        jmap:
+          type: object
+          properties:
+            url: {type: string, format: uri}
     Mailbox:
       type: object
-      required: [id, address, domain, description, usedBytes, quotaBytes, messageCount, unreadCount, lastReceivedAt, aliases]
+      required: [id, address, domain, description, usedBytes, quotaBytes, messageCount, unreadCount, lastReceivedAt, aliases, starredCount, inboxCount, inboxUnread, archiveCount, junkCount, trashCount]
       properties:
         id:
           type: string
@@ -1614,6 +1738,12 @@ components:
           type: integer
         unreadCount:
           type: integer
+        starredCount: {type: integer}
+        inboxCount: {type: integer}
+        inboxUnread: {type: integer}
+        archiveCount: {type: integer}
+        junkCount: {type: integer}
+        trashCount: {type: integer}
         lastReceivedAt:
           type:
           - string
@@ -1629,8 +1759,10 @@ components:
       properties:
         mailbox:
           type: object
-          required: [id, address, domain, aliases]
+          required: [id, address, domain, aliases, description, quotaBytes]
           properties:
+            description: {type: string}
+            quotaBytes: {type: integer}
             id:
               type: string
             address:
@@ -1641,25 +1773,7 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/MailboxAlias'
-        connection:
-          type: object
-          description: Only explicitly configured public client endpoints are advertised.
-          properties:
-            imap:
-              type: object
-              properties:
-                host: {type: string}
-                port: {type: integer, default: 993}
-            smtp:
-              type: object
-              properties:
-                host: {type: string}
-                sslPort: {type: integer, default: 465}
-                starttlsPort: {type: integer, default: 587}
-            jmap:
-              type: object
-              properties:
-                url: {type: string, format: uri}
+        connection: {$ref: '#/components/schemas/Connection'}
         passwordOnlyReturnedOnce:
           type: boolean
         password:
@@ -1668,8 +1782,14 @@ components:
       allOf:
       - $ref: '#/components/schemas/Item'
       - type: object
-        required: [text, truncated, attachments]
+        required: [text, truncated, attachments, messageId, replyTo, toAddresses, cc, inReplyTo, references, deliveredTo]
         properties:
+          replyTo: {type: array, items: {type: string}}
+          toAddresses: {type: array, items: {type: string}}
+          cc: {type: array, items: {type: string}}
+          inReplyTo: {type: array, items: {type: string}}
+          references: {type: array, items: {type: string}}
+          deliveredTo: {type: [array, 'null'], items: {type: string}}
           text:
             type: string
           html:

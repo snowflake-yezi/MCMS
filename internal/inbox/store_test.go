@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"mcms/internal/domain"
@@ -526,5 +527,162 @@ func TestSearchPersistedOwnership(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) || len(res.Items) != len(tc.want) {
 			t.Fatalf("search %+v: %+v", tc.q, res)
 		}
+	}
+}
+
+func TestIndexedMessageID(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	store := New(pool)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "user@a.test"
+	const mid = "<MiX@a.test>"
+	source := &fixtureMail{ids: []string{"email"}, state: "initial", messages: map[string]stalwart.Message{"email": {ID: "email", MessageID: []string{mid}, ReceivedAt: time.Now()}}}
+	if err := store.Sync(ctx, box, source); err != nil {
+		t.Fatal(err)
+	}
+	q := Query{Folder: "all", MailboxIDs: []string{box}, Limit: 10}
+	for _, id := range []string{mid, "MiX@a.test"} {
+		q.MessageID = id
+		result, err := store.Search(ctx, q)
+		if err != nil || len(result.Items) != 1 || result.Items[0].MessageID != mid {
+			t.Fatal(id, result, err)
+		}
+	}
+	for _, id := range []string{"a b", "\x00", "x\n", "x\u00a0y", strings.Repeat("a", 255), "<x"} {
+		q.MessageID = id
+		if _, err := store.Search(ctx, q); !errors.Is(err, ErrInvalidQuery) {
+			t.Fatal(id, err)
+		}
+	}
+	page, err := store.SyncAfter(ctx, q.MailboxIDs, 0, 1)
+	if err != nil || len(page.Items) != 1 || page.Items[0].MessageID != mid {
+		t.Fatal(page, err)
+	}
+	q.MessageID = ""
+	q.Text = mid
+	stream, err := store.OpenExportJSONL(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := stream(&out); err != nil {
+		t.Fatal(err)
+	}
+	var item Item
+	if err := json.Unmarshal([]byte(out.String()), &item); err != nil || item.MessageID != mid {
+		t.Fatal(item, err)
+	}
+}
+
+func TestResumeHeaderBackfillAfterDowntime(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	store := New(pool)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "old@test.example"
+	source := &fixtureMail{state: "s1", messages: map[string]stalwart.Message{}}
+	for i := range syncPageSize + 3 {
+		id := fmt.Sprintf("m%03d", i)
+		source.ids = append(source.ids, id)
+		source.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+	}
+	if err := store.Sync(ctx, box, source); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate upgrading the old schema with mail already indexed.
+	if _, err := pool.Exec(ctx, `ALTER TABLE mcms_inbox_sync DROP COLUMN message_id_backfilled,DROP COLUMN message_id_backfill_cursor;
+ CREATE TABLE historical AS SELECT email_id,sync_seq FROM mcms_inbox_message`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range source.ids[1:] {
+		msg := source.messages[id]
+		msg.MessageID = []string{id + "@host"}
+		source.messages[id] = msg
+	}
+	source.state = "s2"
+	source.messages["new"] = stalwart.Message{ID: "new", MessageID: []string{"new@host"}, ReceivedAt: time.Now()}
+	source.change = stalwart.Delta{State: "s2", Created: []string{"new"}, Changed: []string{"new"}}
+	var txCalls, newCalls, notifications int
+	hooks := func(s *Store) {
+		s.OnNewMessageTx = func(_ context.Context, _ pgx.Tx, events []NewMessageEvent) error {
+			txCalls++
+			if len(events) != 1 || events[0].Item.ID != "new" {
+				t.Fatal(events)
+			}
+			return nil
+		}
+		s.OnNewMessage = func(_ context.Context, e NewMessageEvent) {
+			newCalls++
+			if e.Item.ID != "new" {
+				t.Fatal(e)
+			}
+		}
+		s.OnMailboxChanged = func(context.Context, string, string, []NewMessageEvent) { notifications++ }
+	}
+	hooks(store)
+	more, err := store.SyncBounded(ctx, box, source, 2, 0)
+	if err != nil || !more || txCalls != 1 || newCalls != 1 || notifications != 1 {
+		t.Fatalf("more=%v tx=%d post=%d notifications=%d err=%v", more, txCalls, newCalls, notifications, err)
+	}
+	var cursor, state string
+	if err := pool.QueryRow(ctx, `SELECT message_id_backfill_cursor,email_state FROM mcms_inbox_sync WHERE mailbox_id=$1`, box).Scan(&cursor, &state); err != nil || cursor != source.ids[syncPageSize-1] || state != "s2" {
+		t.Fatal(cursor, state, err)
+	}
+	resumed := New(pool)
+	hooks(resumed)
+	more, err = resumed.SyncBounded(ctx, box, source, 1, 0)
+	if err != nil || more || txCalls != 1 || newCalls != 1 || notifications != 1 {
+		t.Fatal(more, txCalls, newCalls, notifications, err)
+	}
+	var complete bool
+	if err := pool.QueryRow(ctx, `SELECT message_id_backfilled AND message_id_backfill_cursor='' FROM mcms_inbox_sync WHERE mailbox_id=$1`, box).Scan(&complete); err != nil || !complete {
+		t.Fatal(complete, err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM historical h JOIN mcms_inbox_message m USING(email_id,sync_seq) WHERE message_id=CASE WHEN email_id='m000' THEN '' ELSE '<'||email_id||'@host>' END`).Scan(&count); err != nil || count != len(source.ids) {
+		t.Fatal(count, err)
+	}
+}
+
+func TestMigrateRecoversInvalidConcurrentIndex(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DROP INDEX mcms_inbox_by_message_id;INSERT INTO mcms_inbox_sync(mailbox_id) VALUES ('a'),('b')`); err != nil {
+		t.Fatal(err)
+	}
+	// PostgreSQL leaves a real invalid index behind after duplicate-key failure.
+	if _, err := pool.Exec(ctx, `CREATE UNIQUE INDEX CONCURRENTLY mcms_inbox_by_message_id ON mcms_inbox_sync(email_state)`); err == nil {
+		t.Fatal("expected duplicate key failure")
+	}
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() { errs <- store.Migrate(ctx) }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var valid bool
+	if err := pool.QueryRow(ctx, `SELECT indisvalid AND indrelid='mcms_inbox_message'::regclass FROM pg_index WHERE indexrelid='mcms_inbox_by_message_id'::regclass`).Scan(&valid); err != nil || !valid {
+		t.Fatal(valid, err)
 	}
 }

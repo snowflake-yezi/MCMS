@@ -342,6 +342,7 @@ func (api *API) registerAdmin(root chi.Router) {
 	}
 	router := super.With(directoryReady)
 	scoped := root.With(api.requireDomainOrSuperAdmin, directoryReady)
+	root.With(api.requireDomainOrSuperAdmin).Get("/openapi.yaml", serveOpenSpec)
 	scoped.Get("/mailbox-defaults", api.mailboxDefaults)
 	router.Put("/mailbox-defaults", api.mailboxDefaults)
 	scoped.Get("/ingress/tls", api.getIngressTLS)
