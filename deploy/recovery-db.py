@@ -66,6 +66,16 @@ def check_credentials(directory, counts, has_uid, credentials, allow_legacy):
     return 'legacy' if legacy else 'current'
 
 
+def logical_checks(counts, legacy):
+    return (STATS if 'mcms_mailbox_stats' in counts else '') + ('' if legacy else AUDIT)
+
+
+def check_results(counts, legacy, checks):
+    if 'mcms_mailbox_stats' in counts:
+        require(checks and checks.pop(0) == '0', 'mcms_mailbox_stats parity failed')
+    require(checks == ([] if legacy else ['0']), 'Corrupt MCMS rows detected')
+
+
 def snapshot(directory, docker, psql, policy, mode):
     # Keep the exporting transaction alive until BOTH pg_dump processes finish.
     with subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -81,52 +91,96 @@ def snapshot(directory, docker, psql, policy, mode):
                 subprocess.run([*docker, 'pg_dump', option, '--no-owner', '--no-acl',
                                 '--snapshot', token, '-U', 'mcms', '-d', 'mcms'],
                                check=True, stdout=out, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        output, _ = session.communicate('SHOW server_version;\n' + COUNTS + CREDENTIALS + 'COMMIT;\n')
-        if session.returncode:
-            sys.exit('Could not count PostgreSQL tables')
-    version, counts, has_uid, credentials = output.splitlines()
-    counts, credentials = json.loads(counts), json.loads(credentials)
-    schema = check_credentials(directory, counts, has_uid, credentials, policy == 'allow-legacy')
+        # Audit in the exporting transaction, even for online --postgres-only dumps.
+        session.stdin.write('SHOW server_version;\n' + COUNTS + CREDENTIALS + '\\echo end\n')
+        session.stdin.flush()
+        version, counts, has_uid, credentials = (line.strip() for line in iter(session.stdout.readline, 'end\n'))
+        counts, credentials = json.loads(counts), json.loads(credentials)
+        schema = check_credentials(directory, counts, has_uid, credentials, policy == 'allow-legacy')
+        legacy = schema == 'legacy'
+        output, _ = session.communicate(logical_checks(counts, legacy) + 'COMMIT;\n')
+        require(session.returncode == 0, 'Could not verify PostgreSQL snapshot')
+        check_results(counts, legacy, output.splitlines())
     if mode == 'full':
         # Allow key preflight before even contacting the target Docker daemon.
         (directory / 'credential-checks.json').write_text(json.dumps(credentials['encrypted']))
-    print(json.dumps({'postgres_version': version, 'table_counts': counts, 'schema_format': schema}))
+    print(json.dumps({'postgres_version': version, 'table_counts': counts, 'schema_format': schema,
+                      'logical_verified': not legacy}))
 
 
 def audit(directory, psql):
     manifest = json.loads((directory / 'manifest.json').read_text())
     expected = manifest['table_counts']
     legacy = manifest['schema_format'] == 'legacy'
-    sql = COUNTS + CREDENTIALS
-    if 'mcms_mailbox_stats' in expected:
-        sql += STATS
-    if not legacy:
-        sql += AUDIT
+    sql = COUNTS + CREDENTIALS + logical_checks(expected, legacy)
     result = subprocess.check_output(psql, input=sql, text=True, stderr=subprocess.DEVNULL)
     counts, has_uid, credentials, *checks = result.splitlines()
     if json.loads(counts) != expected:
         sys.exit('Table set or row count mismatch')
     schema = check_credentials(directory, expected, has_uid, json.loads(credentials), legacy)
     require(schema == manifest['schema_format'], 'Schema format mismatch')
-    if 'mcms_mailbox_stats' in expected:
-        require(checks.pop(0) == '0', 'mcms_mailbox_stats parity failed')
+    check_results(expected, legacy, checks)
     if legacy:
         print(f'Verified legacy checkpoint: {len(expected)} tables; current row checks not applicable')
         return
-    require(checks == ['0'], 'Corrupt MCMS rows detected')
     print(f'Verified {len(expected)} tables; mcms_mailbox_stats parity OK; corrupt rows: 0')
+
+
+# bigserial normally creates mcms_inbox_message_sync_seq_seq. Resolve ownership
+# first; older installations may instead have an explicitly named sequence.
+SYNC_SEQUENCE = r"""
+SELECT coalesce(
+ (SELECT pg_get_serial_sequence('public.mcms_inbox_message', 'sync_seq')::regclass
+  FROM information_schema.columns WHERE table_schema='public'
+   AND table_name='mcms_inbox_message' AND column_name='sync_seq'),
+ to_regclass('public.mcms_inbox_sync_seq')) AS seq \gset
+"""
+
+
+def high_water(psql):
+    sql = SYNC_SEQUENCE + r"""
+\if :{?seq}
+SELECT format('SELECT coalesce((SELECT last_value FROM %s), 0)', :'seq'::regclass) \gexec
+\else
+SELECT 0;
+\endif
+"""
+    return int(subprocess.check_output(psql, input=sql, text=True, stderr=subprocess.DEVNULL))
+
+
+def prepare(directory, live, staged, minimum):
+    previous = high_water(live)
+    restored = high_water(staged)
+    legacy = json.loads((directory / 'manifest.json').read_text())['schema_format'] == 'legacy'
+    require(restored or legacy, 'Missing restored sync_seq sequence')
+    target = max(restored, previous, minimum)
+    sql = r"""
+SELECT 'DELETE FROM public.mcms_session' WHERE to_regclass('public.mcms_session') IS NOT NULL \gexec
+"""
+    if target > restored:
+        require(restored, 'Cannot advance missing legacy sync_seq sequence')
+        target += 1000
+        require(target < 2**63 - 1, 'Not enough sync_seq headroom')
+        sql += SYNC_SEQUENCE + f"SELECT setval(:'seq'::regclass, {target}, true);\n"
+    subprocess.run(staged, input=sql, text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    require(high_water(staged) == target, 'Restored sync_seq high-water mismatch')
+    print(f'sync_seq high-water: pre-restore={previous} snapshot={restored} minimum={minimum} post-restore={target}')
 
 
 if __name__ == '__main__':
     action, root, container, database, *args = sys.argv[1:]
     directory = Path(root)
     docker = ['docker', 'exec', '-i', container]
-    psql = [*docker, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'mcms', '-d', database]
+    client = [*docker, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'mcms', '-d']
+    psql = [*client, database]
     try:
         if action == 'snapshot':
             snapshot(directory, docker, psql, *args)
         elif action == 'audit':
             audit(directory, psql)
+        elif action == 'prepare':
+            require(re.fullmatch(r'mcms_restoring_[0-9]{14}_[a-f0-9]{12}', database), 'Not a staging database')
+            prepare(directory, [*client, 'mcms'], psql, int(args[0]))
         elif action == 'pause':
             # A database dump does not include the SMTP role or its ACLs.
             policy = runpy.run_path(str(Path(__file__).with_name('provision-pause.py')))
