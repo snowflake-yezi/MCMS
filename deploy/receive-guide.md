@@ -1,5 +1,7 @@
 # MCMS 收件部署与验收
 
+升级或迁移前，请按[备份、恢复与容量手册](../docs/backup-restore-runbook.md)运行[完整备份](backup-mcms.sh)，并用[恢复脚本](restore-mcms.sh)的 `--verify-isolated` 在隔离环境验收。完整备份会暂停收件，需安排维护窗口。
+
 ## 当前入口
 
 | 用途 | 地址或命令 |
@@ -99,6 +101,22 @@ certbot renew --cert-name mcms-receive --dry-run
 域名暂停通过 Stalwart 的 SMTP 收件人检查生效。先等待 `up -d --wait` 成功，再运行 `provision-pause.py`。内置 `mcms healthcheck` 在迁移和重加密完成后访问 `/api/v1/status`，PostgreSQL 与 Stalwart 就绪时返回 HTTP 200。安装脚本为 Stalwart 配置独立的只读数据库身份并热加载规则。此后每个收件地址都会读取当前的域名状态。暂停的域名返回 `451`，让发送方稍后重试，已有邮件继续保留。点「启用域名」后，下一次投递即可恢复。若 Stalwart 暂时连不上 PostgreSQL，受管域名的来信也会暂缓，等待发送方重试。
 
 ## 已有实例升级
+
+**先保留原样检查点，再改配置或迁移数据。** 在带本版恢复工具的发布目录中运行（Linux root，需 `python3-cryptography` 和 OpenSSL）。`old` 指向当前正在运行的旧发布，使用原 Compose 和原 `runtime.env`。当前格式默认严格检查：
+
+```bash
+set -euo pipefail
+old=/opt/mcms/current/deploy/receive.compose.yaml
+backup=$(deploy/backup-mcms.sh --compose-file "$old")
+deploy/restore-mcms.sh --verify-isolated --backup-dir "$backup"
+```
+
+若确认是尚无 `mcms_mailbox_stats`、`mailbox_uid` 或尚未迁移明文凭据的旧实例，改用以下两条（不是绕过校验的重试开关）。已加密的库仍须在私有环境文件中提供匹配的原密钥及旧密钥；不要先生成替代值。升级后重新做严格全备。
+
+```bash
+backup=$(deploy/backup-mcms.sh --allow-legacy --compose-file "$old")
+deploy/restore-mcms.sh --allow-legacy --verify-isolated --backup-dir "$backup"
+```
 
 在私有 `/opt/mcms/shared/runtime.env` 中补入 `MCMS_MAIL_DOMAIN`、`MCMS_WEB_HOST` 和 `MCMS_MX_HOST`，填写实例当前已在使用的裸域名。需要推荐 A/AAAA 记录时，再设置 `MCMS_MX_ADDRESSES`，多个地址用逗号分隔。请保留原有数据库密码、管理员凭据和数据卷。升级前备份数据库和私有配置。
 
