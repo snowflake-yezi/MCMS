@@ -248,6 +248,7 @@ func (api *API) Register(router chi.Router) {
 	group.Get("/api/v1/mailboxes", api.listBoxes)
 	group.Get("/api/v1/messages", api.listMessages)
 	group.Get("/api/v1/send/capabilities", api.sendCapabilities)
+	group.Get("/api/v1/send/recipients", api.recentRecipients)
 	group.Post("/api/v1/messages/send", api.sendMessage)
 	group.Post("/api/v1/messages/bulk", api.bulkMessages)
 	group.Get("/api/v1/drafts", api.drafts)
@@ -265,6 +266,8 @@ func (api *API) Register(router chi.Router) {
 	group.Patch("/api/v1/mailboxes/{mailbox}/messages/{id}", api.message)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/raw", api.message)
 	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/attachments/{part}", api.message)
+	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/attachments/{part}/preview", api.attachmentPreview)
+	group.Get("/api/v1/mailboxes/{mailbox}/messages/{id}/related", api.relatedMessages)
 	group.Post("/api/v1/account/password", api.accountPassword)
 	group.Post("/api/v1/account/sessions/revoke-others", api.accountRevokeOthers)
 	group.Route("/api/v1/admin", api.registerAdmin)
@@ -799,6 +802,7 @@ func has(values []string, value string) bool {
 
 type mailboxSummary struct {
 	ID             string                `json:"id"`
+	MailboxUID     string                `json:"mailboxUid,omitempty"`
 	Address        string                `json:"address"`
 	Domain         string                `json:"domain"`
 	Description    string                `json:"description"`
@@ -964,7 +968,7 @@ func (api *API) writeSQLMailboxPage(w http.ResponseWriter, r *http.Request, page
 }
 
 func publicMailbox(id string, rec domain.MailboxRecord, st inbox.MailboxStats, aliases []domain.MailboxAlias) mailboxSummary {
-	return mailboxSummary{ID: id, Address: id, Domain: addressDomain(id), Description: rec.Description, UsedBytes: rec.UsedBytes, QuotaBytes: rec.QuotaBytes, Aliases: aliases,
+	return mailboxSummary{ID: id, MailboxUID: rec.MailboxUID, Address: id, Domain: addressDomain(id), Description: rec.Description, UsedBytes: rec.UsedBytes, QuotaBytes: rec.QuotaBytes, Aliases: aliases,
 		MessageCount: st.TotalCount, UnreadCount: st.UnreadCount, StarredCount: st.StarredCount, InboxCount: st.InboxCount, InboxUnread: st.InboxUnread, ArchiveCount: st.ArchiveCount, JunkCount: st.JunkCount, TrashCount: st.TrashCount, LastReceivedAt: st.LastReceivedAt}
 }
 
@@ -985,6 +989,9 @@ func (api *API) writeMailboxPage(w http.ResponseWriter, r *http.Request, page ma
 			aliases = []domain.MailboxAlias{}
 		}
 		box := publicMailbox(id, rec, st, aliases)
+		if box.MailboxUID == "" {
+			box.MailboxUID, _ = api.mailboxIdentity(id, records)
+		}
 		if page.matches(box) {
 			boxes = append(boxes, box)
 		}

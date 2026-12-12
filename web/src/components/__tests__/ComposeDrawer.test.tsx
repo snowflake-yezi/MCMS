@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { act, fireEvent, screen } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { ComposeDrawer, type ComposeDraft } from '../ComposeDrawer'
@@ -7,6 +7,30 @@ import { box } from '../../test/fixtures'
 import { mockApi, renderConsole } from '../../test/renderConsole'
 
 const loaded = { id: 'draft', revision: 1, clientKey: 'original', fromMailbox: box.id, to: ['dest@example.org'], text: 'A & B' }
+
+it('drops recent recipients immediately on same-address replacement or session change', async () => {
+  let reads = 0
+  mockApi(url => url.pathname.endsWith('/recipients')
+    ? { items: [`${url.searchParams.get('mailboxUid')}-${++reads}@example.org`] }
+    : { routes: {} })
+  function Directory() {
+    const [uid, setUid] = useState('old')
+    const [scope, setScope] = useState('owner:1')
+    return <><button onClick={() => setUid('new')}>Replace</button>
+      <button onClick={() => setScope('owner:2')}>Session</button>
+      <ComposeDrawer open username={scope} isAdmin={false} mailboxes={[{ ...box, mailboxUid: uid }]} sessionKey="" onClose={vi.fn()} /></>
+  }
+  renderConsole(<Directory />)
+  const input = screen.getByLabelText('收件人') as HTMLInputElement
+  await userEvent.click(input)
+  await waitFor(() => expect(input.list?.options[0]?.value).toBe('old-1@example.org'))
+  fireEvent.click(screen.getByText('Replace'))
+  expect(input.list?.options).toHaveLength(0)
+  await waitFor(() => expect(input.list?.options[0]?.value).toBe('new-2@example.org'))
+  fireEvent.click(screen.getByText('Session'))
+  expect(input.list?.options).toHaveLength(0)
+  await waitFor(() => expect(input.list?.options[0]?.value).toBe('new-3@example.org'))
+})
 
 it('pins a late default sender across directory refreshes and respects prevented shortcuts', async () => {
   const other = { ...box, id: 'another@example.org', address: 'another@example.org' }
