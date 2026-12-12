@@ -59,7 +59,13 @@ func TestSyncMailboxEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	const stale = "stale@authorized.test"
-	api := API{Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: box}, {Address: stale}}}, Clients: map[string]clientEntry{box: {uid: "static:" + box, client: client}, stale: {uid: "replacement", client: client}}, Store: inbox.New(pool)}
+	api := API{Clients: map[string]clientEntry{box: {uid: "static:" + box, static: true, client: client}, stale: {uid: "replacement", client: client}}, Store: inbox.New(pool)}
+	if _, err := pool.Exec(t.Context(), `INSERT INTO mcms_static_mailbox(address,account_id,mailbox_uid) VALUES ('mail@authorized.test','acct','static:mail@authorized.test');
+	INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','authorized.test',true,'[]');
+	INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('stale@authorized.test','d','acct')`); err != nil {
+		t.Fatal(err)
+	}
+	api.scheduler.SetMailboxes(map[string]string{box: "static:" + box, stale: "replacement"})
 	if err := api.Store.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +95,8 @@ func TestSyncMailboxEndpoint(t *testing.T) {
 		}
 	}
 	sync("?mailbox=other@test", "token", active.publicKey(), 404)
+	sync("?mailbox="+box, "token", active.publicKey(), 429)
+	api.syncRates.next = nil
 	if body := sync("?mailbox="+box, "token", active.publicKey(), 200); !strings.Contains(body, `"synced":1`) {
 		t.Fatal(body)
 	}
@@ -134,18 +142,45 @@ func TestSyncMailboxEndpoint(t *testing.T) {
 	}
 	requestCtx = t.Context()
 	api.syncRates.next = nil
-	api.Config.Mailboxes = nil
 	api.Clients = map[string]clientEntry{}
-	for i := range 65 {
+	wanted := map[string]string{}
+	for i := range 100 {
 		addr := fmt.Sprintf("box%02d@authorized.test", i)
-		api.Config.Mailboxes = append(api.Config.Mailboxes, receiveconfig.Mailbox{Address: addr})
-		api.Clients[addr] = clientEntry{uid: "static:" + addr, client: client}
+		wanted[addr] = "static:" + addr
+		api.Clients[addr] = clientEntry{uid: "static:" + addr, client: client, static: true}
+	}
+	if _, err := pool.Exec(t.Context(), `INSERT INTO mcms_static_mailbox(address,account_id,mailbox_uid) SELECT key,'acct',value FROM jsonb_each_text($1::jsonb)`, wanted); err != nil {
+		t.Fatal(err)
+	}
+	api.scheduler.SetMailboxes(wanted)
+	for _, m := range api.scheduler.boxes {
+		m.backoff = time.Minute
+		api.scheduler.backoffs++
 	}
 	body = sync("", "token", active.publicKey(), 200)
-	for _, field := range []string{`"synced":64`, `"total":65`, `"deferred":1`, `"failed":0`, `"partial":true`, `"ok":false`} {
+	if snap := api.scheduler.Snapshot(); snap.Hot != 64 || snap.Cold != 36 || snap.BackoffCount != 36 {
+		t.Fatal(snap)
+	}
+	for _, field := range []string{`"synced":64`, `"total":100`, `"deferred":36`, `"failed":0`, `"partial":true`, `"ok":false`} {
 		if !strings.Contains(body, field) {
 			t.Fatal(body)
 		}
+	}
+	for id := range wanted {
+		api.scheduler.Promote(id)
+	}
+	if _, err := pool.Exec(t.Context(), `DELETE FROM mcms_inbox_sync`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		api.syncRates.next = nil
+		if body := sync("", "token", active.publicKey(), 200); !strings.Contains(body, `"synced":64`) {
+			t.Fatal(body)
+		}
+	}
+	var reached int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM mcms_inbox_sync`).Scan(&reached); err != nil || reached != 100 {
+		t.Fatal(reached, err)
 	}
 }
 
@@ -159,5 +194,60 @@ func TestSyncCoordinatorDefersWhenQueueIsFull(t *testing.T) {
 		}
 	default:
 		t.Fatal("saturated coordinator queued waiter")
+	}
+}
+
+func TestSchedulerShutdownDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pool := openAPITestDB(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	api := API{ShutdownCtx: ctx, Store: inbox.New(pool)}
+	if err := api.Store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	old := http.DefaultTransport
+	http.DefaultTransport = upstream.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+	const box = "test@shutdown.test"
+	client, err := stalwart.New(upstream.URL, box, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.AddStaticClient(box, client)
+	api.StartRuleWorkers(ctx)
+	api.ManagedClients(ctx, "", "")(nil)
+	drain, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-drain.Done():
+		cancel()
+		t.Fatal("scheduler did not start")
+	}
+	job := api.scheduleSync(box, "static:"+box)
+	cancel()
+	if err := api.Close(drain); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-job.done:
+	default:
+		t.Fatal("coordinator still active")
+	}
+	if api.scheduler.Snapshot().Running != 0 || api.syncs.workers != 0 || len(api.syncs.inFlight) != 0 || pool.Stat().AcquiredConns() != 0 {
+		t.Fatal("workers not drained")
+	}
+	pool.Close()
+	if !api.scheduleSync(box, "static:"+box).deferred {
+		t.Fatal("admitted work after shutdown")
 	}
 }

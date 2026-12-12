@@ -89,6 +89,9 @@ func (key APIKey) AllowsAddress(address string) bool {
 }
 
 type Store struct {
+	runtime           runtimeCache
+	workers           sync.WaitGroup
+	closing           bool
 	touchMu           sync.Mutex
 	lastTouch         map[string]time.Time
 	touchSlots        chan struct{}
@@ -318,6 +321,9 @@ func (store *Store) TouchKeyUsed(keyID string) {
 	now := time.Now()
 	store.touchMu.Lock()
 	defer store.touchMu.Unlock()
+	if store.closing {
+		return
+	}
 	if now.After(store.nextSweep) {
 		for id, last := range store.lastTouch {
 			if now.Sub(last) >= 30*time.Second {
@@ -335,12 +341,12 @@ func (store *Store) TouchKeyUsed(keyID string) {
 		return
 	}
 	store.lastTouch[keyID] = now
-	go func() {
+	store.workers.Go(func() {
 		defer func() { <-store.touchSlots }()
 		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, _ = store.pool.Exec(touchCtx, `UPDATE mcms_api_key SET last_used_at = now() WHERE id = $1`, keyID)
-	}()
+	})
 }
 
 var (

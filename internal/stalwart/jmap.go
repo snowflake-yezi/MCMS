@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -76,7 +75,7 @@ type Client struct {
 	endpoint       *url.URL
 	user, password string
 	http           *http.Client
-	mutex          sync.Mutex
+	discoveryGate  chan struct{}
 	session        *discovery
 	expires        time.Time
 }
@@ -89,7 +88,7 @@ func New(raw, user, password string) (*Client, error) {
 	if address.Path == "" || address.Path == "/" {
 		address.Path = "/.well-known/jmap"
 	}
-	client := &Client{endpoint: address, user: user, password: password}
+	client := &Client{endpoint: address, user: user, password: password, discoveryGate: make(chan struct{}, 1)}
 	client.http = &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 4 || !client.sameOrigin(req.URL) {
 			return errors.New("unexpected JMAP redirect")
@@ -102,7 +101,7 @@ func New(raw, user, password string) (*Client, error) {
 
 // Fresh starts discovery without inheriting a prior account incarnation.
 func (client *Client) Fresh() *Client {
-	return &Client{endpoint: client.endpoint, user: client.user, password: client.password, http: client.http}
+	return &Client{endpoint: client.endpoint, user: client.user, password: client.password, http: client.http, discoveryGate: make(chan struct{}, 1)}
 }
 
 // PinAccount binds a newly constructed client before publication.
@@ -135,8 +134,12 @@ func (client *Client) request(ctx context.Context, method, endpoint string, data
 	return response, nil
 }
 func (client *Client) discover(ctx context.Context) (discovery, error) {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
+	select {
+	case <-ctx.Done():
+		return discovery{}, ctx.Err()
+	case client.discoveryGate <- struct{}{}:
+		defer func() { <-client.discoveryGate }()
+	}
 	if client.session != nil && time.Now().Before(client.expires) {
 		return *client.session, nil
 	}

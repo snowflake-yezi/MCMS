@@ -32,6 +32,7 @@ services:
       - mail_data:/var/lib/stalwart
       - /opt/mcms/shared/tls:/run/mcms-tls:ro
   mcms:
+    stop_grace_period: 25s
     image: ${MCMS_IMAGE:?required}
     restart: unless-stopped
     ports:

@@ -209,7 +209,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		return ctx.Err()
 	}
 	if len(staticClients) > 0 && api.Auth != nil && api.JMAPURL != "" {
-		go func() {
+		api.background.Go(func() {
 			ticker := time.NewTicker(time.Minute)
 			defer ticker.Stop()
 			for {
@@ -222,7 +222,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 					}
 				}
 			}
-		}()
+		})
 	}
 	return func(records map[string]domain.MailboxRecord) {
 		staticProbeMu.Lock()
@@ -348,6 +348,7 @@ func (api *API) requireAdmin(next http.Handler, domainAllowed bool) http.Handler
 }
 func (api *API) registerAdmin(root chi.Router) {
 	super := root.With(api.requireSuperAdmin)
+	super.Get("/runtime", api.adminRuntime)
 	api.registerUsers(super)
 	directoryReady := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -830,6 +831,7 @@ func (api *API) domainMailboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	address := rec.Address
+	api.scheduler.PromoteNow(address)
 	api.audit(r, "", "admin", "mailbox.create", "mailbox", address, "创建邮箱账号: "+address, "ok", nil)
 	answer(w, 201, map[string]any{"mailbox": map[string]any{"address": address, "id": address, "quotaBytes": rec.QuotaBytes, "description": rec.Description}})
 }

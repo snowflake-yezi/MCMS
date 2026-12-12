@@ -65,6 +65,89 @@ func unmigratedIntegrationDB(t *testing.T) *Store {
 	return New(pool)
 }
 
+func TestRuntimeStatsCacheAndSizeTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	s := integrationDB(t)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	if _, err := tx.Exec(ctx, `LOCK TABLE mcms_webhook_subscription IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	_, db, err := s.RuntimeStats(ctx)
+	if err != nil || db.LargestTables == nil || ctx.Err() != nil {
+		t.Fatal(db, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := s.pool.Stat().AcquireCount()
+	if _, _, err = s.RuntimeStats(ctx); err != nil || before != s.pool.Stat().AcquireCount() {
+		t.Fatal("warm runtime query acquired a connection", err)
+	}
+	s.runtime.expires = time.Time{}
+	if _, db, err = s.RuntimeStats(ctx); err != nil || len(db.LargestTables) == 0 {
+		t.Fatal(db, err)
+	}
+}
+
+func TestWebhookRetention(t *testing.T) {
+	ctx := t.Context()
+	s := integrationDB(t)
+	_, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_subscription(id,name,target_url,secret) VALUES ('a','a','https://example.org','x'),('b','b','https://example.org','y');
+	INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload,status,created_at,completed_at)
+	SELECT s.id||v.status||v.days,s.id,'message.received','{}',v.status,now()-v.days*interval '1 day',now()-v.days*interval '1 day'
+	FROM mcms_webhook_subscription s CROSS JOIN (VALUES ('succeeded',40),('failed',39),('failed',30),('succeeded',1),('pending',50),('retrying',50),('delivering',50)) v(status,days)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PruneDeliveries(ctx, 14*24*time.Hour, 2); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
+	var kept string
+	if err := s.pool.QueryRow(ctx, `SELECT string_agg(id,',' ORDER BY id) FROM mcms_webhook_delivery`).Scan(&kept); err != nil || kept != "adelivering50,afailed30,apending50,aretrying50,asucceeded1,bdelivering50,bfailed30,bpending50,bretrying50,bsucceeded1" {
+		t.Fatal(kept, err)
+	}
+}
+
+func TestWebhookShutdownDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	s := integrationDB(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(entered); <-release }))
+	defer server.Close()
+	defer close(release)
+	defer cancel()
+	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_subscription(id,name,target_url,allow_private,secret) VALUES ('a','a',$1,true,'x')`, server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload) VALUES ('d','a','message.received','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	go s.Run(ctx)
+	drain, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-entered:
+	case <-drain.Done():
+		t.Fatal(drain.Err())
+	}
+	cancel()
+	if err := s.Wait(drain); err != nil {
+		t.Fatal(err)
+	}
+	var finalized bool
+	if err := s.pool.QueryRow(drain, `SELECT status='retrying' AND lease_token='' AND attempts=1 FROM mcms_webhook_delivery WHERE id='d'`).Scan(&finalized); err != nil || !finalized {
+		t.Fatal(finalized, err)
+	}
+	s.pool.Close()
+	s.TouchKeyUsed("ignored")
+}
+
 func TestWebhookLegacyDeliveryUpgrade(t *testing.T) {
 	ctx := t.Context()
 	store := unmigratedIntegrationDB(t)
@@ -103,6 +186,23 @@ INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,mailbox_id,email
 		if err != nil || tag.RowsAffected() != int64(i%2) {
 			t.Fatalf("uid %q: %v %v", uid, tag, err)
 		}
+	}
+	_, err = store.pool.Exec(ctx, `UPDATE mcms_webhook_delivery SET created_at=now()-interval '90 days';
+	INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload,status,created_at)
+	SELECT 'history'||i,'sub','message.received','{}','delivered',now()-interval '30 days'+i*interval '1 second' FROM generate_series(1,650) i;
+	INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload,status,created_at)
+	VALUES ('active','sub','message.received','{}','delivering',now()-interval '90 days')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.PruneDeliveries(ctx, 14*24*time.Hour, 100); err != nil || n != 551 {
+		t.Fatal(n, err)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT count(*)=104 AND count(*) FILTER (WHERE status='pending')=2
+		AND bool_or(id='second' AND status='retrying') AND bool_or(id='active' AND status='delivering')
+		AND count(*) FILTER (WHERE status='delivered' AND id BETWEEN 'history551' AND 'history650')=100
+		FROM mcms_webhook_delivery`).Scan(&intact); err != nil || !intact {
+		t.Fatal(intact, err)
 	}
 }
 

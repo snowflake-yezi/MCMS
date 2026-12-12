@@ -3,10 +3,76 @@ package ops
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"mcms/internal/secretbox"
 )
+
+func TestRuleCacheMutationIsolation(t *testing.T) {
+	attached, matched := true, time.Now()
+	s := &Store{}
+	s.rules.enabled = []MailRule{{Enabled: true, HasAttachments: &attached, LastMatchedAt: &matched}}
+	s.rules.expires = time.Now().Add(time.Minute)
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			rules, err := s.MatchRules(t.Context(), RuleSample{HasAttachments: true})
+			if err != nil || len(rules) != 1 || rules[0].LastMatchedAt.IsZero() {
+				t.Error("cache modified", err)
+				return
+			}
+			*rules[0].HasAttachments = false
+			*rules[0].LastMatchedAt = time.Time{}
+		})
+	}
+	wg.Wait()
+	if !attached || matched.IsZero() {
+		t.Fatal("cache pointers escaped")
+	}
+}
+
+func TestRuleCache(t *testing.T) {
+	s := outboundDB(t)
+	ctx := t.Context()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	match := func(want int) {
+		t.Helper()
+		rules, err := s.MatchRules(ctx, RuleSample{Mailbox: "user@example.org"})
+		if err != nil || len(rules) != want {
+			t.Fatal(rules, err)
+		}
+	}
+	match(0)
+	in := RuleInput{Name: "test", DomainFilter: "example.org", Action: "star"}
+	rule, err := s.CreateRule(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	match(1)
+	before := s.pool.Stat().AcquireCount()
+	match(1)
+	if before != s.pool.Stat().AcquireCount() {
+		t.Fatal("cache hit accessed PostgreSQL")
+	}
+	in.DomainFilter = "other.org"
+	if _, err := s.UpdateRule(ctx, rule.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	match(0)
+	in.DomainFilter = "example.org"
+	if _, err := s.UpdateRule(ctx, rule.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	match(1)
+	if err := s.DeleteRule(ctx, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	match(0)
+}
 
 func TestMailRuleMatches(t *testing.T) {
 	hasAtt := true

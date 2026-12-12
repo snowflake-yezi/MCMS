@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"mcms/internal/delivery"
@@ -236,10 +239,81 @@ func (api *API) adminTestRules(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, map[string]any{"matched": matched, "count": len(matched)})
 }
 
+type ruleWorkers struct {
+	mu                        sync.Mutex
+	closed                    bool
+	wg                        sync.WaitGroup
+	cancel                    context.CancelFunc
+	queue                     chan inbox.Item
+	dropped, executed, errors atomic.Uint64
+}
+
+// StartRuleWorkers is called once at startup, before any sync can publish.
+func (api *API) StartRuleWorkers(ctx context.Context) {
+	r := &api.rules
+	r.queue = make(chan inbox.Item, 256)
+	exec, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	r.cancel = cancel
+	context.AfterFunc(ctx, r.stopAdmission)
+	for range 2 {
+		r.wg.Go(func() {
+			for item := range r.queue {
+				if exec.Err() != nil {
+					r.dropped.Add(1)
+					continue
+				}
+				job, cancel := context.WithTimeout(exec, 10*time.Second)
+				err := api.ApplyInboundRules(job, inbox.NewMessageEvent{Item: item})
+				if err != nil || job.Err() != nil {
+					r.errors.Add(1)
+				}
+				cancel()
+				r.executed.Add(1)
+			}
+		})
+	}
+}
+
+func (r *ruleWorkers) stopAdmission() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed && r.queue != nil {
+		close(r.queue)
+	}
+	r.closed = true
+}
+
+func (r *ruleWorkers) drain(ctx context.Context) error {
+	err := waitWorkers(ctx, &r.wg)
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if err != nil && r.queue != nil {
+		for range r.queue {
+			r.dropped.Add(1)
+		}
+	}
+	return err
+}
+
+func (api *API) QueueInboundRules(ev inbox.NewMessageEvent) {
+	// Do not retain bodies or attachments in the queue.
+	api.rules.mu.Lock()
+	defer api.rules.mu.Unlock()
+	if !api.rules.closed && api.serverContext().Err() == nil {
+		select {
+		case api.rules.queue <- ev.Item:
+			return
+		default:
+		}
+	}
+	api.rules.dropped.Add(1)
+}
+
 // ApplyInboundRules evaluates enabled rules against newly received mail and executes JMAP actions.
-func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent) {
+func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent) error {
 	if api.Ops == nil || api.Store == nil || ev.Item.MailboxUID == "" {
-		return
+		return inbox.ErrMailboxChanged
 	}
 	matched, err := api.Ops.MatchRules(ctx, ops.RuleSample{
 		Mailbox:        ev.Item.MailboxID,
@@ -248,12 +322,16 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 		HasAttachments: ev.Item.HasAttachments,
 	})
 	if err != nil || len(matched) == 0 {
-		return
+		return err
 	}
+	var failure error
 	for _, rule := range matched {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		client := api.clientForUID(ev.Item.MailboxID, ev.Item.MailboxUID)
 		if client == nil || client.MailboxUID() != ev.Item.MailboxUID || api.Store.VerifyOwner(ctx, ev.Item.MailboxID, ev.Item.MailboxUID) != nil {
-			return
+			return inbox.ErrMailboxChanged
 		}
 		var upd stalwart.Update
 		var role string
@@ -277,18 +355,22 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 			fid, err := client.EnsureFolder(ctx, role)
 			if err != nil {
 				slog.Warn("rule folder lookup failed", "rule", rule.ID, "role", role, "error", err)
+				failure = err
 				continue
 			}
 			upd.FolderID = fid
 			if api.clientForUID(ev.Item.MailboxID, ev.Item.MailboxUID) != client || api.Store.VerifyOwner(ctx, ev.Item.MailboxID, ev.Item.MailboxUID) != nil {
-				return
+				return inbox.ErrMailboxChanged
 			}
 		}
 		if err := client.Update(ctx, ev.Item.ID, upd); err != nil {
 			slog.Warn("rule action failed", "rule", rule.ID, "mailbox", ev.Item.MailboxID, "error", err)
+			failure = err
 			continue
 		}
-		_ = api.Store.Refresh(ctx, ev.Item.MailboxID, client, ev.Item.ID)
+		if err := api.Store.Refresh(ctx, ev.Item.MailboxID, client, ev.Item.ID); err != nil {
+			failure = err
+		}
 		api.Ops.RecordRuleMatch(ctx, rule.ID)
 		api.Ops.RecordAudit(ctx, ops.AuditInput{
 			Actor:        "rule:" + rule.Name,
@@ -301,6 +383,7 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 			Metadata:     map[string]any{"ruleId": rule.ID, "action": rule.Action, "subject": ev.Item.Subject},
 		})
 	}
+	return failure
 }
 
 const quarantineLimit = 50

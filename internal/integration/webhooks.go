@@ -845,18 +845,132 @@ func (store *Store) deliverLeased(ctx context.Context, deliveryID, leaseToken st
 	return d, err
 }
 
-func (store *Store) Run(ctx context.Context) {
-	// Prune stale idempotency rows once at startup as well as periodically.
-	pruneNow := func() {
-		pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_ = store.PruneExpiredIdempotency(pCtx)
+type WebhookSnapshot struct {
+	Pending      int64 `json:"pending"`
+	Retrying     int64 `json:"retrying"`
+	Delivering   int64 `json:"delivering"`
+	Failed24h    int64 `json:"failed24h"`
+	OldestDueSec int64 `json:"oldestDueSec"`
+}
+
+type TableSize struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
+type runtimeCache struct {
+	mu      sync.Mutex
+	expires time.Time
+	hooks   WebhookSnapshot
+	tables  []TableSize
+}
+
+type DatabaseSnapshot struct {
+	PoolTotal     int32       `json:"poolTotal"`
+	PoolIdle      int32       `json:"poolIdle"`
+	PoolAcquired  int32       `json:"poolAcquired"`
+	PoolMax       int32       `json:"poolMax"`
+	LargestTables []TableSize `json:"largestTables"`
+}
+
+func (store *Store) RuntimeStats(ctx context.Context) (WebhookSnapshot, DatabaseSnapshot, error) {
+	stat := store.pool.Stat()
+	db := DatabaseSnapshot{PoolTotal: stat.TotalConns(), PoolIdle: stat.IdleConns(), PoolAcquired: stat.AcquiredConns(), PoolMax: stat.MaxConns()}
+	c := &store.runtime
+	c.mu.Lock()
+	if time.Now().Before(c.expires) {
+		db.LargestTables = slices.Clone(c.tables)
+		h := c.hooks
+		c.mu.Unlock()
+		return h, db, nil
 	}
-	pruneNow()
+	c.mu.Unlock()
+	var h WebhookSnapshot
+	err := store.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status='pending'),count(*) FILTER (WHERE status='retrying'),
+		(SELECT count(*) FROM mcms_webhook_delivery WHERE status='delivering'),
+		(SELECT count(*) FROM mcms_webhook_delivery WHERE status='failed' AND completed_at>=now()-interval '24 hours'),
+		greatest(0,floor(extract(epoch FROM now()-min(next_retry_at))))::bigint
+		FROM mcms_webhook_delivery WHERE status IN ('pending','retrying')`).Scan(&h.Pending, &h.Retrying, &h.Delivering, &h.Failed24h, &h.OldestDueSec)
+	if err != nil {
+		return h, db, err
+	}
+	// Size sampling may wait on DDL. Keep the prior sample on timeout or error.
+	sizeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	var tables []TableSize
+	err = store.pool.QueryRow(sizeCtx, `SELECT coalesce(json_agg(t),'[]') FROM (
+			SELECT relname AS name,coalesce(pg_total_relation_size(oid),0) AS bytes FROM pg_class
+			WHERE relnamespace=current_schema()::regnamespace AND relkind='r' AND starts_with(relname,'mcms_')
+			ORDER BY bytes DESC,relname LIMIT 5) t`).Scan(&tables)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.tables = tables
+	} else if c.tables == nil {
+		c.tables = []TableSize{}
+	}
+	c.hooks, c.expires = h, time.Now().Add(15*time.Second)
+	db.LargestTables = slices.Clone(c.tables)
+	return h, db, nil
+}
+
+// PruneDeliveries retains recent completions and a per-subscription history floor.
+// Check the live status again in DELETE because a replay may have just leased a row.
+func (store *Store) PruneDeliveries(ctx context.Context, olderThan time.Duration, keepPerSub int) (int64, error) {
+	if olderThan <= 0 || keepPerSub < 0 {
+		return 0, errors.New("invalid webhook retention")
+	}
+	const batchSize = 500
+	cutoff := time.Now().Add(-olderThan)
+	var deleted int64
+	for range 10 {
+		tag, err := store.pool.Exec(ctx, `WITH ranked AS (
+			SELECT id,coalesce(completed_at,created_at) AS finished,
+			row_number() OVER (PARTITION BY subscription_id ORDER BY created_at DESC,id DESC) AS n
+			FROM mcms_webhook_delivery WHERE status IN ('succeeded','failed','delivered')
+		), victims AS MATERIALIZED (
+			SELECT id FROM ranked WHERE n>$1 AND finished<$2 LIMIT $3
+		) DELETE FROM mcms_webhook_delivery d USING victims v
+		WHERE d.id=v.id AND d.status IN ('succeeded','failed','delivered')
+		AND coalesce(d.completed_at,d.created_at)<$2`, keepPerSub, cutoff, batchSize)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += tag.RowsAffected()
+		if tag.RowsAffected() < batchSize {
+			break
+		}
+	}
+	return deleted, nil
+}
+
+// Wait closes admission and joins the dispatcher (including finalization) and key touches.
+func (store *Store) Wait(ctx context.Context) error {
+	store.touchMu.Lock()
+	store.closing = true
+	store.touchMu.Unlock()
+	done := make(chan struct{})
+	go func() { store.workers.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (store *Store) Run(ctx context.Context) {
+	store.touchMu.Lock()
+	if store.closing {
+		store.touchMu.Unlock()
+		return
+	}
+	store.workers.Add(1)
+	store.workers.Go(func() { store.runPruning(ctx) })
+	store.touchMu.Unlock()
+	defer store.workers.Done()
 	ticker := time.NewTicker(5 * time.Second)
-	pruneTicker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
-	defer pruneTicker.Stop()
 	for {
 		store.dispatchDue(ctx)
 		select {
@@ -864,8 +978,34 @@ func (store *Store) Run(ctx context.Context) {
 			return
 		case <-store.wake:
 		case <-ticker.C:
+		}
+	}
+}
+
+func (store *Store) runPruning(ctx context.Context) {
+	// Prune stale idempotency rows once at startup as well as periodically.
+	pruneNow := func() {
+		pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_ = store.PruneExpiredIdempotency(pCtx)
+	}
+	pruneNow()
+	pruneTicker := time.NewTicker(15 * time.Minute)
+	retention := time.NewTicker(time.Hour)
+	defer retention.Stop()
+	defer pruneTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-pruneTicker.C:
 			pruneNow()
+		case <-retention.C:
+			pCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if _, err := store.PruneDeliveries(pCtx, 14*24*time.Hour, 100); err != nil && ctx.Err() == nil {
+				slog.Warn("webhook retention failed", "error", err)
+			}
+			cancel()
 		}
 	}
 }

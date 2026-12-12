@@ -8,6 +8,7 @@ import type {
   AuditEntry,
   DNSView,
   DiagnosticsReport,
+  RuntimeReport,
   IngressSettings,
   MXTLSReport,
   Domain,
@@ -285,6 +286,15 @@ export function useRelays(username: string, enabled = true) {
         undefined,
         signal,
       ),
+  })
+}
+
+export function useRuntime(username: string) {
+  return useQuery({
+    queryKey: ['ops', username, 'runtime'],
+    refetchInterval: 15_000,
+    retry: false,
+    queryFn: ({ signal }) => api<RuntimeReport>('/api/v1/admin/runtime', 'GET', undefined, signal),
   })
 }
 

@@ -15,8 +15,8 @@ import {
   XCircle,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useDiagnostics } from '../api/queries'
-import type { DiagnosticsReport } from '../api/types'
+import { useDiagnostics, useRuntime } from '../api/queries'
+import type { DiagnosticsReport, RuntimeReport } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
@@ -34,6 +34,80 @@ function formatUptime(sec: number): string {
   if (days > 0) return `${days}天 ${hrs}小时 ${mins}分`
   if (hrs > 0) return `${hrs}小时 ${mins}分`
   return `${Math.max(1, mins)}分钟`
+}
+
+function RuntimeHealth({ username }: { username: string }) {
+  const runtime = useRuntime(username)
+  return (
+    <Card>
+      <CardHeader className="flex-wrap gap-2">
+        <div>
+          <CardTitle className="flex items-center gap-1.5">
+            <Activity className="h-4 w-4 text-emerald-500" />运行时健康与后台队列
+          </CardTitle>
+          <CardDescription>每 15 秒刷新 · {runtime.dataUpdatedAt ? formatFullTime(new Date(runtime.dataUpdatedAt).toISOString()) : '等待采样'}</CardDescription>
+        </div>
+        <Button size="sm" loading={runtime.isFetching} onClick={() => runtime.refetch()}>
+          <RefreshCw className="h-3.5 w-3.5" />刷新运行状态
+        </Button>
+      </CardHeader>
+      <CardContent>
+        {runtime.isPending && <Skeleton className="h-32 w-full" />}
+        {runtime.isError && <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">运行状态刷新失败：{runtime.error.message}</p>}
+        {runtime.data && <RuntimeMetrics {...runtime.data} />}
+      </CardContent>
+    </Card>
+  )
+}
+
+function RuntimeMetrics({ scheduler: s, webhooks: hooks, rules, usageRefresh: usage, sse, database: db }: RuntimeReport) {
+  const percent = Math.round(100 * db.poolAcquired / Math.max(1, db.poolMax))
+  return (
+    <div className="grid gap-5 text-xs leading-6 text-zinc-600 tabular-nums dark:text-zinc-300 md:grid-cols-2 xl:grid-cols-3">
+      <div className="space-y-3">
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <strong>同步调度 · {s.total} 个邮箱</strong>
+            {s.overdue > 0 ? <Badge variant="warning" dot>{s.overdue} 个逾期 · 最长 {s.oldestOverdueSec} 秒</Badge> : <Badge variant="success" dot>无逾期</Badge>}
+          </div>
+          <p className="font-mono">Hot {s.hot} / Warm {s.warm} / Cold {s.cold}</p>
+          <p>运行 {s.running} · 排队 {s.queued} · 退避 {s.backoffCount}</p>
+          <p>累计 {s.totalSyncs} · 错误 {s.errorSyncs} · 平均 {s.avgSyncMs.toFixed(1)} ms</p>
+        </div>
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <strong>Webhook</strong>
+            <Badge variant={hooks.oldestDueSec > 0 ? 'warning' : 'success'} dot>
+              {hooks.oldestDueSec > 0 ? `投递延迟 ${hooks.oldestDueSec} 秒` : '无投递延迟'}
+            </Badge>
+          </div>
+          <p>待投递 {hooks.pending} · 重试 {hooks.retrying} · 投递中 {hooks.delivering}</p>
+          <p>近 24 小时失败 {hooks.failed24h}</p>
+        </div>
+      </div>
+      <dl className="space-y-3">
+        <div><dt className="font-semibold">收件规则 · 排队 {rules.queued}</dt>
+          <dd>执行 {rules.executed} · 错误 {rules.errors} · 丢弃 {rules.dropped}</dd></div>
+        <div><dt className="font-semibold">用量刷新 · 排队 {usage.queued}</dt>
+          <dd>运行 {usage.active} · 丢弃 {usage.dropped}</dd></div>
+        <div><dt className="font-semibold">SSE 实时连接 {sse.activeConnections}</dt>
+          <dd>丢弃事件 {sse.droppedEvents}</dd></div>
+      </dl>
+      <div className="min-w-0 md:col-span-2 xl:col-span-1">
+        <div className="flex flex-wrap justify-between"><strong>PostgreSQL 连接池</strong><span>{db.poolAcquired} / {db.poolMax} · {percent}%</span></div>
+        <div role="progressbar" aria-label="连接池使用率" aria-valuenow={percent} className="my-1 h-1.5 overflow-hidden rounded-full bg-zinc-200 dark:bg-white/10">
+          <div className={cn('h-full', percent >= 85 ? 'bg-amber-500' : 'bg-emerald-500')} style={{ width: `${percent}%` }} />
+        </div>
+        <p>已建立 {db.poolTotal} · 空闲 {db.poolIdle}</p>
+        <strong>占用空间最大的 5 张表</strong>
+        {db.largestTables.slice(0, 5).map(({ name, bytes }) => (
+          <div key={name} className="flex justify-between gap-2 font-mono text-[11px]">
+            <span className="break-all">{name}</span><span className="shrink-0">{formatBytes(bytes)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 export function DiagnosticsPage({ username }: { username: string }) {
@@ -87,6 +161,8 @@ export function DiagnosticsPage({ username }: { username: string }) {
           </>
         }
       />
+
+      <RuntimeHealth username={username} />
 
       {diagQuery.isPending ? (
         <div className="grid gap-4 md:grid-cols-3">

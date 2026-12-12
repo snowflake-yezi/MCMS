@@ -100,6 +100,13 @@ CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_lease_idx
 CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_recent_idx
     ON mcms_webhook_delivery (created_at DESC);
 
+CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_failed_idx
+    ON mcms_webhook_delivery (completed_at) WHERE status = 'failed';
+
+CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_retention_idx
+    ON mcms_webhook_delivery (subscription_id, created_at DESC, id DESC)
+    WHERE status IN ('succeeded', 'failed', 'delivered');
+
 -- Replace historical send response snapshots with live receipt references. A
 -- pending snapshot can be retried against the durable Sent client key.
 UPDATE mcms_idempotency SET

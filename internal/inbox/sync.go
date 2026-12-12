@@ -24,6 +24,7 @@ type Source interface {
 }
 
 type cursor struct {
+	version                 uint32 // xmin also detects local delete/refresh writes without a JMAP state change.
 	messageIDBackfilled     bool
 	messageIDBackfillCursor string
 	mailboxUID              string
@@ -35,13 +36,18 @@ type cursor struct {
 	roleState               string
 }
 
-func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source) (cursor, error) {
+func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source, lock bool) (cursor, error) {
 	var state cursor
-	if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id,message_id_backfilled) VALUES ($1,true) ON CONFLICT DO NOTHING", mailboxID); err != nil {
+	query := `SELECT xmin,email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state, message_id_backfilled, message_id_backfill_cursor FROM mcms_inbox_sync WHERE mailbox_id = $1`
+	if lock {
+		query += " FOR UPDATE"
+	} else if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id,message_id_backfilled) VALUES ($1,true) ON CONFLICT DO NOTHING", mailboxID); err != nil {
 		return state, err
 	}
-	err := tx.QueryRow(ctx, `SELECT email_state, scan_epoch, scan_position, scan_baseline, query_state, role_state, message_id_backfilled, message_id_backfill_cursor
-		FROM mcms_inbox_sync WHERE mailbox_id = $1 FOR UPDATE`, mailboxID).Scan(&state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState, &state.messageIDBackfilled, &state.messageIDBackfillCursor)
+	err := tx.QueryRow(ctx, query, mailboxID).Scan(&state.version, &state.emailState, &state.epoch, &state.position, &state.baseline, &state.queryState, &state.roleState, &state.messageIDBackfilled, &state.messageIDBackfillCursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return state, ErrMailboxChanged
+	}
 	if err == nil {
 		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&state.mailboxUID)
 		if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" && state.mailboxUID != bound.MailboxUID() {
@@ -57,9 +63,12 @@ func (state cursor) save(ctx context.Context, tx pgx.Tx, mailboxID string) error
 	return err
 }
 
-func (state *cursor) rescan() {
+func (state *cursor) rescan(checkpoint string) {
 	state.position = 0
-	state.baseline = ""
+	state.baseline = checkpoint
+	if checkpoint != "" {
+		state.epoch++
+	}
 	state.emailState = ""
 	state.queryState = ""
 }
@@ -90,7 +99,15 @@ func folderRoles(ctx context.Context, source Source) (folders, error) {
 	return folders{roles: roles, signature: hex.EncodeToString(digest[:])}, nil
 }
 
-func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, epoch int64, roles map[string]string, changed, destroyed []string, createdSet map[string]bool) ([]NewMessageEvent, error) {
+type syncPage struct {
+	fetched    []stalwart.Message
+	destroyed  []string
+	created    []NewMessageEvent
+	backfill   pgx.Batch
+	finishScan bool
+}
+
+func (p *syncPage) fetch(ctx context.Context, source Source, mailboxID string, roles map[string]string, changed, destroyed []string, createdSet map[string]bool) error {
 	// Fetch all JMAP message payloads before acquiring the short commit-order
 	// publish lock so no network I/O runs while holding the advisory lock.
 	destroyedSet := make(map[string]bool, len(destroyed))
@@ -103,7 +120,7 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 		ids := changed[start:min(start+syncPageSize, len(changed))]
 		messages, missing, err := source.GetForIndex(ctx, ids)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		remaining := make(map[string]bool, len(ids))
 		for _, id := range ids {
@@ -111,7 +128,7 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 		}
 		for _, message := range messages {
 			if !remaining[message.ID] {
-				return nil, errors.New("unexpected email in JMAP index response")
+				return errors.New("unexpected email in JMAP index response")
 			}
 			delete(remaining, message.ID)
 			fetched = append(fetched, message)
@@ -140,16 +157,22 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 		}
 		for _, id := range missing {
 			if !remaining[id] {
-				return nil, errors.New("unexpected missing email in JMAP index response")
+				return errors.New("unexpected missing email in JMAP index response")
 			}
 			delete(remaining, id)
 			destroyed = append(destroyed, id)
 			destroyedSet[id] = true
 		}
 		if len(remaining) != 0 {
-			return nil, errors.New("incomplete JMAP index response")
+			return errors.New("incomplete JMAP index response")
 		}
 	}
+	p.fetched, p.destroyed, p.created = fetched, destroyed, createdEvents
+	return nil
+}
+
+func (p *syncPage) applyMessagesBatch(ctx context.Context, tx pgx.Tx, mailboxID string, epoch int64, roles map[string]string) ([]NewMessageEvent, error) {
+	fetched, destroyed, createdEvents := p.fetched, p.destroyed, p.created
 	if len(fetched) == 0 && len(destroyed) == 0 {
 		return nil, nil
 	}
@@ -189,9 +212,6 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 	}
 	filtered := createdEvents[:0]
 	for _, evt := range createdEvents {
-		if destroyedSet[evt.Item.ID] {
-			continue
-		}
 		if seq, ok := seqs[evt.Item.ID]; ok {
 			evt.Item.SyncSeq = seq
 			filtered = append(filtered, evt)
@@ -200,7 +220,7 @@ func applyMessages(ctx context.Context, tx pgx.Tx, source Source, mailboxID stri
 	return filtered, nil
 }
 
-func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string, changed *bool) (bool, error) {
+func (state *cursor) snapshot(ctx context.Context, p *syncPage, source Source, mailboxID string, roles map[string]string) (bool, error) {
 	if state.baseline == "" {
 		baseline, err := source.State(ctx)
 		if err != nil {
@@ -220,23 +240,18 @@ func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mai
 		return false, errors.New("missing JMAP query state")
 	}
 	if state.position != 0 && state.queryState != queryState {
-		state.rescan()
+		state.rescan(state.baseline)
 		return true, nil
 	}
-	if _, err := applyMessages(ctx, tx, source, mailboxID, state.epoch, roles, ids, nil, nil); err != nil {
+	if err := p.fetch(ctx, source, mailboxID, roles, ids, nil, nil); err != nil {
 		return false, err
 	}
-	*changed = len(ids) > 0
 	state.queryState = queryState
 	state.position += len(ids)
 	if len(ids) == syncPageSize {
 		return true, nil
 	}
-	deleted, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch <> $2`, mailboxID, state.epoch)
-	if err != nil {
-		return false, err
-	}
-	*changed = *changed || deleted.RowsAffected() > 0
+	p.finishScan = true
 	state.emailState = state.baseline
 	state.baseline = ""
 	state.position = 0
@@ -244,17 +259,17 @@ func (state *cursor) snapshot(ctx context.Context, tx pgx.Tx, source Source, mai
 	return true, nil
 }
 
-func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mailboxID string, roles map[string]string, changed *bool) (bool, []NewMessageEvent, error) {
+func (state *cursor) changes(ctx context.Context, p *syncPage, source Source, mailboxID string, roles map[string]string) (bool, error) {
 	delta, err := source.Changes(ctx, state.emailState, syncPageSize)
 	if errors.Is(err, stalwart.ErrResync) {
-		state.rescan()
-		return true, nil, nil
+		state.rescan("")
+		return true, nil
 	}
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
 	if delta.State == "" || (delta.More && delta.State == state.emailState) {
-		return false, nil, errors.New("invalid JMAP changes checkpoint")
+		return false, errors.New("invalid JMAP changes checkpoint")
 	}
 	var createdSet map[string]bool
 	if len(delta.Created) > 0 {
@@ -263,27 +278,26 @@ func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mail
 			createdSet[id] = true
 		}
 	}
-	events, err := applyMessages(ctx, tx, source, mailboxID, state.epoch, roles, delta.Changed, delta.Destroyed, createdSet)
+	err = p.fetch(ctx, source, mailboxID, roles, delta.Changed, delta.Destroyed, createdSet)
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
-	for i := range events {
-		events[i].Item.MailboxUID = state.mailboxUID
+	for i := range p.created {
+		p.created[i].Item.MailboxUID = state.mailboxUID
 	}
-	*changed = len(delta.Changed)+len(delta.Destroyed) > 0
 	state.emailState = delta.State
-	return delta.More, events, nil
+	return delta.More, nil
 }
 
-func (state *cursor) backfillMessageIDs(ctx context.Context, tx pgx.Tx, source Source, mailboxID string) (bool, error) {
+func (state *cursor) backfillIDs(ctx context.Context, tx pgx.Tx, mailboxID string) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND message_id='' AND email_id>$2 ORDER BY email_id LIMIT $3`, mailboxID, state.messageIDBackfillCursor, syncPageSize)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return false, err
-	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (state *cursor) backfillMessageIDs(ctx context.Context, batch *pgx.Batch, source Source, mailboxID string, ids []string) (bool, error) {
 	if len(ids) > 0 {
 		messages, missing, err := source.GetForIndex(ctx, ids)
 		if err != nil {
@@ -293,7 +307,6 @@ func (state *cursor) backfillMessageIDs(ctx context.Context, tx pgx.Tx, source S
 		for _, id := range ids {
 			pending[id] = true
 		}
-		batch := &pgx.Batch{}
 		for _, m := range messages {
 			if !pending[m.ID] {
 				return false, errors.New("unexpected email in backfill response")
@@ -314,11 +327,6 @@ func (state *cursor) backfillMessageIDs(ctx context.Context, tx pgx.Tx, source S
 		if len(pending) > 0 {
 			return false, errors.New("incomplete backfill response")
 		}
-		if batch.Len() > 0 {
-			if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-				return false, err
-			}
-		}
 		state.messageIDBackfillCursor = ids[len(ids)-1]
 	}
 	state.messageIDBackfilled = len(ids) < syncPageSize
@@ -336,63 +344,11 @@ func (store *Store) Sync(ctx context.Context, mailboxID string, source Source) e
 // SyncBounded yields at a committed page boundary when either budget is exhausted.
 func (store *Store) SyncBounded(ctx context.Context, mailboxID string, source Source, maxPages int, maxDuration time.Duration) (bool, error) {
 	start := time.Now()
-	folderSet, err := folderRoles(ctx, source)
-	if err != nil {
-		return false, err
-	}
+	var folderSet folders
 	for page := 1; ctx.Err() == nil; page++ {
 		pageCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		var more, changed bool
-		var mailboxUID string
-		var newEvents []NewMessageEvent
-		err := pgx.BeginFunc(pageCtx, store.pool, func(tx pgx.Tx) error {
-			state, err := loadCursor(pageCtx, tx, mailboxID, source)
-			if err != nil {
-				return err
-			}
-			mailboxUID = state.mailboxUID
-			previous := state
-			if state.roleState != folderSet.signature {
-				state.rescan()
-				state.roleState = folderSet.signature
-			}
-			if state.emailState == "" {
-				more, err = state.snapshot(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
-			} else {
-				more, newEvents, err = state.changes(pageCtx, tx, source, mailboxID, folderSet.roles, &changed)
-				if err == nil && !more && !state.messageIDBackfilled {
-					// Commit deltas and release their publish lock before fetching history.
-					if changed {
-						more = true
-					} else {
-						more, err = state.backfillMessageIDs(pageCtx, tx, source, mailboxID)
-					}
-				}
-			}
-			if err != nil || state == previous {
-				return err
-			}
-			if err := state.save(pageCtx, tx, mailboxID); err != nil {
-				return err
-			}
-			if len(newEvents) > 0 && store.OnNewMessageTx != nil {
-				if err := store.OnNewMessageTx(pageCtx, tx, newEvents); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
+		more, err := store.syncStep(pageCtx, mailboxID, source, &folderSet, "")
 		cancel()
-		if err == nil && changed && store.OnMailboxChanged != nil {
-			store.OnMailboxChanged(ctx, mailboxID, mailboxUID, newEvents)
-		}
-		if err == nil && store.OnNewMessage != nil && len(newEvents) > 0 {
-			for _, evt := range newEvents {
-				ruleCtx, cancelRule := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-				store.OnNewMessage(ruleCtx, evt)
-				cancelRule()
-			}
-		}
 		if err != nil || !more {
 			return false, err
 		}
@@ -406,22 +362,136 @@ func (store *Store) SyncBounded(ctx context.Context, mailboxID string, source So
 func (store *Store) Refresh(ctx context.Context, mailboxID string, source Source, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	folderSet, err := folderRoles(ctx, source)
-	if err != nil {
-		return err
+	if id == "" {
+		return errors.New("missing email ID")
 	}
-	var mailboxUID string
+	for ctx.Err() == nil {
+		retry, err := store.syncStep(ctx, mailboxID, source, &folders{}, id)
+		if err != nil || !retry {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+var errCursorMoved = errors.New("inbox cursor moved")
+
+func (store *Store) syncStep(ctx context.Context, mailboxID string, source Source, fs *folders, refreshID string) (bool, error) {
+	var previous cursor
+	var ids []string
+	err := pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		var err error
+		previous, err = loadCursor(ctx, tx, mailboxID, source, false)
+		if err == nil && refreshID == "" && previous.emailState != "" && !previous.messageIDBackfilled {
+			ids, err = previous.backfillIDs(ctx, tx, mailboxID)
+		}
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+
+	// Stage the entire page, including historical headers, without a pool connection.
+	if fs.signature == "" || previous.roleState != fs.signature {
+		*fs, err = folderRoles(ctx, source)
+		if err != nil {
+			return false, err
+		}
+	}
+	state := previous
+	var p syncPage
+	var more bool
+	var snapshot bool
+	if refreshID != "" {
+		err = p.fetch(ctx, source, mailboxID, fs.roles, []string{refreshID}, nil, nil)
+	} else {
+		if state.roleState != fs.signature {
+			// Replay Changes from the committed checkpoint after rebuilding roles,
+			// even if the scan spans jobs or restarts on another role change.
+			checkpoint := state.emailState
+			if checkpoint == "" {
+				checkpoint = state.baseline
+			}
+			state.rescan(checkpoint)
+			state.roleState = fs.signature
+		}
+		if state.emailState == "" {
+			snapshot = true
+			more, err = state.snapshot(ctx, &p, source, mailboxID, fs.roles)
+		} else {
+			more, err = state.changes(ctx, &p, source, mailboxID, fs.roles)
+			if err == nil && !more && !state.messageIDBackfilled {
+				if len(p.fetched)+len(p.destroyed) > 0 {
+					more = true
+				} else {
+					more, err = state.backfillMessageIDs(ctx, &p.backfill, source, mailboxID, ids)
+				}
+			}
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	changed := len(p.fetched)+len(p.destroyed) > 0
+	var events []NewMessageEvent
 	err = pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		state, err := loadCursor(ctx, tx, mailboxID, source)
+		live, err := loadCursor(ctx, tx, mailboxID, source, true)
 		if err != nil {
 			return err
 		}
-		mailboxUID = state.mailboxUID
-		_, err = applyMessages(ctx, tx, source, mailboxID, state.epoch, folderSet.roles, []string{id}, nil, nil)
-		return err
+		if live.mailboxUID != previous.mailboxUID {
+			return ErrMailboxChanged
+		}
+		if live != previous {
+			return errCursorMoved
+		}
+		events, err = p.applyMessagesBatch(ctx, tx, mailboxID, state.epoch, fs.roles)
+		if err != nil {
+			return err
+		}
+		if p.finishScan {
+			deleted, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch <> $2`, mailboxID, state.epoch)
+			if err != nil {
+				return err
+			}
+			changed = changed || deleted.RowsAffected() > 0
+		}
+		if p.backfill.Len() > 0 {
+			if err := tx.SendBatch(ctx, &p.backfill).Close(); err != nil {
+				return err
+			}
+		}
+		if len(events) > 0 && store.OnNewMessageTx != nil {
+			if err := store.OnNewMessageTx(ctx, tx, events); err != nil {
+				return err
+			}
+		}
+		if state != previous || changed {
+			return state.save(ctx, tx, mailboxID)
+		}
+		return nil
 	})
-	if err == nil && store.OnMailboxChanged != nil {
-		store.OnMailboxChanged(ctx, mailboxID, mailboxUID, nil)
+	if errors.Is(err, errCursorMoved) {
+		*fs = folders{}
+		return true, nil
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	if snapshot {
+		// Coalesce historical pages into a single invalidation, not live activity.
+		if p.finishScan && (changed || previous.position > 0) && store.OnSnapshotComplete != nil {
+			store.OnSnapshotComplete(mailboxID, state.mailboxUID)
+		}
+	} else if changed && store.OnMailboxChanged != nil {
+		store.OnMailboxChanged(ctx, mailboxID, state.mailboxUID, events)
+	}
+	if len(events) > 0 && store.OnNewMessage != nil {
+		notify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		for _, evt := range events {
+			store.OnNewMessage(notify, evt)
+		}
+	}
+	return more, nil
 }

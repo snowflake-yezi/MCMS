@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -12,6 +13,45 @@ import (
 )
 
 var validRuleActions = []string{"move_junk", "move_archive", "move_trash", "mark_read", "star"}
+
+type ruleCache struct {
+	mu         sync.Mutex
+	enabled    []MailRule
+	expires    time.Time
+	generation uint64
+}
+
+func (c *ruleCache) invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	c.expires = time.Time{}
+}
+
+func (s *Store) enabledRules(ctx context.Context) ([]MailRule, error) {
+	c := &s.rules
+	c.mu.Lock()
+	if time.Now().Before(c.expires) {
+		rules := c.enabled
+		c.mu.Unlock()
+		return rules, nil
+	}
+	generation := c.generation
+	c.mu.Unlock()
+	rules, err := s.ListRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rules = slices.DeleteFunc(rules, func(rule MailRule) bool { return !rule.Enabled })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A write racing the query must not repopulate the invalidated cache.
+	if generation == c.generation {
+		c.enabled = rules
+		c.expires = time.Now().Add(30 * time.Second)
+	}
+	return rules, nil
+}
 
 type MailRule struct {
 	ID             string     `json:"id"`
@@ -143,6 +183,9 @@ func (s *Store) CreateRule(ctx context.Context, in RuleInput) (MailRule, error) 
 		id, in.Name, in.Priority, enabled, in.DomainFilter, in.MailboxFilter, in.FromPattern, in.SubjectPattern, in.HasAttachments, in.Action, in.ActionValue,
 	).Scan(&r.ID, &r.Name, &r.Priority, &r.Enabled, &r.DomainFilter, &r.MailboxFilter, &r.FromPattern, &r.SubjectPattern,
 		&r.HasAttachments, &r.Action, &r.ActionValue, &r.MatchCount, &r.LastMatchedAt, &r.CreatedAt, &r.UpdatedAt)
+	if err == nil {
+		s.rules.invalidate()
+	}
 	return r, err
 }
 
@@ -168,6 +211,9 @@ func (s *Store) UpdateRule(ctx context.Context, id string, in RuleInput) (MailRu
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MailRule{}, ErrNotFound
 	}
+	if err == nil {
+		s.rules.invalidate()
+	}
 	return r, err
 }
 
@@ -179,17 +225,26 @@ func (s *Store) DeleteRule(ctx context.Context, id string) error {
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	s.rules.invalidate()
 	return nil
 }
 
 func (s *Store) MatchRules(ctx context.Context, sample RuleSample) ([]MailRule, error) {
-	all, err := s.ListRules(ctx)
+	all, err := s.enabledRules(ctx)
 	if err != nil {
 		return nil, err
 	}
 	matched := []MailRule{}
 	for _, r := range all {
 		if r.Matches(sample) {
+			if r.HasAttachments != nil {
+				v := *r.HasAttachments
+				r.HasAttachments = &v
+			}
+			if r.LastMatchedAt != nil {
+				v := *r.LastMatchedAt
+				r.LastMatchedAt = &v
+			}
 			matched = append(matched, r)
 		}
 	}

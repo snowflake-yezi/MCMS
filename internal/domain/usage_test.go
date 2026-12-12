@@ -129,5 +129,17 @@ func TestRefreshMailboxUsage(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("dirty usage refresh lost")
 	}
-	release <- struct{}{}
+	d.QueueMailboxUsage(ctx, "c")
+	if snap := d.UsageSnapshot(); snap.Active != 1 || snap.Queued != 1 {
+		t.Fatal(snap)
+	}
+	cancel()
+	if err := d.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pool.Close()
+	d.QueueMailboxUsage(t.Context(), "extra")
+	if snap := d.UsageSnapshot(); snap.Active != 0 || snap.Queued != 0 {
+		t.Fatal(snap)
+	}
 }

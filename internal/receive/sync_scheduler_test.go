@@ -8,12 +8,108 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"mcms/internal/domain"
+	"mcms/internal/inbox"
+	"mcms/internal/stalwart"
 )
 
 func completedSync(err error) *syncJob {
 	job := &syncJob{done: make(chan struct{}), err: err}
 	close(job.done)
 	return job
+}
+
+type historicalMail struct{}
+
+func (historicalMail) Folders(context.Context) ([]stalwart.Folder, error) { return nil, nil }
+func (historicalMail) State(context.Context) (string, error)              { return "initial", nil }
+func (historicalMail) Changes(context.Context, string, int) (stalwart.Delta, error) {
+	return stalwart.Delta{State: "initial"}, nil
+}
+func (historicalMail) ListIDs(_ context.Context, offset, limit int) ([]string, string, error) {
+	var ids []string
+	for i := offset; i < min(64, offset+limit); i++ {
+		ids = append(ids, fmt.Sprint(i))
+	}
+	return ids, "q", nil
+}
+func (historicalMail) GetForIndex(_ context.Context, ids []string) ([]stalwart.Message, []string, error) {
+	var messages []stalwart.Message
+	for _, id := range ids {
+		messages = append(messages, stalwart.Message{ID: id, ReceivedAt: time.Now()})
+	}
+	return messages, nil, nil
+}
+
+func TestSchedulerColdAfterBootstrap(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	api := API{Store: inbox.New(pool), Clients: map[string]clientEntry{}}
+	if err := api.Store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api.Store.OnSnapshotComplete = api.PublishMailboxSnapshot
+	api.Store.OnMailboxChanged = func(_ context.Context, id, uid string, created []inbox.NewMessageEvent) {
+		api.PublishMailboxChange(id, uid, created)
+	}
+	wanted := map[string]string{}
+	for i := range 8 {
+		addr := fmt.Sprintf("box%d@example.org", i)
+		wanted[addr] = "static:" + addr
+		api.Clients[addr] = clientEntry{uid: wanted[addr]}
+	}
+	api.scheduler.SetMailboxes(wanted)
+	sub := api.events.subscribe(eventScope{allManaged: true})
+	for id := range wanted {
+		for page := range 4 {
+			more, err := api.Store.SyncBounded(ctx, id, historicalMail{}, 1, 0)
+			if err != nil || more != (page < 3) {
+				t.Fatal(page, more, err)
+			}
+		}
+	}
+	if snap := api.scheduler.Snapshot(); snap.Cold != len(wanted) || snap.Hot != 0 || len(sub.events) != len(wanted) {
+		t.Fatal(snap, len(sub.events))
+	}
+}
+
+func TestSchedulerBulkSpread(t *testing.T) {
+	var s syncScheduler
+	wanted := map[string]string{}
+	for i := range 500 {
+		wanted[fmt.Sprintf("mail%d@test.org", i)] = "uid"
+	}
+	start := time.Now()
+	s.SetMailboxes(wanted)
+	if snap := s.Snapshot(); snap.Cold != 500 || snap.Queued != 500 || snap.Hot != 0 {
+		t.Fatal(snap)
+	}
+	var bins [10]int
+	for _, m := range s.boxes {
+		d := m.nextRun.Sub(start)
+		if d < 0 || d > s.cold+time.Second {
+			t.Fatal(d)
+		}
+		bins[min(9, d*10/s.cold)]++
+	}
+	for _, count := range bins {
+		if count < 20 || count > 80 {
+			t.Fatal(bins)
+		}
+	}
+	wanted["new"] = "uid"
+	s.SetMailboxes(wanted)
+	if s.Snapshot().Hot != 0 {
+		t.Fatal("reconciliation activated a mailbox")
+	}
+	s.PromoteNow("new")
+	if s.Snapshot().Hot != 1 {
+		t.Fatal(s.Snapshot())
+	}
 }
 
 func TestSchedulerBoundAndShutdown(t *testing.T) {
@@ -26,6 +122,9 @@ func TestSchedulerBoundAndShutdown(t *testing.T) {
 			wanted[fmt.Sprint(i)] = "uid"
 		}
 		s.SetMailboxes(wanted)
+		for id := range wanted {
+			s.PromoteNow(id)
+		}
 		jobs := make(chan *syncJob, 50)
 		s.Start(ctx, func(string, string) *syncJob { j := &syncJob{done: make(chan struct{})}; jobs <- j; return j })
 		s.Start(ctx, func(string, string) *syncJob { panic("started twice") })
@@ -37,7 +136,7 @@ func TestSchedulerBoundAndShutdown(t *testing.T) {
 			close((<-jobs).done)
 		}
 		synctest.Wait()
-		if snap := s.Snapshot(); snap.Active != 50 || snap.Hot != 50 || snap.Running != 4 {
+		if snap := s.Snapshot(); snap.Total != 50 || snap.Hot != 50 || snap.Running != 4 || snap.TotalSyncs != 46 {
 			t.Fatal(snap)
 		}
 		cancel()
@@ -54,6 +153,7 @@ func TestSchedulerTiersAndPromotion(t *testing.T) {
 		s := syncScheduler{hot: time.Second, warm: 2 * time.Second, cold: time.Minute, jitter: time.Millisecond, hotFor: 2 * time.Second, warmFor: 2 * time.Second}
 		var callCount atomic.Int32
 		s.SetMailboxes(map[string]string{"a": "one"})
+		s.PromoteNow("a")
 		s.Start(ctx, func(string, string) *syncJob { callCount.Add(1); return completedSync(nil) })
 		synctest.Wait()
 		if int(callCount.Load()) != 1 || s.Snapshot().Hot != 1 {
@@ -98,6 +198,7 @@ func TestSchedulerErrorBackoff(t *testing.T) {
 		defer cancel()
 		s := syncScheduler{hot: time.Second, hotFor: time.Hour}
 		s.SetMailboxes(map[string]string{"a": "one"})
+		s.PromoteNow("a")
 		var fail atomic.Bool
 		fail.Store(true)
 		var callCount atomic.Int32
@@ -158,6 +259,7 @@ func TestSchedulerReplacesIncarnations(t *testing.T) {
 			t.Fatal("missing initial poll")
 		}
 		s.SetMailboxes(map[string]string{"a": "new"})
+		s.PromoteNow("a")
 		synctest.Wait()
 		if <-calls != "new" {
 			t.Fatal("missing replacement poll")
@@ -176,7 +278,7 @@ func TestSchedulerReplacesIncarnations(t *testing.T) {
 		s.SetMailboxes(nil)
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		if len(calls) != 0 || s.Snapshot().Active != 0 {
+		if len(calls) != 0 || s.Snapshot().Total != 0 {
 			t.Fatal("removed mailbox polled")
 		}
 		cancel()
@@ -194,6 +296,9 @@ func TestSchedulerBusyMailboxesYield(t *testing.T) {
 			wanted[fmt.Sprint(i)] = "busy"
 		}
 		s.SetMailboxes(wanted)
+		for id := range wanted {
+			s.PromoteNow(id)
+		}
 		gate := make(chan struct{})
 		var busy, ninth atomic.Int32
 		s.Start(ctx, func(addr, uid string) *syncJob {

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"mcms/internal/auth"
@@ -39,6 +40,8 @@ type session struct {
 func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
 
 type API struct {
+	background                                                sync.WaitGroup
+	rules                                                     ruleWorkers
 	ShutdownCtx                                               context.Context
 	scheduler                                                 syncScheduler
 	syncs                                                     syncCoordinator
@@ -80,6 +83,58 @@ type API struct {
 	sweep                                                     time.Time
 	refreshStatic                                             func(context.Context) error
 	probeStatic                                               func(context.Context, string) error
+}
+
+// Close joins workers after the application has canceled ShutdownCtx.
+func (api *API) Close(ctx context.Context) error {
+	api.syncs.mu.Lock()
+	api.syncs.closed = true
+	api.syncs.mu.Unlock()
+	api.rules.stopAdmission()
+	var joins sync.WaitGroup
+	var mu sync.Mutex
+	var result error
+	join := func(name string, wait func(context.Context) error) {
+		joins.Go(func() {
+			if err := wait(ctx); err != nil {
+				mu.Lock()
+				result = errors.Join(result, fmt.Errorf("%s: %w", name, err))
+				mu.Unlock()
+			}
+		})
+	}
+	if api.Directory != nil {
+		join("directory", api.Directory.Close)
+	}
+	if api.Integrations != nil {
+		join("integrations", api.Integrations.Wait)
+	}
+	if done := api.scheduler.done; done != nil {
+		join("scheduler", func(ctx context.Context) error {
+			select {
+			case <-done:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}
+	join("coordinator", func(ctx context.Context) error { return waitWorkers(ctx, &api.syncs.wg) })
+	join("static refresh", func(ctx context.Context) error { return waitWorkers(ctx, &api.background) })
+	join("inbound rules", api.rules.drain)
+	joins.Wait()
+	return result
+}
+
+func waitWorkers(ctx context.Context, workers *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() { workers.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (api *API) serverContext() context.Context {
@@ -616,7 +671,9 @@ func (api *API) mailboxScopeBase(target ...string) inbox.MailboxScope {
 		}
 	}
 	if len(target) > 0 {
-		add(target[0])
+		for _, addr := range target {
+			add(addr)
+		}
 	} else if api.staticAddresses != nil {
 		for _, addr := range api.staticAddresses {
 			add(addr)

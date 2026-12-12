@@ -500,6 +500,7 @@ func (api *API) openCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	audit.id = rec.Address
+	api.scheduler.PromoteNow(rec.Address)
 
 	if generated {
 		respBody["password"] = password

@@ -20,6 +20,7 @@ import (
 )
 
 type fixtureMail struct {
+	roles    []stalwart.Folder
 	messages map[string]stalwart.Message
 	ids      []string
 	state    string
@@ -29,6 +30,9 @@ type fixtureMail struct {
 }
 
 func (source *fixtureMail) Folders(context.Context) ([]stalwart.Folder, error) {
+	if source.roles != nil {
+		return source.roles, nil
+	}
 	return []stalwart.Folder{{ID: "one", Role: "inbox"}, {ID: "two", Role: "archive"}}, nil
 }
 
@@ -95,6 +99,173 @@ func inboxTestPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+type blockedSource struct {
+	*fixtureMail
+	entered chan string
+	resume  chan struct{}
+}
+
+func (s *blockedSource) Changes(ctx context.Context, state string, limit int) (stalwart.Delta, error) {
+	s.entered <- "Changes"
+	select {
+	case <-s.resume:
+	case <-ctx.Done():
+		return stalwart.Delta{}, ctx.Err()
+	}
+	return s.fixtureMail.Changes(ctx, state, limit)
+}
+
+func (s *blockedSource) GetForIndex(ctx context.Context, ids []string) ([]stalwart.Message, []string, error) {
+	s.entered <- "GetForIndex"
+	select {
+	case <-s.resume:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	return s.fixtureMail.GetForIndex(ctx, ids)
+}
+
+func TestRoleRescanReplaysNewMessage(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	s := New(pool)
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "test@example.org"
+	src := &fixtureMail{state: "a", messages: map[string]stalwart.Message{}, roles: []stalwart.Folder{{ID: "one", Role: "inbox"}}}
+	for i := range syncPageSize + 1 {
+		id := fmt.Sprint(i)
+		src.ids = append(src.ids, id)
+		src.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+	}
+	var changes, webhooks, rules int
+	s.OnMailboxChanged = func(context.Context, string, string, []NewMessageEvent) { changes++ }
+	s.OnNewMessageTx = func(_ context.Context, _ pgx.Tx, events []NewMessageEvent) error {
+		webhooks += len(events)
+		return nil
+	}
+	s.OnNewMessage = func(_ context.Context, event NewMessageEvent) {
+		if event.Item.ID != "new" || event.Item.SyncSeq == 0 || !reflect.DeepEqual(event.Item.FolderRoles, []string{"archive"}) {
+			t.Fatal(event)
+		}
+		rules++
+	}
+	if err := s.Sync(ctx, box, src); err != nil || changes != 0 {
+		t.Fatal(err, changes)
+	}
+	src.roles = append(src.roles, stalwart.Folder{ID: "two", Role: "archive"})
+	src.ids = append(src.ids, "new")
+	src.messages["new"] = stalwart.Message{ID: "new", ReceivedAt: time.Now(), FolderIDs: []string{"two"}}
+	src.state = "b"
+	src.change = stalwart.Delta{State: "b", Changed: []string{"new"}, Created: []string{"new"}}
+	if more, err := s.SyncBounded(ctx, box, src, 1, 0); err != nil || !more {
+		t.Fatal(err, more)
+	}
+	for range 2 {
+		if err := s.Sync(ctx, box, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if changes != 1 || webhooks != 1 || rules != 1 {
+		t.Fatal(changes, webhooks, rules)
+	}
+}
+
+func TestSyncNoLockDuringIO(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "test@example.org"
+	src := &fixtureMail{state: "a", messages: map[string]stalwart.Message{"new": {ID: "new", ReceivedAt: time.Now()}}}
+	if err := store.Sync(ctx, box, src); err != nil {
+		t.Fatal(err)
+	}
+	src.state = "b"
+	src.change = stalwart.Delta{State: "b", Changed: []string{"new"}, Created: []string{"new"}}
+	blocked := &blockedSource{src, make(chan string, 2), make(chan struct{})}
+	var seqs []int64
+	store.OnNewMessageTx = func(_ context.Context, _ pgx.Tx, events []NewMessageEvent) error {
+		for _, ev := range events {
+			seqs = append(seqs, ev.Item.SyncSeq)
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		more, err := store.SyncBounded(ctx, box, blocked, 1, 0)
+		if err == nil && !more {
+			err = errors.New("expected optimistic conflict to yield")
+		}
+		done <- err
+	}()
+	for _, method := range []string{"Changes", "GetForIndex"} {
+		select {
+		case got := <-blocked.entered:
+			if method != got {
+				t.Fatal(got)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if n := pool.Stat().AcquiredConns(); n != 0 {
+			t.Fatalf("%s holds %d connections", method, n)
+		}
+		short, stop := context.WithTimeout(ctx, time.Second)
+		err := store.DeleteMessageForUID(short, box, "static:"+box, "old")
+		stop()
+		if err != nil {
+			t.Fatal(method, err)
+		}
+		if method == "GetForIndex" {
+			// Another sync wins while the stale page is still in flight.
+			if err := store.Sync(ctx, box, src); err != nil {
+				t.Fatal(err)
+			}
+		}
+		blocked.resume <- struct{}{}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.SyncAfter(ctx, []string{box}, 0, 10)
+	if err != nil || len(items.Items) != 1 || len(seqs) != 1 || seqs[0] != items.Items[0].SyncSeq {
+		t.Fatal(items, seqs, err)
+	}
+
+	// An idle delta leads to a historical header fetch, also outside the transaction.
+	if _, err := pool.Exec(ctx, `UPDATE mcms_inbox_sync SET message_id_backfilled=false WHERE mailbox_id=$1`, box); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- store.Sync(ctx, box, blocked) }()
+	for _, method := range []string{"Changes", "GetForIndex"} {
+		select {
+		case got := <-blocked.entered:
+			if got != method || pool.Stat().AcquiredConns() != 0 {
+				t.Fatalf("backfill %s: unexpected method or connection held", got)
+			}
+		case err := <-done:
+			t.Fatalf("backfill ended prematurely: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		blocked.resume <- struct{}{}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestScopedSearchAndSyncRecovery(t *testing.T) {

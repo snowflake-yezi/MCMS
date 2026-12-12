@@ -31,10 +31,11 @@ type NewMessageEvent struct {
 }
 
 type Store struct {
-	pool             *pgxpool.Pool
-	OnMailboxChanged func(context.Context, string, string, []NewMessageEvent)
-	OnNewMessageTx   func(context.Context, pgx.Tx, []NewMessageEvent) error
-	OnNewMessage     func(context.Context, NewMessageEvent)
+	pool               *pgxpool.Pool
+	OnMailboxChanged   func(context.Context, string, string, []NewMessageEvent)
+	OnSnapshotComplete func(mailboxID, mailboxUID string)
+	OnNewMessageTx     func(context.Context, pgx.Tx, []NewMessageEvent) error
+	OnNewMessage       func(context.Context, NewMessageEvent)
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
@@ -572,8 +573,8 @@ func (store *Store) deleteMessage(ctx context.Context, mailboxID, mailboxUID, em
 		if _, err := tx.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) VALUES ($1) ON CONFLICT DO NOTHING`, mailboxID); err != nil {
 			return err
 		}
-		var locked string
-		if err := tx.QueryRow(ctx, `SELECT mailbox_id FROM mcms_inbox_sync WHERE mailbox_id=$1 FOR UPDATE`, mailboxID).Scan(&locked); err != nil {
+		// Invalidate in-flight optimistic pages even if the email was not indexed yet.
+		if _, err := tx.Exec(ctx, `UPDATE mcms_inbox_sync SET email_state=email_state WHERE mailbox_id=$1`, mailboxID); err != nil {
 			return err
 		}
 		if mailboxUID != "" {

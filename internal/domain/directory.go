@@ -121,6 +121,9 @@ type Directory struct {
 	excluded      map[string]bool
 	changed       func(map[string]MailboxRecord)
 	usageMu       sync.Mutex
+	usageClosed   bool
+	usageWorkers  sync.WaitGroup
+	usageDropped  uint64
 	usageNext     map[string]time.Time
 	usagePrune    time.Time
 	usageDirty    map[string]struct{}
@@ -1223,6 +1226,9 @@ func (d *Directory) beginUsage(address string) bool {
 }
 
 func (d *Directory) beginUsageLocked(address string) bool {
+	if d.usageClosed {
+		return false
+	}
 	if d.usageActive == nil {
 		d.usageActive = make(map[string]bool)
 		d.usageNext = map[string]time.Time{}
@@ -1240,6 +1246,7 @@ func (d *Directory) beginUsageLocked(address string) bool {
 		return false
 	}
 	d.usageActive[address] = true
+	d.usageWorkers.Add(1)
 	d.usageNext[address] = now.Add(cooldown)
 	return true
 }
@@ -1255,7 +1262,7 @@ func (d *Directory) RefreshMailboxUsage(ctx context.Context, address string) err
 func (d *Directory) QueueMailboxUsage(ctx context.Context, address string) {
 	d.usageMu.Lock()
 	defer d.usageMu.Unlock()
-	if ctx.Err() != nil {
+	if d.usageClosed || ctx.Err() != nil {
 		return
 	}
 	if d.beginUsageLocked(address) {
@@ -1268,6 +1275,8 @@ func (d *Directory) QueueMailboxUsage(ctx context.Context, address string) {
 	}
 	if len(d.usageDirty) < 4096 {
 		d.usageDirty[address] = struct{}{}
+	} else if _, exists := d.usageDirty[address]; !exists {
+		d.usageDropped++
 	}
 	d.retryUsageLocked(ctx)
 }
@@ -1279,7 +1288,7 @@ func (d *Directory) retryUsageLocked(ctx context.Context) {
 		d.usageMu.Lock()
 		defer d.usageMu.Unlock()
 		d.usageRetry = nil
-		if ctx.Err() != nil {
+		if d.usageClosed || ctx.Err() != nil {
 			clear(d.usageDirty)
 			return
 		}
@@ -1303,6 +1312,7 @@ func (d *Directory) runUsage(ctx context.Context, address string) {
 	}
 }
 func (d *Directory) refreshAdmittedUsage(ctx context.Context, address string) error {
+	defer d.usageWorkers.Done()
 	defer func() { d.usageMu.Lock(); delete(d.usageActive, address); d.usageMu.Unlock() }()
 	var account, uid string
 	err := d.pool.QueryRow(ctx, `SELECT account_id,mailbox_uid FROM mcms_managed_mailbox WHERE address=$1`, address).Scan(&account, &uid)
@@ -1321,4 +1331,35 @@ func (d *Directory) refreshAdmittedUsage(ctx context.Context, address string) er
 	}
 	_, err = d.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET used_bytes=$2 WHERE address=$1 AND account_id=$3 AND mailbox_uid=$4`, address, used, account, uid)
 	return err
+}
+
+type UsageSnapshot struct {
+	Queued  int    `json:"queued"`
+	Dropped uint64 `json:"dropped"`
+	Active  int    `json:"active"`
+}
+
+func (d *Directory) UsageSnapshot() UsageSnapshot {
+	d.usageMu.Lock()
+	defer d.usageMu.Unlock()
+	return UsageSnapshot{Queued: len(d.usageDirty), Dropped: d.usageDropped, Active: len(d.usageActive)}
+}
+
+func (d *Directory) Close(ctx context.Context) error {
+	d.usageMu.Lock()
+	d.usageClosed = true
+	if d.usageRetry != nil {
+		d.usageRetry.Stop()
+		d.usageRetry = nil
+	}
+	clear(d.usageDirty)
+	d.usageMu.Unlock()
+	done := make(chan struct{})
+	go func() { d.usageWorkers.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

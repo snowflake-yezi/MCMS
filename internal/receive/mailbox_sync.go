@@ -31,6 +31,8 @@ func (l *syncLimiter) allow(principal string) bool {
 }
 
 type syncCoordinator struct {
+	closed   bool
+	wg       sync.WaitGroup
 	mu       sync.Mutex
 	inFlight map[[2]string]*syncJob
 	workers  int
@@ -69,7 +71,7 @@ func (api *API) scheduleSync(addr, uid string) *syncJob {
 		c.inFlight = make(map[[2]string]*syncJob)
 	}
 	job := &syncJob{done: make(chan struct{})}
-	if len(c.queue) >= 64 {
+	if c.closed || ctx.Err() != nil || len(c.queue) >= 64 {
 		job.deferred = true
 		job.more = true
 		close(job.done)
@@ -91,7 +93,7 @@ func (api *API) scheduleSync(addr, uid string) *syncJob {
 	}
 	if c.workers < 8 {
 		c.workers++
-		go c.work(run)
+		c.wg.Go(func() { c.work(run) })
 	} else {
 		c.queue = append(c.queue, run)
 	}
@@ -117,27 +119,14 @@ func (c *syncCoordinator) work(run func()) {
 func (api *API) syncMailboxes(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	active, ok := api.currentSession(r)
+	active, ok := api.mailboxSession(w, r)
 	if !ok {
-		fail(w, 401, "请先登录")
 		return
 	}
 	if !requireSessionKey(w, r, active) {
 		return
 	}
-	scope, ok := api.authorizedMailboxes(w, r.WithContext(ctx))
-	if !ok {
-		return
-	}
-	ids := scope.ids
-	if box := r.URL.Query().Get("mailbox"); box != "" {
-		if !has(ids, box) {
-			fail(w, 404, "找不到邮箱")
-			return
-		}
-		ids = []string{box}
-	}
-	if !api.syncRates.allow(scope.draftOwner) {
+	if !api.syncRates.allow(api.principal(active)) {
 		w.Header().Set("Retry-After", "2")
 		fail(w, 429, "请稍后刷新")
 		return
@@ -146,17 +135,44 @@ func (api *API) syncMailboxes(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
-	total := len(ids)
-	deferred := max(0, total-64)
-	selected := ids
-	if deferred > 0 {
-		selected = api.scheduler.priority(ids, 64)
+	box := r.URL.Query().Get("mailbox")
+	ids, total := []string{box}, 1
+	if box == "" {
+		ids, total = api.scheduler.priority(active, 64)
+	}
+	deferred := total - len(ids)
+	owners := map[string]string{}
+	if len(ids) > 0 {
+		s := api.sessionMailboxScope(active, false, ids...)
+		s.ExplicitOwners = map[string]string{}
+		for _, id := range ids {
+			if uid := active.MailboxUIDs[id]; uid != "" {
+				s.ExplicitOwners[id] = uid
+			}
+		}
+		if box != "" {
+			scope, ok := api.resolveOne(w, r.WithContext(ctx), s, box)
+			if !ok {
+				return
+			}
+			if len(scope.ids) == 0 {
+				fail(w, 404, "找不到邮箱")
+				return
+			}
+			owners = scope.owners
+		} else {
+			var err error
+			owners, err = api.Store.ResolveOwners(ctx, s, ids)
+			if err != nil {
+				mailboxReadError(w, err)
+				return
+			}
+		}
 	}
 	api.promoteMailboxes(ids...)
-	ids = selected
 	jobs := make([]*syncJob, 0, len(ids))
 	for _, id := range ids {
-		jobs = append(jobs, api.scheduleSync(id, scope.owners[id]))
+		jobs = append(jobs, api.scheduleSync(id, owners[id]))
 	}
 	synced, timedOut := 0, 0
 	for i, job := range jobs {
@@ -173,7 +189,7 @@ func (api *API) syncMailboxes(w http.ResponseWriter, r *http.Request) {
 					if ctx.Err() != nil {
 						timedOut++
 					} else {
-						job = api.scheduleSync(ids[i], scope.owners[ids[i]])
+						job = api.scheduleSync(ids[i], owners[ids[i]])
 						continue
 					}
 				} else if job.err == nil {

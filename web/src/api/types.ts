@@ -472,6 +472,22 @@ export interface PortProbeResult {
   detail: string
 }
 
+export interface RuntimeReport {
+  scheduler: {
+    total: number; hot: number; warm: number; cold: number; running: number; queued: number
+    overdue: number; oldestOverdueSec: number; backoffCount: number
+    totalSyncs: number; errorSyncs: number; avgSyncMs: number
+  }
+  usageRefresh: { queued: number; dropped: number; active: number }
+  rules: { queued: number; dropped: number; executed: number; errors: number }
+  sse: { activeConnections: number; droppedEvents: number }
+  webhooks: { pending: number; retrying: number; delivering: number; failed24h: number; oldestDueSec: number }
+  database: {
+    poolTotal: number; poolIdle: number; poolAcquired: number; poolMax: number
+    largestTables: { name: string; bytes: number }[]
+  }
+}
+
 export interface DiagnosticsReport {
   checkedAt: string
   mxHost: string

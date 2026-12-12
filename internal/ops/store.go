@@ -24,6 +24,7 @@ var opsSchema string
 var ErrNotFound = errors.New("找不到目标记录")
 
 type Store struct {
+	rules        ruleCache
 	PendingLease time.Duration // Zero uses the standard SMTP reservation lease.
 	box          *secretbox.Box
 	pool         *pgxpool.Pool
