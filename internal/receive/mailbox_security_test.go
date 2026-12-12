@@ -615,6 +615,40 @@ func TestRecreatedMailboxUIDFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	uid := create("new")
+	t.Run("compose", func(t *testing.T) {
+		router := chi.NewRouter()
+		api.Register(router)
+		installTestSession(&api, "compose", session{user: receiveconfig.User{Name: "operator", Admin: true}, expires: time.Now().Add(time.Hour)})
+		request := func(method, path, body string, want int) []byte {
+			t.Helper()
+			r := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "compose"})
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != want || (want == 409 && !strings.Contains(w.Body.String(), `"code":"mailbox_changed"`)) {
+				t.Fatalf("%s %s: got %d %s, want %d", method, path, w.Code, w.Body.String(), want)
+			}
+			return w.Body.Bytes()
+		}
+		// A legacy create is still allowed. Its draft would be writable with just the address.
+		var draft struct{ ID, MailboxUID string }
+		body := request("POST", "/drafts", fmt.Sprintf(`{"mailboxId":%q}`, address), 200)
+		if err := json.Unmarshal(body, &draft); err != nil || draft.ID == "" || draft.MailboxUID != uid {
+			t.Fatalf("draft: %s, %v", body, err)
+		}
+		stale := fmt.Sprintf(`{"mailboxId":%q,"mailboxUid":%q,"subject":"stale","revision":1}`, address, prior)
+		request("POST", "/drafts", stale, 409)
+		request("PUT", "/drafts/"+draft.ID, stale, 409)
+		for _, path := range []string{"/send", "/messages/send"} {
+			request("POST", path, fmt.Sprintf(`{"fromMailbox":%q,"mailboxUid":%q,"to":["to@example.test"],"subject":"stale"}`, address, prior), 409)
+		}
+		request("PUT", "/drafts/"+draft.ID, fmt.Sprintf(`{"mailboxId":%q,"mailboxUid":%q,"revision":1}`, address, uid), 200)
+		var drafts, receipts int
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM mcms_draft), (SELECT count(*) FROM mcms_sent_message)`).Scan(&drafts, &receipts); err != nil || drafts != 1 || receipts != 0 {
+			t.Fatalf("drafts=%d receipts=%d: %v", drafts, receipts, err)
+		}
+	})
 	if _, err := pool.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) VALUES('box@example.test');
 	INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
 	SELECT 'box@example.test',i::text,'','','',now(),'',false,false,false,ARRAY['junk'],'','',1 FROM generate_series(1,51) i`); err != nil {

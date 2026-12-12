@@ -50,6 +50,16 @@ func (api *API) draftScope(w http.ResponseWriter, r *http.Request, active sessio
 	return ds, true
 }
 
+type draftPayload struct {
+	ops.Draft
+	MailboxUID *string `json:"mailboxUid"`
+}
+
+func answerDraft(w http.ResponseWriter, ds ops.DraftScope, d ops.Draft) {
+	uid := ds.Mailboxes[d.MailboxID]
+	answer(w, 200, draftPayload{Draft: d, MailboxUID: &uid})
+}
+
 func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bool) {
 	active, ok := api.mailboxSession(w, r)
 	if !ok || !api.requireOps(w) {
@@ -57,7 +67,7 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 	}
 	ctx := r.Context()
 	id := routeParam(r, "id")
-	var d ops.Draft
+	var form draftPayload
 	var box, key string
 	switch r.Method {
 	case http.MethodGet:
@@ -67,12 +77,12 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 			key = r.URL.Query().Get("createKey")
 		}
 	default:
-		if !readLimitedJSON(w, r, &d, 512<<10) {
+		if !readLimitedJSON(w, r, &form, 512<<10) {
 			return
 		}
-		box = d.MailboxID
+		box = form.MailboxID
 		if id == "" {
-			key = d.CreateKey
+			key = form.CreateKey
 		}
 	}
 	ds, ok := api.draftScope(w, r, active, id, box, key)
@@ -99,7 +109,7 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 			var d ops.Draft
 			d, err = api.Ops.GetDraft(ctx, ds, id)
 			if err == nil {
-				answer(w, 200, d)
+				answerDraft(w, ds, d)
 				return
 			}
 			break
@@ -138,13 +148,17 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 			return
 		}
 	default:
-		if id != "" && d.Revision < 1 {
+		if uid := ds.Mailboxes[box]; uid != "" && !checkSenderUID(w, form.MailboxUID, uid) {
+			return
+		}
+		if id != "" && form.Revision < 1 {
 			fail(w, 400, "需要草稿版本号")
 			return
 		}
-		d, err = api.Ops.SaveDraft(ctx, ds, id, d)
+		var d ops.Draft
+		d, err = api.Ops.SaveDraft(ctx, ds, id, form.Draft)
 		if err == nil {
-			answer(w, 200, d)
+			answerDraft(w, ds, d)
 			return
 		}
 	}

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { MailWorkspacePage } from '../MailWorkspacePage'
@@ -373,6 +373,52 @@ it('uses exact mailbox metadata in the pinned rail, folder counts, mobile option
   await userEvent.click(rail.getByRole('button', { name: '写邮件' }))
   expect(screen.getByLabelText('发件邮箱')).toHaveValue(offPageAddress)
   expect(within(screen.getByLabelText(/发件身份/)).getByRole('option', { name: mask })).toBeVisible()
+})
+
+it('resync refreshes a deep unread rail and the open message on deadline despite continuous mail', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('EventSource', class { addEventListener = events.addEventListener.bind(events); close() {} })
+  let refreshed = false
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) {
+      if (!url.searchParams.has('unreadOnly')) return { mailboxes: [box] }
+      const offset = Number(url.searchParams.get('offset'))
+      const address = `page-${offset}@example.org`
+      const unreadCount = refreshed ? (offset === 0 ? 0 : 7) : 1
+      return { mailboxes: [{ id: address, address, unreadCount }], hasMore: offset < 300 }
+    }
+    if (url.pathname.endsWith('/messages')) return { items: [{ ...message, subject: refreshed ? 'Updated list' : message.subject }] }
+    if (url.pathname.endsWith('/messages/one')) return { ...message, subject: refreshed ? 'Updated detail' : message.subject }
+    return { items: [], count: 0, total: 0 }
+  })
+  renderConsole(workspace)
+  await userEvent.click(await screen.findByText(message.subject))
+  await screen.findByRole('heading', { name: message.subject })
+  const rail = within(screen.getByRole('complementary'))
+  await userEvent.click(rail.getByText('仅看未读'))
+  await rail.findByTitle('page-0@example.org')
+  for (const offset of [100, 200, 300]) {
+    await userEvent.click(rail.getByText('加载更多邮箱'))
+    expect(await rail.findByTitle(`page-${offset}@example.org`)).toHaveTextContent('1')
+  }
+  request.mockClear()
+  refreshed = true
+  vi.useFakeTimers()
+  try {
+    events.dispatchEvent(new MessageEvent('resync', { data: '{"createdCount":1}' }))
+    for (let i = 0; i < 3; i++) {
+      events.dispatchEvent(new MessageEvent('mail', { data: '{"createdCount":0}' }))
+      await act(() => vi.advanceTimersByTimeAsync(100))
+    }
+    expect(request.mock.calls.filter(([url]) => url.searchParams.has('unreadOnly')).map(([url]) => url.searchParams.get('offset')))
+      .toEqual(['0', '100', '200'])
+    expect(rail.queryByTitle('page-0@example.org')).toBeNull()
+    expect(rail.getByTitle('page-100@example.org')).toHaveTextContent('7')
+    expect(rail.getByText('加载更多邮箱')).toBeEnabled()
+    expect(screen.getByLabelText('选择邮件 Updated list')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Updated detail' })).toBeVisible()
+    expect(screen.queryByText(/收到新邮件/)).toBeNull()
+  } finally { vi.useRealTimers() }
 })
 
 it('coalesces 15 pushes into one refresh without replaying ten loaded rail pages', async () => {

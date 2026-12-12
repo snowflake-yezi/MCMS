@@ -4,7 +4,7 @@ import { RelatedMessagesPanel } from '../components/mail/RelatedMessagesPanel'
 import { quotedDraft } from '../lib/quotedDraft'
 import { localDayBound, replyAllFields } from '../lib/mailDraft'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import {
   Archive,
@@ -49,6 +49,7 @@ import {
 } from '../lib/format'
 
 const PAGE_SIZE = 30
+const RESYNC_RAIL_PAGES = 3
 
 const folderDefs: { id: FolderId; label: string; icon: typeof Inbox }[] = [
   { id: 'inbox', label: '收件箱', icon: Inbox },
@@ -247,17 +248,38 @@ export function MailWorkspacePage({ user }: { user: User }) {
     document.addEventListener('visibilitychange', visible)
     const stream = typeof EventSource !== 'undefined' ? new EventSource('/api/v1/events') : null
     let refreshTimer: number | undefined
+    let resyncTimer: number | undefined
     let nextToast = 0
+    const refreshMessagesAndCounts = () => {
+      void cache.invalidateQueries({ queryKey: ['messages', scope] })
+      void cache.invalidateQueries({ queryKey: ['boxes', scope, { limit: 1 }] })
+    }
+    const rails = { queryKey: ['boxes', scope, 'rail'], type: 'active' } as const
     const scheduleRefresh = () => {
+      if (resyncTimer !== undefined) return
       window.clearTimeout(refreshTimer)
       refreshTimer = window.setTimeout(() => {
-        void cache.invalidateQueries({ queryKey: ['messages', scope] })
-        void cache.invalidateQueries({ queryKey: ['boxes', scope, { limit: 1 }] })
-        void cache.invalidateQueries({ queryKey: ['boxes', scope, 'rail'], type: 'active',
+        refreshMessagesAndCounts()
+        void cache.invalidateQueries({ ...rails,
           predicate: query => ((query.state.data as { pages: unknown[] } | undefined)?.pages.length ?? 0) <= 1 })
       }, 250)
     }
-    stream?.addEventListener('resync', scheduleRefresh)
+    stream?.addEventListener('resync', () => {
+      // Overflow supersedes a pending mail debounce and has a fixed deadline.
+      if (resyncTimer !== undefined) return
+      window.clearTimeout(refreshTimer)
+      resyncTimer = window.setTimeout(() => {
+        resyncTimer = undefined
+        refreshMessagesAndCounts()
+        void cache.invalidateQueries({ queryKey: ['mail', scope] })
+        // Infinite queries replay every loaded page. Trim deep rails before refetching.
+        cache.setQueriesData<InfiniteData<MailboxesResponse>>(rails, data => {
+          if (!data || data.pages.length <= RESYNC_RAIL_PAGES) return undefined
+          return { pages: data.pages.slice(0, RESYNC_RAIL_PAGES), pageParams: data.pageParams.slice(0, RESYNC_RAIL_PAGES) }
+        })
+        void cache.invalidateQueries(rails)
+      }, 250)
+    })
     stream?.addEventListener('mail', (event: MessageEvent<string>) => {
       scheduleRefresh()
       try {
@@ -270,6 +292,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
     })
     return () => {
       window.clearTimeout(refreshTimer)
+      window.clearTimeout(resyncTimer)
       stream?.close()
       window.removeEventListener('focus', refetch)
       document.removeEventListener('visibilitychange', visible)

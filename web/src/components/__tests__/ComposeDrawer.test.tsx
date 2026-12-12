@@ -24,12 +24,65 @@ it('drops recent recipients immediately on same-address replacement or session c
   const input = screen.getByLabelText('收件人') as HTMLInputElement
   await userEvent.click(input)
   await waitFor(() => expect(input.list?.options[0]?.value).toBe('old-1@example.org'))
-  fireEvent.click(screen.getByText('Replace'))
-  expect(input.list?.options).toHaveLength(0)
-  await waitFor(() => expect(input.list?.options[0]?.value).toBe('new-2@example.org'))
   fireEvent.click(screen.getByText('Session'))
   expect(input.list?.options).toHaveLength(0)
-  await waitFor(() => expect(input.list?.options[0]?.value).toBe('new-3@example.org'))
+  await waitFor(() => expect(input.list?.options[0]?.value).toBe('old-2@example.org'))
+  fireEvent.click(screen.getByText('Replace'))
+  expect(input.list).toBeNull()
+})
+
+it('keeps the opening UID through draft creation and send until the user picks another sender', async () => {
+  const other = { id: 'other@example.org', address: 'other@example.org', mailboxUid: 'other-uid' }
+  const close = vi.fn()
+  const request = mockApi((url, method, body) => {
+    if (url.pathname.endsWith('/capabilities')) return { routes: { 'example.org': { available: true } } }
+    if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [other] }
+    if (url.pathname.endsWith('/send')) return body.mailboxUid === 'old'
+      ? Response.json({ code: 'mailbox_changed' }, { status: 409 }) : { message: { status: 'sent' } }
+    return { id: 'draft', revision: method === 'PUT' ? 2 : 1 }
+  })
+  function Directory() {
+    const [uid, setUid] = useState('old')
+    return <><button onClick={() => setUid('replacement')}>Replace</button>
+      <ComposeDrawer open initialDraft={{ to: loaded.to, text: loaded.text }} sessionKey="" username="owner" isAdmin
+        mailboxes={[{ ...box, mailboxUid: uid }]} onClose={close} /></>
+  }
+  renderConsole(<Directory />)
+  const send = screen.getByRole('button', { name: '发送' })
+  await waitFor(() => expect(send).toBeEnabled())
+  fireEvent.click(screen.getByText('Replace'))
+  await userEvent.click(send)
+  expect(await screen.findByRole('alert')).toHaveTextContent('重新选择发件邮箱')
+  expect(send).toBeDisabled()
+  expect(close).not.toHaveBeenCalled()
+  expect(screen.queryByText('作为新邮件重新发送')).toBeNull()
+  expect(screen.getByLabelText('纯文本正文')).toHaveValue(loaded.text)
+  await userEvent.click(screen.getByLabelText('发件邮箱'))
+  await userEvent.click(await screen.findByRole('option', { name: other.address }))
+  await userEvent.click(send)
+  await waitFor(() => expect(close).toHaveBeenCalledOnce())
+  expect(request.mock.calls.filter(([, method]) => method === 'POST' || method === 'PUT')
+    .map(([url, method, body]) => [method, url.pathname, body.mailboxId ?? body.fromMailbox, body.mailboxUid])).toEqual([
+      ['POST', '/api/v1/drafts', box.id, 'old'], ['POST', '/api/v1/messages/send', box.id, 'old'],
+      ['PUT', '/api/v1/drafts/draft', other.id, other.mailboxUid], ['POST', '/api/v1/messages/send', other.id, other.mailboxUid],
+    ])
+})
+
+it.each(['POST', 'PUT'])('keeps the pinned draft UID on %s and handles stale identity separately from revision conflicts', async method => {
+  const request = mockApi(url => url.pathname.endsWith('/capabilities') ? { routes: { 'example.org': { available: true } } }
+    : Response.json({ code: 'mailbox_changed', error: '邮箱身份已变更' }, { status: 409 }))
+  const draft = { ...loaded, id: method === 'POST' ? undefined : loaded.id, mailboxUid: 'original' }
+  renderConsole(<ComposeDrawer open initialDraft={draft} sessionKey="" username="owner" isAdmin
+    mailboxes={[{ ...box, mailboxUid: 'replacement' }]} onClose={vi.fn()} />)
+  const send = screen.getByRole('button', { name: '发送' })
+  await waitFor(() => expect(send).toBeEnabled())
+  fireEvent.change(screen.getByLabelText('纯文本正文'), { target: { value: 'local edit' } })
+  await userEvent.click(send)
+  expect(await screen.findByRole('alert')).toHaveTextContent('重新选择发件邮箱')
+  expect(screen.queryByText('重新载入最新草稿')).toBeNull()
+  expect(send).toBeDisabled()
+  expect(request.mock.calls.find(([, verb]) => verb === method)?.[2]).toMatchObject({ mailboxUid: 'original', text: 'local edit' })
+  expect(request.mock.calls.some(([url]) => url.pathname.endsWith('/send'))).toBe(false)
 })
 
 it('pins a late default sender across directory refreshes and respects prevented shortcuts', async () => {
@@ -69,9 +122,9 @@ it('retries early edits once the sender hydrates even if the draft payload is un
     fireEvent.change(screen.getByLabelText('纯文本正文'), { target: { value: 'early edit' } })
     await act(() => vi.advanceTimersByTimeAsync(1500))
     expect(request.mock.calls.some(([, method]) => method === 'PUT')).toBe(false)
-    await act(async () => { resolve({ mailboxes: [box] }); await vi.advanceTimersByTimeAsync(20) })
+    await act(async () => { resolve({ mailboxes: [{ ...box, mailboxUid: 'late' }] }); await vi.advanceTimersByTimeAsync(20) })
     await act(() => vi.advanceTimersByTimeAsync(1500))
-    expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/drafts/draft'), 'PUT', expect.objectContaining({ text: 'early edit' }))
+    expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/drafts/draft'), 'PUT', expect.objectContaining({ text: 'early edit', mailboxUid: 'late' }))
   } finally { vi.useRealTimers() }
 })
 

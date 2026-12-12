@@ -184,6 +184,7 @@ export interface SendMailPayload {
   clientKey?: string
   retryOf?: string
   fromMailbox: string
+  mailboxUid?: string
   fromAddress?: string
   fromName?: string
   to: string[]

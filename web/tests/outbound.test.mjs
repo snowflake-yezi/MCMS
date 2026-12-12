@@ -193,7 +193,7 @@ test('webmail session, draft and send lifecycle', async t => {
       }
       return {cache,calls,router}
     }
-    const compose = (draft, close, sessionKey = '') => h(ComposeDrawer,{open:true,sessionKey,initialDraft:draft,isAdmin:true,username:'p:s',mailboxes:[{id:box,address:box}],onClose:close})
+    const compose = (draft, close, sessionKey = '') => h(ComposeDrawer,{open:true,sessionKey,initialDraft:draft,isAdmin:true,username:'p:s',mailboxes:[{id:box,address:box,mailboxUid:'original-uid'}],onClose:close})
     const cap = available => Response.json({routes:{'example.org':{available}}})
     await t.test('409 retains the edited draft until an explicit key rotation is saved and submitted',async t => {
       let closed=0
@@ -212,9 +212,11 @@ test('webmail session, draft and send lifecycle', async t => {
       assert.equal(calls.some(c=>c.method==='DELETE'),false)
       await click(button('作为新邮件重新发送'))
       const put=calls.at(-1)
+      assert.equal(put.body.mailboxUid,'original-uid')
       assert.equal(put.method,'PUT'); assert.equal(put.body.revision,4); assert.notEqual(put.body.clientKey,'used-key')
       await click(button('发送'))
       assert.equal(calls.at(-2).body.clientKey,put.body.clientKey)
+      assert.equal(calls.at(-2).body.mailboxUid,put.body.mailboxUid)
       assert.equal(calls.at(-1).path,'/api/v1/drafts/row?revision=5'); assert.equal(closed,1)
     })
     await t.test('relay navigation flushes immediately and replays a lost draft create with the same key',async t=>{
@@ -227,6 +229,7 @@ test('webmail session, draft and send lifecycle', async t => {
       await click(button('前往配置发信中继'));assert.equal(closed,0);assert.equal(document.querySelector('output').textContent,'/mail')
       await click(button('前往配置发信中继'));assert.equal(closed,1);assert.equal(document.querySelector('output').textContent,'/relays')
       const posts=calls.filter(c=>c.method==='POST');assert.equal(posts.length,2);assert.ok(posts[0].body.createKey);assert.deepEqual(posts[0].body,posts[1].body)
+      assert.equal(posts[0].body.mailboxUid,'original-uid')
     })
     await t.test('discard conflicts keep local state and allow reloading the latest version',async t=>{
       let closed=0

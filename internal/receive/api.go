@@ -304,6 +304,7 @@ func (api *API) Register(router chi.Router) {
 	group.Get("/api/v1/messages", api.listMessages)
 	group.Get("/api/v1/send/capabilities", api.sendCapabilities)
 	group.Get("/api/v1/send/recipients", api.recentRecipients)
+	group.Post("/api/v1/send", api.sendMessage)
 	group.Post("/api/v1/messages/send", api.sendMessage)
 	group.Post("/api/v1/messages/bulk", api.bulkMessages)
 	group.Get("/api/v1/drafts", api.drafts)

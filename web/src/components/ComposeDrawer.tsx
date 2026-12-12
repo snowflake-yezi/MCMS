@@ -42,6 +42,8 @@ const splitAddresses = (value: string) => value.split(/[\s,;]+/).filter(Boolean)
 const validAddress = (address: string) => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(address)
 interface AddressValue { chips: string[]; pending: string }
 const allAddresses = ({ chips, pending }: AddressValue) => [...new Set([...chips, ...splitAddresses(pending)])]
+const mailboxChanged = (err: unknown) => err instanceof ApiError && err.status === 409 && err.data?.code === 'mailbox_changed'
+const senderNotice = '发件邮箱身份已变更。请核实并重新选择发件邮箱，再保存或发送。'
 
 function AddressInput({ name, value, onChange, scope, mailbox, mailboxUid }: {
   scope: string; mailbox?: string; mailboxUid?: string
@@ -128,8 +130,15 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   }, [mailboxId, firstMailbox])
   const [alias, setAlias] = useState(draft.fromAddress || '')
   const [hydrated, setHydrated] = useState<MailboxItem>()
-  const sender = mailboxId
-  const mailbox = mailboxes.find(box => box.id === sender) ?? (hydrated?.address === sender ? hydrated : undefined)
+  const [pinnedUid, setPinnedUid] = useState(draft.mailboxUid)
+  const [rejectedUid, setRejectedUid] = useState<string>()
+  const mailbox = mailboxes.find(box => box.id === mailboxId) ?? (hydrated?.address === mailboxId ? hydrated : undefined)
+  // Hydrate once, including off-page senders. Only a picker choice can replace the pin.
+  const mailboxUid = pinnedUid ?? mailbox?.mailboxUid
+  useEffect(() => {
+    if (!pinnedUid && mailboxUid) setPinnedUid(mailboxUid)
+  }, [pinnedUid, mailboxUid])
+  const senderConflict = !!mailboxUid && rejectedUid === mailboxUid
   const aliases = mailbox?.aliases?.filter(a => a.enabled) ?? []
   const fromAddress = alias || mailbox?.address || mailboxId
   const aliasAllowed = fromAddress === mailbox?.address || aliases.some(a => a.address === fromAddress)
@@ -151,7 +160,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const sending = useRef(false)
   const [error, setError] = useState('')
   const form = useRef<HTMLFormElement>(null)
-  const canSubmit = !!(mailbox && aliasAllowed && route?.available)
+  const canSubmit = !!(mailbox && aliasAllowed && route?.available && !senderConflict)
 
   const draftId = useRef(draft.id)
   const closing = useRef(false)
@@ -169,7 +178,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const saveQueue = useRef(Promise.resolve())
   const deleting = useRef(false)
   const [saveStatus, setSaveStatus] = useState('')
-  const snapshot = JSON.stringify({ mailboxId: mailbox?.id || mailboxId, fromAddress, fromName, subject, text, html, htmlMode,
+  const snapshot = JSON.stringify({ mailboxId, mailboxUid, fromAddress, fromName, subject, text, html, htmlMode,
     to: allAddresses(addresses.to), cc: allAddresses(addresses.cc), bcc: allAddresses(addresses.bcc),
     inReplyTo: draft.inReplyTo, references: draft.references, retryOf, clientKey: submission.currentKey() })
   const savedSnapshot = useRef(draft.id ? snapshot : '')
@@ -189,6 +198,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       if (paused.current) throw new Error('请先处理草稿版本冲突')
       const storeKey = forSend && needsStoredKey.current
       if (deleting.current || (!forceCreate && !hasContent && !draftId.current && !firstCreate.current) || (!storeKey && savedSnapshot.current === target)) return
+      if (senderConflict) throw new Error(senderNotice)
       if (!mailbox) throw new Error('请选择发件邮箱')
       setSaveStatus('正在保存草稿…')
       if (!draftId.current) {
@@ -220,7 +230,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
           if (err instanceof ApiError && err.status === 404) {
             paused.current = true
             setDeleted(true)
-          } else if (err instanceof ApiError && err.status === 409) pause()
+          } else if (err instanceof ApiError && err.status === 409 && !mailboxChanged(err)) pause()
           throw err
         }
         needsStoredKey.current = false
@@ -229,13 +239,17 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       setSaveStatus('草稿已保存')
       invalidateDrafts()
     }).finally(() => { pendingWrites.current-- })
-    saveQueue.current = task.catch((err: Error) => setSaveStatus(`草稿未保存：${err.message}`))
+    saveQueue.current = task.catch((err: Error) => {
+      if (mailboxChanged(err)) setRejectedUid(mailboxUid)
+      setSaveStatus(`草稿未保存：${err.message}`)
+    })
     return task
   }
   useEffect(() => {
+    if (senderConflict) return
     const timer = window.setTimeout(() => { if (!busy && !paused.current) void save().catch(() => {}) }, 1500)
     return () => window.clearTimeout(timer)
-  }, [snapshot, busy, !!mailbox])
+  }, [snapshot, busy, !!mailbox, senderConflict])
 
   const unsaved = () => pendingWrites.current > 0 || ((hasContent || !!draftId.current || ambiguousCreate.current) && snapshot !== savedSnapshot.current)
   const blocker = useBlocker(unsaved)
@@ -356,7 +370,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     const clientKey = submission.keyFor(content)
     let submitted = false
     try {
-      const payload: SendMailPayload = { clientKey, retryOf, fromMailbox: mailbox.id, fromAddress, fromName, to, cc, bcc, subject, ...composeBody(htmlMode, text, html),
+      const payload: SendMailPayload = { clientKey, retryOf, fromMailbox: mailbox.id, mailboxUid, fromAddress, fromName, to, cc, bcc, subject, ...composeBody(htmlMode, text, html),
         inReplyTo: draft.inReplyTo, references: draft.references,
         attachments: await Promise.all(files.map(encodeAttachment)) }
       await save(JSON.stringify({...JSON.parse(snapshot), clientKey}), true)
@@ -374,7 +388,9 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       onClose()
     } catch (err) {
       const reason = err instanceof Error ? err.message : '发送失败，请稍后重试。'
-      if (submitted && err instanceof ApiError && err.status === 409) {
+      if (mailboxChanged(err)) {
+        setRejectedUid(mailboxUid)
+      } else if (submitted && err instanceof ApiError && err.status === 409) {
         setSendConflict(true)
         setError('较早版本已提交或回执已变更。请先核实已发送记录，当前草稿已保留。')
       } else if (submitted && (!(err instanceof ApiError) || err.status >= 500)) {
@@ -400,6 +416,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     <Button size="sm" type="submit" form="mail-compose" loading={busy} disabled={!canSubmit || !!warning || sendConflict || deleted || revisionConflict}><Send size={14} />发送</Button>
   </>}>
     <form id="mail-compose" ref={form} onSubmit={send}>
+      {senderConflict && <div role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">{senderNotice}</div>}
       {deleted && <div role="alert">该草稿已在其他窗口删除，自动保存已暂停。<Button type="button" disabled={busy} onClick={() => void saveAsNew()}>保存为新草稿</Button></div>}
       {revisionConflict && <div role="alert">草稿已在其他窗口更新，自动保存已暂停。可以继续编辑，或放弃本地修改。{draftId.current ? <Button type="button" disabled={busy} onClick={() => void reloadDraft()}>重新载入最新草稿</Button> : <Button type="button" disabled={busy} onClick={onClose}>放弃本地修改</Button>}</div>}
       {sendConflict && <Button disabled={busy || revisionConflict} onClick={() => void useNewKey()}>作为新邮件重新发送</Button>}
@@ -416,9 +433,12 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       <fieldset disabled={busy || !!warning || blocker.state === 'blocked'} className="space-y-4 text-xs font-medium text-zinc-700 dark:text-zinc-300">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="min-w-0 space-y-1.5"><span>发件邮箱</span>
-            <MailboxPicker username={username} label="发件邮箱" placeholder="请选择授权邮箱" value={sender}
+            <MailboxPicker username={username} label="发件邮箱" placeholder="请选择授权邮箱" value={mailboxId}
               knownMailbox={mailbox} onHydrate={setHydrated}
-              onChange={(address, box) => { setMailboxId(address); setHydrated(box); setAlias('') }} />
+              onChange={(address, box) => {
+                setMailboxId(address); setPinnedUid(box?.mailboxUid); setHydrated(box); setAlias('')
+                setRejectedUid(undefined); setSaveStatus('')
+              }} />
           </div>
           <label className="space-y-1.5"><span>发件人显示名</span><input className={field} value={fromName} onChange={e => setFromName(e.target.value)} placeholder="选填" /></label>
         </div>
@@ -438,7 +458,8 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
             <div className="flex items-center justify-between"><label htmlFor={`compose-${name}`}>{labels[name]}</label>
               {name === 'to' && <div className="flex gap-1">{(['cc', 'bcc'] as const).map(k => <Button key={k} variant="ghost" size="xs" aria-expanded={visible[k]} disabled={!!(addresses[k].chips.length || addresses[k].pending)} onClick={() => setVisible({ ...visible, [k]: !visible[k] })}>{labels[k]}</Button>)}</div>}
             </div>
-            <AddressInput name={name} scope={username} mailbox={name === 'bcc' ? undefined : mailbox?.id} mailboxUid={mailbox?.mailboxUid}
+            <AddressInput name={name} scope={username} mailbox={name === 'bcc' ? undefined : mailbox?.id}
+              mailboxUid={!senderConflict && mailbox?.mailboxUid === mailboxUid ? mailboxUid : undefined}
               value={addresses[name]} onChange={value => setAddresses(prev => ({ ...prev, [name]: value }))} />
           </div>)}
         </div>

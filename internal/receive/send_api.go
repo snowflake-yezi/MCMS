@@ -130,6 +130,7 @@ type sendForm struct {
 	ClientKey   string             `json:"clientKey"`
 	RetryOf     string             `json:"retryOf"`
 	FromMailbox string             `json:"fromMailbox"`
+	MailboxUID  *string            `json:"mailboxUid"`
 	FromAddress string             `json:"fromAddress"`
 	FromName    string             `json:"fromName"`
 	To          boundedAddresses   `json:"to"`
@@ -142,6 +143,14 @@ type sendForm struct {
 	References  string             `json:"references"`
 	RelayID     string             `json:"relayId"`
 	Attachments boundedAttachments `json:"attachments"`
+}
+
+func checkSenderUID(w http.ResponseWriter, expected *string, live string) bool {
+	if expected != nil && *expected != live {
+		answer(w, http.StatusConflict, map[string]string{"code": "mailbox_changed", "error": "发件邮箱身份已变更，请重新选择发件邮箱。"})
+		return false
+	}
+	return true
 }
 
 func (scope mailboxScope) allowsSender(address string) bool {
@@ -341,6 +350,10 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "不可使用该邮箱发信")
 		return
 	}
+	uid := scope.owners[f.FromMailbox]
+	if !checkSenderUID(w, f.MailboxUID, uid) {
+		return
+	}
 	if f.RelayID != "" && !user.Admin {
 		fail(w, 403, "仅管理员可指定发信中继")
 		return
@@ -365,7 +378,6 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 	if !api.requireOps(w) {
 		return
 	}
-	uid := scope.owners[f.FromMailbox]
 	if err := api.verifyStaticAccount(r.Context(), f.FromMailbox); err != nil {
 		if errors.Is(err, domain.ErrChanged) {
 			fail(w, 409, "邮箱身份已变更")
