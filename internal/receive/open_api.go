@@ -45,6 +45,13 @@ func (api *API) registerOpenAPI(router chi.Router) {
 					fail(w, 503, "开放平台服务未初始化")
 					return
 				}
+				ip := api.clientIP(req)
+				window, retry := api.openRates.beginAuth(ip, time.Now())
+				if retry > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(retry))
+					fail(w, 429, "认证尝试过多，请稍后重试")
+					return
+				}
 				authHeader := strings.TrimSpace(req.Header.Get("Authorization"))
 				token, ok := strings.CutPrefix(authHeader, "Bearer ")
 				if !ok || strings.TrimSpace(token) == "" {
@@ -57,12 +64,22 @@ func (api *API) registerOpenAPI(router chi.Router) {
 				digest := sha256.Sum256([]byte(token))
 				bucketID := hex.EncodeToString(digest[:])
 				if !api.allowOpenRequest(w, req.Method, bucketID) {
+					api.openRates.refundAuth(ip, window)
 					return
 				}
 				key, err := api.Integrations.Authenticate(req.Context(), token)
+				if !errors.Is(err, integration.ErrInvalidAPIKey) {
+					api.openRates.refundAuth(ip, window)
+				}
 				if err != nil {
-					api.openRates.forget(bucketID)
-					fail(w, 401, "API 密钥无效或已停用")
+					if errors.Is(err, integration.ErrInvalidAPIKey) {
+						api.openRates.forget(bucketID)
+						fail(w, 401, integration.ErrInvalidAPIKey.Error())
+					} else {
+						bucket, _, burst := api.openQuota(req.Method, bucketID)
+						api.openRates.refund(bucket, burst)
+						fail(w, 503, "开放平台认证服务暂不可用")
+					}
 					return
 				}
 

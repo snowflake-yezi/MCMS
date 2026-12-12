@@ -185,7 +185,17 @@ func (store *Store) ownerSnapshot(ctx context.Context, mailboxIDs []string, owne
 	return tx, nil
 }
 
-func verifyOwners(ctx context.Context, tx pgx.Tx, bindings map[string]string) error {
+// VerifyOwner checks the persisted owner independently of a cached client.
+func (store *Store) VerifyOwner(ctx context.Context, address, uid string) error {
+	if uid == "" {
+		return ErrMailboxChanged
+	}
+	return verifyOwners(ctx, store.pool, map[string]string{address: uid})
+}
+
+func verifyOwners(ctx context.Context, tx interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, bindings map[string]string) error {
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -543,9 +553,29 @@ type DayVolume struct {
 }
 
 func (store *Store) DeleteMessage(ctx context.Context, mailboxID, emailID string) error {
+	return store.deleteMessage(ctx, mailboxID, "", emailID)
+}
+
+func (store *Store) DeleteMessageForUID(ctx context.Context, mailboxID, mailboxUID, emailID string) error {
+	if mailboxUID == "" {
+		return ErrMailboxChanged
+	}
+	return store.deleteMessage(ctx, mailboxID, mailboxUID, emailID)
+}
+
+func (store *Store) deleteMessage(ctx context.Context, mailboxID, mailboxUID, emailID string) error {
 	return pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM mcms_inbox_sync WHERE mailbox_id=$1 FOR UPDATE`, mailboxID); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) VALUES ($1) ON CONFLICT DO NOTHING`, mailboxID); err != nil {
 			return err
+		}
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT mailbox_id FROM mcms_inbox_sync WHERE mailbox_id=$1 FOR UPDATE`, mailboxID).Scan(&locked); err != nil {
+			return err
+		}
+		if mailboxUID != "" {
+			if err := verifyOwners(ctx, tx, map[string]string{mailboxID: mailboxUID}); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, `DELETE FROM mcms_inbox_message WHERE mailbox_id=$1 AND email_id=$2`, mailboxID, emailID)
 		return err

@@ -14,11 +14,258 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"mcms/internal/auth"
+	"mcms/internal/domain"
+	"mcms/internal/domaincore"
 	"mcms/internal/inbox"
 	"mcms/internal/ops"
 	"mcms/internal/receiveconfig"
 	"mcms/internal/stalwart"
 )
+
+func TestPasswordResetLoginFence(t *testing.T) {
+	for _, outcome := range []string{"success", "memory", "unavailable", "conflict", "invalid", "post-bump failure", "missing state"} {
+		t.Run(outcome, func(t *testing.T) {
+			pool := openAPITestDB(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			started, commit := make(chan struct{}), make(chan struct{})
+			authed, respond := make(chan struct{}), make(chan struct{})
+			const address = "box@example.test"
+			var holdLogin, changed atomic.Bool
+			var attempts atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user, password, _ := r.BasicAuth()
+				wantPassword := "old-password"
+				if changed.Load() {
+					wantPassword = "new-password"
+				}
+				switch {
+				case user == "manager":
+					var in struct{ MethodCalls [][3]json.RawMessage }
+					if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+						t.Error(err)
+						return
+					}
+					call := in.MethodCalls[0]
+					switch string(call[0]) {
+					case `"x:Account/query"`:
+						fmt.Fprint(w, `{"methodResponses":[["x:Account/query",{"ids":["acct"],"total":1},"mcms"]]}`)
+						return
+					case `"x:Account/get"`:
+						state := "s1"
+						if outcome == "missing state" {
+							state = ""
+						}
+						fmt.Fprintf(w, `{"methodResponses":[["x:Account/get",{"state":%q,"list":[{"id":"acct","domainId":"d","@type":"User","emailAddress":%q}]},"mcms"]]}`, state, address)
+						return
+					}
+					if !strings.Contains(string(call[1]), `"ifInState":"s1"`) {
+						t.Error("missing conditional state")
+					}
+					attempt := attempts.Add(1)
+					if attempt == 2 && outcome == "unavailable" {
+						fmt.Fprint(w, `{"methodResponses":[["error",{"type":"stateMismatch"},"mcms"]]}`)
+						return
+					}
+					if attempt == 1 {
+						close(started)
+						select {
+						case <-commit:
+						case <-ctx.Done():
+							return
+						}
+						switch outcome {
+						case "unavailable":
+							w.WriteHeader(503)
+							return
+						case "conflict":
+							fmt.Fprint(w, `{"methodResponses":[["error",{"type":"stateMismatch"},"mcms"]]}`)
+							return
+						case "invalid":
+							fmt.Fprint(w, `{"methodResponses":[["x:Account/set",{"notUpdated":{"acct":{"type":"invalidProperties"}}},"mcms"]]}`)
+							return
+						}
+					}
+					changed.Store(true)
+					fmt.Fprint(w, `{"methodResponses":[["x:Account/set",{"updated":{"acct":null}},"mcms"]]}`)
+				case user != address || password != wantPassword:
+					w.WriteHeader(401)
+				case r.Method == "GET":
+					fmt.Fprint(w, `{"apiUrl":"/api","downloadUrl":"/{accountId}/{blobId}","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct"}}`)
+				default:
+					if holdLogin.Swap(false) {
+						close(authed)
+						select {
+						case <-respond:
+						case <-ctx.Done():
+							return
+						}
+					}
+					fmt.Fprint(w, `{"methodResponses":[["Email/get",{"accountId":"acct","state":"s1"},"mcms"]]}`)
+				}
+			}))
+			defer srv.Close()
+			defer cancel()
+			old := http.DefaultTransport
+			http.DefaultTransport = srv.Client().Transport
+			defer func() { http.DefaultTransport = old }()
+			core, err := domaincore.New(srv.URL, "manager", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, err := domain.NewDirectory(ctx, pool, core, "mx.example.test", "", "", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := API{Directory: dir, Auth: auth.New(pool), JMAPURL: srv.URL, loginSlots: make(chan struct{}, 1)}
+			if err := api.Auth.Migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('d','example.test',true,'[]'); INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES('box@example.test','d','acct')`); err != nil {
+				t.Fatal(err)
+			}
+			client, err := stalwart.New(srv.URL, address, "old-password")
+			if err != nil {
+				t.Fatal(err)
+			}
+			api.Clients = map[string]clientEntry{address: {client: client}}
+			if outcome == "memory" {
+				api.Auth = nil
+				api.sessions = make(map[[32]byte]session)
+			}
+			allow := func(d string) bool { return d == "example.test" }
+			change := func() error { return dir.ResetMailboxPasswordScoped(ctx, address, "new-password", allow) }
+			if outcome == "missing state" {
+				if err := change(); !errors.Is(err, domaincore.ErrIncompleteSnapshot) {
+					t.Fatal(err)
+				}
+				if _, err := dir.UpdateMailboxAliasesScoped(ctx, address, nil, allow); !errors.Is(err, domaincore.ErrIncompleteSnapshot) {
+					t.Fatal(err)
+				}
+				if attempts.Load() != 0 {
+					t.Fatal("mutation sent without state")
+				}
+				return
+			}
+			login := func(password string) *httptest.ResponseRecorder {
+				r := httptest.NewRequestWithContext(ctx, "POST", "/api/v1/login", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":%q}`, address, password)))
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				api.login(w, r)
+				return w
+			}
+			prior := login("old-password")
+			if prior.Code != 200 {
+				t.Fatal(prior.Body.String())
+			}
+			next := httptest.NewRequestWithContext(ctx, "GET", "/api/v1/mailboxes", nil)
+			cookie := prior.Result().Cookies()[0]
+			next.AddCookie(cookie)
+			active, ok := api.currentSession(next)
+			if !ok {
+				t.Fatal("initial session missing")
+			}
+			holdLogin.Store(true)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- login("old-password") }()
+			select {
+			case <-authed:
+			case w := <-done:
+				t.Fatal(w.Body.String())
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			reset := make(chan error, 1)
+			go func() { reset <- change() }()
+			select {
+			case <-started:
+			case err := <-reset:
+				t.Fatal(err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			blocked := func() {
+				t.Helper()
+				w := login("old-password")
+				if w.Code != 401 || !strings.Contains(w.Body.String(), auth.ErrResetPending.Error()) || len(w.Result().Cookies()) != 0 {
+					t.Fatal(w.Code, w.Body.String())
+				}
+			}
+			blocked()
+			if api.Auth != nil {
+				candidate := active.identity
+				candidate.CredVersion++
+				candidate.TokenHash = auth.TokenHash("during")
+				if err := api.Auth.CreateSession(ctx, candidate); !errors.Is(err, auth.ErrResetPending) {
+					t.Fatal(err)
+				}
+				// Simulate an otherwise current session to isolate the pending check.
+				if _, err := pool.Exec(ctx, `UPDATE mcms_session SET cred_version=cred_version+1`); err != nil {
+					t.Fatal(err)
+				}
+				for _, read := range []func(context.Context, string) (auth.SessionRecord, error){api.Auth.LoadSession, api.Auth.CheckSession} {
+					if _, err := read(ctx, cookie.Value); !errors.Is(err, pgx.ErrNoRows) {
+						t.Fatal(err)
+					}
+				}
+				if _, err := pool.Exec(ctx, `UPDATE mcms_session SET cred_version=cred_version-1`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if outcome == "post-bump failure" {
+				if _, err := pool.Exec(ctx, `ALTER TABLE mcms_managed_mailbox ADD CONSTRAINT stay_pending CHECK(cred_reset_pending)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(commit)
+			err = <-reset
+			close(respond)
+			if w := <-done; w.Code != 401 || len(w.Result().Cookies()) != 0 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			if _, ok := api.currentSession(next); ok {
+				t.Fatal("old password session survived reset")
+			}
+			password := "new-password"
+			switch outcome {
+			case "post-bump failure", "unavailable":
+				if err == nil || outcome == "post-bump failure" && !errors.Is(err, domain.ErrPartialMutation) {
+					t.Fatal(err)
+				}
+				blocked()
+				if outcome == "unavailable" {
+					if err := change(); !errors.Is(err, domaincore.ErrConflict) {
+						t.Fatal(err)
+					}
+					blocked()
+				}
+				if outcome == "post-bump failure" {
+					if _, err := pool.Exec(ctx, `ALTER TABLE mcms_managed_mailbox DROP CONSTRAINT stay_pending`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := change(); err != nil {
+					t.Fatal(err)
+				}
+			case "conflict", "invalid":
+				want := domaincore.ErrConflict
+				if outcome == "invalid" {
+					want = domaincore.ErrInvalidRequest
+				}
+				if !errors.Is(err, want) {
+					t.Fatal(err)
+				}
+				password = "old-password"
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w := login(password); w.Code != 200 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		})
+	}
+}
 
 func TestStaticAccountReplacement(t *testing.T) {
 	pool := openAPITestDB(t)
@@ -206,6 +453,112 @@ func TestBulkContinuesDuringStaticProbe(t *testing.T) {
 	}
 }
 
+func quarantineRequest(handler http.HandlerFunc, body string) *httptest.ResponseRecorder {
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	r := httptest.NewRequest(method, "/?limit=80", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	active := sessionFromRecord(auth.SessionRecord{Role: auth.SuperAdmin, AuthSource: auth.DBUser, UserID: "operator"})
+	r = r.WithContext(context.WithValue(r.Context(), adminSessionKey{}, active))
+	w := httptest.NewRecorder()
+	handler(w, r)
+	return w
+}
+
+func TestRecreatedMailboxUIDFence(t *testing.T) {
+	pool := openAPITestDB(t)
+	ctx := t.Context()
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.example.test", "", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Directory: dir, Store: inbox.New(pool), Ops: ops.New(pool)}
+	if err := api.Store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Ops.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const address = "box@example.test"
+	if _, err := api.Ops.CreateRule(ctx, ops.RuleInput{Name: "read", MailboxFilter: address, Action: "mark_read"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('d','example.test',true,'[]')`); err != nil {
+		t.Fatal(err)
+	}
+	create := func(id string) string {
+		t.Helper()
+		var uid string
+		if err := pool.QueryRow(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES($1,'d',$2) RETURNING mailbox_uid`, address, id).Scan(&uid); err != nil {
+			t.Fatal(err)
+		}
+		return uid
+	}
+	prior := create("old")
+	if _, err := pool.Exec(ctx, `DELETE FROM mcms_managed_mailbox WHERE address=$1`, address); err != nil {
+		t.Fatal(err)
+	}
+	uid := create("new")
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) VALUES('box@example.test');
+	INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
+	SELECT 'box@example.test',i::text,'','','',now(),'',false,false,false,ARRAY['junk'],'','',1 FROM generate_series(1,51) i`); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("contacted replacement mailbox") }))
+	defer srv.Close()
+	old := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+	c, err := stalwart.New(srv.URL, address, "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second instance may replace the owner before our client registry updates.
+	c.PinAccount("old", prior)
+	api.Clients = map[string]clientEntry{address: {client: c, uid: prior, accountID: "old"}}
+	api.ApplyInboundRules(ctx, inbox.NewMessageEvent{Item: inbox.Item{MailboxID: address, MailboxUID: prior, ID: "1"}})
+	c.PinAccount("new", uid)
+	api.Clients = map[string]clientEntry{address: {client: c, uid: uid, accountID: "new"}}
+	for _, stale := range []string{prior, ""} {
+		api.ApplyInboundRules(ctx, inbox.NewMessageEvent{Item: inbox.Item{MailboxID: address, MailboxUID: stale, ID: "1"}})
+		for _, handler := range []http.HandlerFunc{api.adminQuarantineRelease, api.adminQuarantineDelete} {
+			w := quarantineRequest(handler, fmt.Sprintf(`{"items":[{"mailboxId":%q,"mailboxUid":%q,"emailId":"1"}]}`, address, stale))
+			var result struct {
+				Skipped, Failed, Released, Deleted int
+				FailedItems                        []quarantineFailure
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Skipped != 1 || result.Failed+result.Released+result.Deleted != 0 || len(result.FailedItems) != 1 || result.FailedItems[0].EmailID != "1" || result.FailedItems[0].Reason == "" {
+				t.Fatal(w.Code, w.Body.String())
+			}
+		}
+		if err := api.Store.DeleteMessageForUID(ctx, address, stale, "1"); !errors.Is(err, inbox.ErrMailboxChanged) {
+			t.Fatal(err)
+		}
+	}
+	w := quarantineRequest(api.adminListQuarantine, "")
+	var page struct {
+		Items   []inbox.Item
+		HasMore bool
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Items) != 50 || !page.HasMore {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	for _, item := range page.Items {
+		if item.MailboxUID != uid {
+			t.Fatal(item)
+		}
+	}
+	if err := api.Store.DeleteMessageForUID(ctx, address, uid, "1"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_inbox_message`).Scan(&count); err != nil || count != 50 {
+		t.Fatal(count, err)
+	}
+}
+
 func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 	var folderCalls, reads int
 	var quarantined atomic.Bool
@@ -249,15 +602,10 @@ func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := API{}
-	api.AddStaticClient("box@example.test", client)
+	api := API{Clients: map[string]clientEntry{"box@example.test": {client: client, uid: "static:box@example.test"}}, Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: "box@example.test"}}}}
 	for _, handler := range []http.HandlerFunc{api.adminQuarantineDelete, api.adminQuarantineRelease} {
-		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"items":[{"mailboxId":"box@example.test","id":"normal"},{"mailboxId":"box@example.test","id":"normal"}]}`))
-		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(context.WithValue(req.Context(), adminSessionKey{}, session{user: receiveconfig.User{Admin: true}}))
-		w := httptest.NewRecorder()
-		handler(w, req)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `:0`) {
+		w := quarantineRequest(handler, `{"items":[{"mailboxId":"box@example.test","mailboxUid":"static:box@example.test","emailId":"normal"},{"mailboxId":"box@example.test","mailboxUid":"static:box@example.test","emailId":"normal"}]}`)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"skipped":2`) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
@@ -267,11 +615,7 @@ func TestQuarantineSkipsOrdinaryMessages(t *testing.T) {
 	t.Run("index cleanup pending", func(t *testing.T) {
 		api.Store = inbox.New(openAPITestDB(t)) // Unmigrated index simulates a local failure after Email/set.
 		quarantined.Store(true)
-		req := httptest.NewRequest("POST", "/", strings.NewReader(`{"items":[{"mailboxId":"box@example.test","id":"junk"}]}`))
-		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(context.WithValue(req.Context(), adminSessionKey{}, session{user: receiveconfig.User{Admin: true}}))
-		w := httptest.NewRecorder()
-		api.adminQuarantineDelete(w, req)
+		w := quarantineRequest(api.adminQuarantineDelete, `{"items":[{"mailboxId":"box@example.test","mailboxUid":"static:box@example.test","emailId":"junk"}]}`)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), `"indexPending":1`) || !strings.Contains(w.Body.String(), `"deleted":1`) {
 			t.Fatal(w.Code, w.Body.String())
 		}

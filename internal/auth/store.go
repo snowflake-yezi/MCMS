@@ -46,6 +46,7 @@ const (
 )
 
 var ErrCredentials = errors.New("账号或密码错误")
+var ErrResetPending = errors.New("邮箱密码正在重置或状态未确认，请重新重置密码后再登录")
 var ErrInput = errors.New("账号、角色、密码或授权范围无效")
 var usernamePattern = regexp.MustCompile(`^[a-z0-9._-]{2,64}$`)
 
@@ -351,19 +352,25 @@ func (s *Store) CreateSession(ctx context.Context, r SessionRecord) error {
 			var inserted string
 			return tx.QueryRow(ctx, `INSERT INTO mcms_session(token_hash,auth_source,user_id,username,role,token_version,mailbox_bindings,expires_at) SELECT $1,'db_user',id,username,role,token_version,$4,$5 FROM mcms_user WHERE id=$2 AND enabled AND token_version=$3 FOR SHARE RETURNING user_id`, r.TokenHash, r.UserID, r.TokenVersion, r.MailboxBindings, r.ExpiresAt).Scan(&inserted)
 		}
-		if r.AuthSource == Mailbox && r.CredVersion > 0 {
+		if r.AuthSource == Mailbox {
 			var uid string
-			if e := tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1 AND mailbox_uid=$2 AND cred_version=$3 FOR SHARE`, r.Username, r.MailboxBindings[r.Username], r.CredVersion).Scan(&uid); e != nil {
-				return e
+			var version int64
+			var pending bool
+			err := tx.QueryRow(ctx, `SELECT mailbox_uid, cred_version, cred_reset_pending FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, r.Username).Scan(&uid, &version, &pending)
+			if errors.Is(err, pgx.ErrNoRows) && r.CredVersion == 0 {
+				err = tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1 FOR SHARE`, r.Username).Scan(&uid)
+				if errors.Is(err, pgx.ErrNoRows) {
+					uid, err = "static:"+r.Username, nil
+				}
 			}
-		}
-		if r.AuthSource == Mailbox && r.CredVersion == 0 {
-			var uid string
-			err := tx.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1 FOR SHARE`, r.Username).Scan(&uid)
-			if errors.Is(err, pgx.ErrNoRows) {
-				uid = "static:" + r.Username
-			} else if err != nil {
+			if err != nil {
 				return err
+			}
+			if pending {
+				return ErrResetPending
+			}
+			if version != r.CredVersion {
+				return pgx.ErrNoRows
 			}
 			if uid != r.MailboxBindings[r.Username] {
 				return ErrCredentials
@@ -390,7 +397,9 @@ func (s *Store) readSession(ctx context.Context, raw string, refresh bool) (r Se
  s.cred_version,s.expires_at,s.last_seen_at < now()-interval '15 minutes'
  FROM mcms_session s LEFT JOIN mcms_user u ON s.auth_source='db_user' AND u.id=s.user_id AND u.enabled AND u.token_version=s.token_version
  LEFT JOIN mcms_managed_mailbox m ON s.auth_source='mailbox' AND m.address=s.username
- WHERE (s.auth_source='db_user' OR NOT EXISTS(SELECT FROM jsonb_each_text(s.mailbox_bindings) b LEFT JOIN mcms_managed_mailbox mb ON mb.address=b.key LEFT JOIN mcms_static_mailbox st ON st.address=b.key WHERE b.value IS DISTINCT FROM coalesce(mb.mailbox_uid,st.mailbox_uid,'static:'||b.key))) AND (s.auth_source<>'mailbox' OR coalesce(m.cred_version,0)=s.cred_version AND (m.address IS NULL OR m.mailbox_uid=s.mailbox_bindings->>s.username)) AND s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND (s.auth_source<>'db_user' OR u.id IS NOT NULL)`, r.TokenHash).Scan(&r.AuthSource, &r.UserID, &r.Username, &r.DisplayName, &r.Role, &r.TokenVersion, &r.DomainGrants, &r.MailboxBindings, &r.CredVersion, &r.ExpiresAt, &r.Refreshed)
+ WHERE (s.auth_source='db_user' OR NOT EXISTS(SELECT FROM jsonb_each_text(s.mailbox_bindings) b LEFT JOIN mcms_managed_mailbox mb ON mb.address=b.key LEFT JOIN mcms_static_mailbox st ON st.address=b.key WHERE b.value IS DISTINCT FROM coalesce(mb.mailbox_uid,st.mailbox_uid,'static:'||b.key)))
+ AND (s.auth_source<>'mailbox' OR coalesce(m.cred_version,0)=s.cred_version AND (m.address IS NULL OR NOT m.cred_reset_pending AND m.mailbox_uid=s.mailbox_bindings->>s.username))
+ AND s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now() AND (s.auth_source<>'db_user' OR u.id IS NOT NULL)`, r.TokenHash).Scan(&r.AuthSource, &r.UserID, &r.Username, &r.DisplayName, &r.Role, &r.TokenVersion, &r.DomainGrants, &r.MailboxBindings, &r.CredVersion, &r.ExpiresAt, &r.Refreshed)
 	if !refresh {
 		r.Refreshed = false
 	}

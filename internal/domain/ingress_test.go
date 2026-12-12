@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -210,6 +211,82 @@ func TestRestartRepairsEnvMXAndCachesLatestRead(t *testing.T) {
 	}
 }
 
+func TestReconcileRejectsDuplicateIdentities(t *testing.T) {
+	for _, duplicate := range []string{"domain", "account", "address"} {
+		t.Run(duplicate, func(t *testing.T) {
+			pool := ingressPool(t)
+			ctx := t.Context()
+			// The two domains have separate queries, each valid in isolation.
+			var currentDomain string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ MethodCalls [][3]json.RawMessage }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				call := req.MethodCalls[0]
+				var args struct {
+					IDs    []string
+					Filter struct{ DomainID string }
+				}
+				if err := json.Unmarshal(call[1], &args); err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				var out any
+				switch string(call[0]) {
+				case `"x:Domain/query"`:
+					out = map[string]any{"ids": []string{"a", "b"}, "total": 2}
+				case `"x:Domain/get"`:
+					var domains []map[string]string
+					for _, id := range args.IDs {
+						name := id + ".test"
+						if duplicate == "domain" {
+							name = "a.test"
+						}
+						domains = append(domains, map[string]string{"id": id, "name": name})
+					}
+					out = map[string]any{"list": domains}
+				case `"x:DkimSignature/query"`:
+					out = map[string]any{"ids": []string{}, "total": 0}
+				case `"x:Account/query"`:
+					currentDomain = args.Filter.DomainID
+					id := "acct-" + currentDomain
+					if duplicate == "account" {
+						id = "shared"
+					}
+					out = map[string]any{"ids": []string{id}, "total": 1}
+				case `"x:Account/get"`:
+					address := "box@" + currentDomain + ".test"
+					if duplicate == "address" {
+						address = "box@a.test"
+					}
+					out = map[string]any{"list": []map[string]string{{"id": args.IDs[0], "@type": "User", "domainId": currentDomain, "emailAddress": address}}}
+				default:
+					t.Errorf("unexpected call %s", call[0])
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"methodResponses": [][]any{{call[0], out, "mcms"}}})
+			}))
+			defer srv.Close()
+			core, err := domaincore.New(srv.URL, "test", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dir.Reconcile(ctx); !errors.Is(err, domaincore.ErrIncompleteSnapshot) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestReconcilePreservesConcurrentDomainWrites(t *testing.T) {
 	pool := ingressPool(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -224,10 +301,11 @@ func TestReconcilePreservesConcurrentDomainWrites(t *testing.T) {
 		}
 		var method string
 		json.Unmarshal(in.MethodCalls[0][0], &method)
-		result := map[string]any{"ids": []string{}}
+		result := map[string]any{"ids": []string{}, "total": 0}
 		switch method {
 		case "x:Domain/query":
 			result["ids"] = []string{"existing"}
+			result["total"] = 1
 		case "x:Domain/get":
 			result = map[string]any{"list": []any{map[string]string{"id": "existing", "name": "existing.test"}}}
 		case "x:Account/query":
@@ -273,7 +351,7 @@ func TestReconcilePreservesConcurrentDomainWrites(t *testing.T) {
 		}
 	}
 	close(resume)
-	if err := <-done; err != nil {
+	if err := <-done; !errors.Is(err, ErrChanged) {
 		t.Fatal(err)
 	}
 	entries, _, err := writer.OverviewSnapshot(ctx)

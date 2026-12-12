@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,181 @@ import (
 	"testing"
 	"time"
 )
+
+func TestIncompleteSnapshot(t *testing.T) {
+	for _, tc := range []struct{ name, query, get string }{
+		{"missing ids", `{}`, ``},
+		{"negative total", `{"ids":[],"total":-1}`, ``},
+		{"overflow total", `{"ids":["a"],"total":0}`, ``},
+		{"duplicate query", `{"ids":["a","a"],"total":2}`, ``},
+		{"omitted", `{"ids":["a","b"],"total":2}`, `{"list":[{"id":"a"}]}`},
+		{"notFound", `{"ids":["a"],"total":1}`, `{"list":[],"notFound":["a"]}`},
+		{"unexpected", `{"ids":["a"],"total":1}`, `{"list":[{"id":"b"}]}`},
+		{"duplicate get", `{"ids":["a","b"],"total":2}`, `{"list":[{"id":"a"},{"id":"a"}]}`},
+		{"empty address", `{"ids":["a"],"total":1}`, `{"list":[{"id":"a","@type":"User","domainId":"d"}]}`},
+		{"duplicate address", `{"ids":["a","b"],"total":2}`, `{"list":[{"id":"a","@type":"User","domainId":"d","emailAddress":"A@test.org"},{"id":"b","@type":"User","domainId":"d","emailAddress":"a@test.org"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := snapshotClient(t, func(method string, _ json.RawMessage) any {
+				if strings.HasSuffix(method, "/query") {
+					return json.RawMessage(tc.query)
+				}
+				return json.RawMessage(tc.get)
+			})
+			if _, err := c.ListAccounts(t.Context(), "d"); !errors.Is(err, ErrIncompleteSnapshot) {
+				t.Fatal(err)
+			}
+			if tc.name == "notFound" {
+				if _, err := c.Get(t.Context(), "a"); err != ErrNotFound {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestCappedAccountPages(t *testing.T) {
+	for _, mode := range []string{"no metadata", "total", "limit", "premature empty"} {
+		t.Run(mode, func(t *testing.T) {
+			ids := []string{"a", "b", "c", "d", "e"}
+			c := snapshotClient(t, func(method string, args json.RawMessage) any {
+				var req struct {
+					Position, Limit int
+					CalculateTotal  bool
+					IDs             []string
+				}
+				if err := json.Unmarshal(args, &req); err != nil {
+					t.Error(err)
+				}
+				if method == "x:Account/get" {
+					var rows []map[string]string
+					for _, id := range req.IDs {
+						rows = append(rows, map[string]string{"id": id, "@type": "User", "domainId": "d", "emailAddress": id + "@example.org"})
+					}
+					return map[string]any{"list": rows}
+				}
+				if req.Limit != 128 || !req.CalculateTotal || req.Position == len(ids) && mode != "no metadata" {
+					t.Errorf("unexpected query: %s", args)
+				}
+				page := ids[req.Position:min(len(ids), req.Position+2)]
+				out := map[string]any{"ids": page, "position": req.Position}
+				switch mode {
+				case "limit":
+					out["limit"] = 2
+				case "total", "premature empty":
+					out["total"] = len(ids)
+					if mode == "premature empty" && req.Position == 2 {
+						out["ids"] = []string{}
+					}
+				}
+				return out
+			})
+			accounts, err := c.ListAccounts(t.Context(), "d")
+			if mode == "premature empty" {
+				if !errors.Is(err, ErrIncompleteSnapshot) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || len(accounts) != len(ids) {
+				t.Fatal(accounts, err)
+			}
+			for i, acct := range accounts {
+				if acct.ID != ids[i] {
+					t.Fatal(accounts)
+				}
+			}
+		})
+	}
+}
+
+func TestConditionalWritesRequireState(t *testing.T) {
+	c := snapshotClient(t, func(method string, args json.RawMessage) any {
+		t.Errorf("unexpected %s without state", method)
+		return nil
+	})
+	for _, err := range []error{
+		c.ResetMailboxPasswordIfInState(t.Context(), "a", "", "new-password"),
+		c.SetMailboxAliasesIfInState(t.Context(), "a", "", nil),
+	} {
+		if !errors.Is(err, ErrIncompleteSnapshot) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSnapshotPagination(t *testing.T) {
+	for _, mode := range []string{"queryState", "duplicate", "state", "stable"} {
+		t.Run(mode, func(t *testing.T) {
+			c := snapshotClient(t, func(method string, args json.RawMessage) any {
+				var req struct {
+					Position int
+					IDs      []string
+				}
+				if err := json.Unmarshal(args, &req); err != nil {
+					t.Error(err)
+				}
+				if method == "x:Domain/query" {
+					ids := []string{}
+					state := "q1"
+					if req.Position == 0 {
+						for i := range 128 {
+							ids = append(ids, fmt.Sprint(i))
+						}
+					} else if mode == "queryState" {
+						state = "q2"
+					} else if mode == "duplicate" {
+						ids = append(ids, "0")
+					}
+					return map[string]any{"ids": ids, "position": req.Position, "queryState": state}
+				}
+				state := "s1"
+				if mode == "state" && req.IDs[0] != "0" {
+					state = "s2"
+				}
+				var rows []wireID
+				for _, id := range req.IDs {
+					rows = append(rows, wireID{ID: id})
+				}
+				return map[string]any{"list": rows, "state": state}
+			})
+			rows, err := c.List(t.Context())
+			if mode == "stable" {
+				if err != nil || len(rows) != 128 {
+					t.Fatal(len(rows), err)
+				}
+			} else if !errors.Is(err, ErrIncompleteSnapshot) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func snapshotClient(t *testing.T, reply func(string, json.RawMessage) any) *Client {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var method string
+		call := req.MethodCalls[0]
+		if err := json.Unmarshal(call[0], &method); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"methodResponses": [][3]any{{method, reply(method, call[1]), "mcms"}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(s.Close)
+	c, err := New(s.URL, "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
 func TestStalwartTXTFragments(t *testing.T) {
 	zone := "example.test. IN MX 10 mx.example.test.\nkey._domainkey.example.test. IN TXT (\n  \"v=DKIM1; p=first\"\n  \"second\"\n)\n"
@@ -172,7 +348,7 @@ func TestDeleteDomainDestroysLinkedDKIM(t *testing.T) {
 		var resp any
 		switch method {
 		case "x:DkimSignature/query":
-			resp = map[string]any{"ids": []string{"dkim-1", "dkim-2"}, "position": 0}
+			resp = map[string]any{"ids": []string{"dkim-1", "dkim-2"}, "position": 0, "total": 2}
 		case "x:DkimSignature/set":
 			var args struct {
 				Destroy []string `json:"destroy"`

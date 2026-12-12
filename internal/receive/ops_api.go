@@ -238,7 +238,7 @@ func (api *API) adminTestRules(w http.ResponseWriter, r *http.Request) {
 
 // ApplyInboundRules evaluates enabled rules against newly received mail and executes JMAP actions.
 func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent) {
-	if api.Ops == nil || api.Store == nil {
+	if api.Ops == nil || api.Store == nil || ev.Item.MailboxUID == "" {
 		return
 	}
 	matched, err := api.Ops.MatchRules(ctx, ops.RuleSample{
@@ -250,11 +250,11 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 	if err != nil || len(matched) == 0 {
 		return
 	}
-	client := api.client(ev.Item.MailboxID)
-	if client == nil {
-		return
-	}
 	for _, rule := range matched {
+		client := api.clientForUID(ev.Item.MailboxID, ev.Item.MailboxUID)
+		if client == nil || client.MailboxUID() != ev.Item.MailboxUID || api.Store.VerifyOwner(ctx, ev.Item.MailboxID, ev.Item.MailboxUID) != nil {
+			return
+		}
 		var upd stalwart.Update
 		var role string
 		switch rule.Action {
@@ -280,6 +280,9 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 				continue
 			}
 			upd.FolderID = fid
+			if api.clientForUID(ev.Item.MailboxID, ev.Item.MailboxUID) != client || api.Store.VerifyOwner(ctx, ev.Item.MailboxID, ev.Item.MailboxUID) != nil {
+				return
+			}
 		}
 		if err := client.Update(ctx, ev.Item.ID, upd); err != nil {
 			slog.Warn("rule action failed", "rule", rule.ID, "mailbox", ev.Item.MailboxID, "error", err)
@@ -300,29 +303,47 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 	}
 }
 
+const quarantineLimit = 50
+
+func (api *API) quarantineScope(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
+	active := adminSession(r)
+	scope, status, msg := api.resolveMailboxScope(r, active)
+	if status != 0 {
+		fail(w, status, msg)
+		return mailboxScope{}, false
+	}
+	// Personal grants outside the administrator's domains are not admin grants.
+	scope.ids = slices.DeleteFunc(scope.ids, func(id string) bool {
+		return !active.allowDomain(addressDomain(id))
+	})
+	return scope, true
+}
+
 func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
 	if api.Store == nil {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
-	all := api.adminAddresses(r)
+	scope, ok := api.quarantineScope(w, r)
+	if !ok {
+		return
+	}
 	params := r.URL.Query()
-	ids := all
+	ids := scope.ids
 	if mb := strings.ToLower(strings.TrimSpace(params.Get("mailbox"))); mb != "" {
-		if has(all, mb) {
+		if has(ids, mb) {
 			ids = []string{mb}
 		} else {
 			ids = []string{}
 		}
 	}
-	limit := 50
-	if v := params.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 100 {
-			limit = n
-		}
+	limit, err := strconv.Atoi(params.Get("limit"))
+	if err != nil || limit < 1 || limit > quarantineLimit {
+		limit = quarantineLimit
 	}
 	res, err := api.Store.Search(r.Context(), inbox.Query{
 		MailboxIDs: ids,
+		Owners:     scope.owners,
 		Text:       params.Get("q"),
 		Folder:     "junk",
 		Limit:      limit,
@@ -335,116 +356,146 @@ func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
 }
 
 type quarantineRef struct {
+	MailboxID  string `json:"mailboxId"`
+	MailboxUID string `json:"mailboxUid"`
+	EmailID    string `json:"emailId"`
+}
+
+type quarantineFailure struct {
 	MailboxID string `json:"mailboxId"`
-	ID        string `json:"id"`
+	EmailID   string `json:"emailId"`
+	Reason    string `json:"reason"`
 }
 
 type junkFolders map[*stalwart.Client]string
 
-func (cache junkFolders) messageState(ctx context.Context, client *stalwart.Client, id string) string {
-	if client == nil {
-		return ""
-	}
+func (cache junkFolders) messageState(ctx context.Context, client *stalwart.Client, id string) (string, error) {
 	junk, ok := cache[client]
 	if !ok {
 		folders, err := client.Folders(ctx)
-		if err == nil {
-			for _, folder := range folders {
-				if folder.Role == "junk" {
-					junk = folder.ID
-					break
-				}
+		if err != nil {
+			return "", err
+		}
+		for _, folder := range folders {
+			if folder.Role == "junk" {
+				junk = folder.ID
+				break
 			}
 		}
 		cache[client] = junk
 	}
 	if junk == "" {
-		return ""
+		return "", nil
 	}
 	msgs, _, err := client.Get(ctx, []string{id})
-	if err == nil && len(msgs) == 1 && msgs[0].ID == id && slices.Contains(msgs[0].FolderIDs, junk) {
-		return msgs[0].State
+	if err != nil {
+		return "", err
 	}
-	return ""
+	if len(msgs) != 1 || msgs[0].ID != id || !slices.Contains(msgs[0].FolderIDs, junk) {
+		return "", nil
+	}
+	if msgs[0].State == "" {
+		return "", errors.New("missing message state")
+	}
+	return msgs[0].State, nil
 }
+
 func (api *API) adminQuarantineRelease(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Items []quarantineRef `json:"items"`
-	}
-	if !readJSON(w, r, &body) {
-		return
-	}
-	if len(body.Items) == 0 || len(body.Items) > 50 {
-		fail(w, 400, "请提供 1–50 封待释放邮件")
-		return
-	}
-	released := 0
-	for _, ref := range body.Items {
-		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
-			fail(w, 403, "未授权的邮箱")
-			return
-		}
-	}
-	junk := junkFolders{}
-	for _, ref := range body.Items {
-		client := api.client(ref.MailboxID)
-		state := junk.messageState(r.Context(), client, ref.ID)
-		if state == "" {
-			continue
-		}
-		inboxID, err := client.EnsureFolder(r.Context(), "inbox")
-		if err != nil {
-			continue
-		}
-		if err := client.Update(r.Context(), ref.ID, stalwart.Update{FolderID: inboxID, IfInState: state}); err != nil {
-			continue
-		}
-		_ = api.Store.Refresh(r.Context(), ref.MailboxID, client, ref.ID)
-		released++
-	}
-	api.audit(r, "", "admin", "quarantine.release", "quarantine", strconv.Itoa(released), "从隔离区释放 "+strconv.Itoa(released)+" 封邮件至收件箱", "ok", map[string]any{"requested": len(body.Items), "released": released})
-	answer(w, 200, map[string]int{"released": released})
+	api.mutateQuarantine(w, r, false)
 }
 
 func (api *API) adminQuarantineDelete(w http.ResponseWriter, r *http.Request) {
+	api.mutateQuarantine(w, r, true)
+}
+
+func (api *API) mutateQuarantine(w http.ResponseWriter, r *http.Request, destroy bool) {
 	var body struct {
 		Items []quarantineRef `json:"items"`
 	}
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if len(body.Items) == 0 || len(body.Items) > 50 {
-		fail(w, 400, "请提供 1–50 封待销毁邮件")
+	if len(body.Items) == 0 || len(body.Items) > quarantineLimit {
+		fail(w, 400, "请提供 1–50 封隔离邮件")
 		return
 	}
-	deleted, indexPending := 0, 0
 	for _, ref := range body.Items {
 		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
 			fail(w, 403, "未授权的邮箱")
 			return
 		}
 	}
+	scope, ok := api.quarantineScope(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
 	junk := junkFolders{}
+	failedItems := []quarantineFailure{}
+	skipped, applied, indexPending := 0, 0, 0
 	for _, ref := range body.Items {
-		client := api.client(ref.MailboxID)
-		state := junk.messageState(r.Context(), client, ref.ID)
+		reject := func(reason string) {
+			failedItems = append(failedItems, quarantineFailure{ref.MailboxID, ref.EmailID, reason})
+		}
+		client := api.clientForUID(ref.MailboxID, ref.MailboxUID)
+		if ref.MailboxUID == "" || scope.owners[ref.MailboxID] != ref.MailboxUID || client == nil {
+			skipped++
+			reject("邮箱身份已变更或不可用")
+			continue
+		}
+		if ref.EmailID == "" {
+			skipped++
+			reject("缺少邮件 ID")
+			continue
+		}
+		state, err := junk.messageState(ctx, client, ref.EmailID)
+		if err != nil {
+			reject("读取隔离邮件失败")
+			continue
+		}
 		if state == "" {
+			skipped++
+			reject("邮件不存在或已移出隔离区")
 			continue
 		}
-		if err := client.Destroy(r.Context(), ref.ID, state); err != nil {
+		if destroy {
+			err = client.Destroy(ctx, ref.EmailID, state)
+		} else {
+			var inboxID string
+			inboxID, err = client.EnsureFolder(ctx, "inbox")
+			if err == nil {
+				err = client.Update(ctx, ref.EmailID, stalwart.Update{FolderID: inboxID, IfInState: state})
+			}
+		}
+		if err != nil {
+			reject("邮件内核操作失败")
 			continue
 		}
-		api.promoteMailboxes(ref.MailboxID)
-		api.refreshUsage(ref.MailboxID)
-		if err := api.Store.DeleteMessage(r.Context(), ref.MailboxID, ref.ID); err != nil {
+		applied++
+		if api.Store == nil {
 			indexPending++
-			slog.Warn("quarantine delete index cleanup pending", "mailbox", ref.MailboxID, "error", err)
+			continue
+		}
+		if destroy {
+			api.promoteMailboxes(ref.MailboxID)
+			api.refreshUsage(ref.MailboxID)
+			err = api.Store.DeleteMessageForUID(ctx, ref.MailboxID, ref.MailboxUID, ref.EmailID)
+		} else {
+			err = api.Store.Refresh(ctx, ref.MailboxID, client, ref.EmailID)
+		}
+		if err != nil {
+			indexPending++
+			slog.Warn("quarantine index update pending", "mailbox", ref.MailboxID, "error", err)
 			api.scheduler.PromoteNow(ref.MailboxID)
 		}
-		deleted++
 	}
-	api.audit(r, "", "admin", "quarantine.delete", "quarantine", strconv.Itoa(deleted), "永久销毁隔离区 "+strconv.Itoa(deleted)+" 封邮件", "ok", map[string]any{"requested": len(body.Items), "deleted": deleted, "indexPending": indexPending})
-	answer(w, 200, map[string]int{"deleted": deleted, "indexPending": indexPending})
+	action, key, label := "quarantine.release", "released", "释放"
+	if destroy {
+		action, key, label = "quarantine.delete", "deleted", "永久销毁"
+	}
+	result := map[string]any{key: applied, "skipped": skipped, "failed": len(failedItems) - skipped, "failedItems": failedItems, "indexPending": indexPending}
+	api.audit(r, "", "admin", action, "quarantine", strconv.Itoa(applied), label+"隔离邮件 "+strconv.Itoa(applied)+" 封", "ok", map[string]any{"requested": len(body.Items), key: applied, "skipped": skipped, "failed": len(failedItems) - skipped, "indexPending": indexPending})
+	answer(w, 200, result)
 }
 
 func (api *API) adminListRelays(w http.ResponseWriter, r *http.Request) {

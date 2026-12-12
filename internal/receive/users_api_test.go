@@ -227,7 +227,7 @@ func TestPersistentRolesAndMailboxOwnership(t *testing.T) {
 	request(admin, "PATCH", "/admin/mailboxes/external@forbidden.test/settings", `{"description":"test"}`, 403)
 	request(admin, "POST", "/admin/domains", "{}", 403)
 	request(admin, "DELETE", "/admin/domains/dom_allowed", "", 403)
-	request(admin, "POST", "/admin/quarantine/release", `{"items":[{"mailboxId":"x@forbidden.test","id":"1"}]}`, 403)
+	request(admin, "POST", "/admin/quarantine/release", `{"items":[{"mailboxId":"x@forbidden.test","mailboxUid":"other","emailId":"1"}]}`, 403)
 	makeBox := func() {
 		request(admin, "POST", "/admin/domains/dom_allowed/mailboxes", `{"localPart":"team","password":"mailbox-password"}`, 201)
 	}

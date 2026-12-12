@@ -3,6 +3,8 @@ package ops
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/smtp"
@@ -23,24 +25,26 @@ type DNSBLResult struct {
 }
 
 type TLSProbeResult struct {
-	Service       string    `json:"service"`
-	Target        string    `json:"target"`
-	Status        string    `json:"status"` // "ok" | "warning" | "error"
-	TLSVersion    string    `json:"tlsVersion"`
-	Subject       string    `json:"subject"`
-	Issuer        string    `json:"issuer"`
-	SANs          []string  `json:"sans"`
-	NotAfter      time.Time `json:"notAfter,omitempty"`
-	DaysRemaining int       `json:"daysRemaining"`
-	LatencyMs     int64     `json:"latencyMs"`
-	Detail        string    `json:"detail"`
+	Service         string    `json:"service"`
+	Target          string    `json:"target"`
+	Status          string    `json:"status"` // "ok" | "warn" | "error"
+	ChainTrusted    bool      `json:"chainTrusted"`
+	HostnameMatches bool      `json:"hostnameMatches"`
+	TLSVersion      string    `json:"tlsVersion"`
+	Subject         string    `json:"subject"`
+	Issuer          string    `json:"issuer"`
+	SANs            []string  `json:"sans"`
+	NotAfter        time.Time `json:"notAfter,omitempty"`
+	DaysRemaining   int       `json:"daysRemaining"`
+	LatencyMs       int64     `json:"latencyMs"`
+	Detail          string    `json:"detail"`
 }
 
 type PortProbeResult struct {
 	Name      string `json:"name"`
 	Host      string `json:"host"`
 	Port      int    `json:"port"`
-	Scope     string `json:"scope"` // "internal" | "external"
+	Scope     string `json:"scope"`  // "internal" | "external"
 	Status    string `json:"status"` // "open" | "closed"
 	LatencyMs int64  `json:"latencyMs"`
 	Detail    string `json:"detail"`
@@ -221,7 +225,7 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 		wg.Add(1)
 		go func(i int, t tlsTarget) {
 			defer wg.Done()
-			report.TLSChecks[i] = probeTLS(ctx, t.service, t.host, t.port, t.sni, t.starttls)
+			report.TLSChecks[i] = probeTLS(ctx, t.service, t.host, t.port, t.sni, t.starttls, nil)
 		}(idx, target)
 	}
 
@@ -290,7 +294,7 @@ func errorAsDNS(err error, target **net.DNSError) bool {
 	return false
 }
 
-func probeTLS(ctx context.Context, service, host string, port int, sni string, useStartTLS bool) TLSProbeResult {
+func probeTLS(ctx context.Context, service, host string, port int, sni string, useStartTLS bool, roots *x509.CertPool) TLSProbeResult {
 	start := time.Now()
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	res := TLSProbeResult{
@@ -299,7 +303,33 @@ func probeTLS(ctx context.Context, service, host string, port int, sni string, u
 		SANs:    []string{},
 	}
 	dialer := &net.Dialer{Timeout: 3500 * time.Millisecond}
-	cfg := &tls.Config{ServerName: sni, InsecureSkipVerify: true}
+	cfg := &tls.Config{ServerName: sni, RootCAs: roots}
+	// A failed handshake still exposes the peer's certificates for diagnosis.
+	failed := func(err error, detail string) TLSProbeResult {
+		res.LatencyMs = time.Since(start).Milliseconds()
+		res.Status, res.Detail = "error", detail
+		var invalid *tls.CertificateVerificationError
+		if errors.As(err, &invalid) && len(invalid.UnverifiedCertificates) > 0 {
+			certs := invalid.UnverifiedCertificates
+			res.describeCertificate(certs[0], sni)
+			intermediates := x509.NewCertPool()
+			for _, cert := range certs[1:] {
+				intermediates.AddCert(cert)
+			}
+			// Check trust independently: a name mismatch can mask a bad chain.
+			_, chainErr := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates})
+			res.ChainTrusted = chainErr == nil
+			switch {
+			case !time.Now().Before(res.NotAfter):
+				res.Detail = "证书已过期"
+			case !res.HostnameMatches:
+				res.Detail = "证书与目标主机名不匹配"
+			default:
+				res.Detail = "证书链不受信任或无效"
+			}
+		}
+		return res
+	}
 
 	var state tls.ConnectionState
 	if useStartTLS {
@@ -319,12 +349,9 @@ func probeTLS(ctx context.Context, service, host string, port int, sni string, u
 			res.Detail = "SMTP 握手失败"
 			return res
 		}
-		defer c.Quit()
+		defer c.Close()
 		if err := c.StartTLS(cfg); err != nil {
-			res.Status = "error"
-			res.LatencyMs = time.Since(start).Milliseconds()
-			res.Detail = "STARTTLS 升级失败: " + err.Error()
-			return res
+			return failed(err, "STARTTLS 升级失败")
 		}
 		var ok bool
 		state, ok = c.TLSConnectionState()
@@ -335,15 +362,13 @@ func probeTLS(ctx context.Context, service, host string, port int, sni string, u
 			return res
 		}
 	} else {
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, cfg)
+		d := tls.Dialer{NetDialer: dialer, Config: cfg}
+		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			res.Status = "error"
-			res.LatencyMs = time.Since(start).Milliseconds()
-			res.Detail = "TLS 连接失败或端口未开放"
-			return res
+			return failed(err, "TLS 连接失败或端口未开放")
 		}
 		defer conn.Close()
-		state = conn.ConnectionState()
+		state = conn.(*tls.Conn).ConnectionState()
 	}
 
 	res.LatencyMs = time.Since(start).Milliseconds()
@@ -353,29 +378,33 @@ func probeTLS(ctx context.Context, service, host string, port int, sni string, u
 		res.Detail = "对端未返回证书"
 		return res
 	}
-	leaf := state.PeerCertificates[0]
+	res.describeCertificate(state.PeerCertificates[0], sni)
+	res.ChainTrusted = len(state.VerifiedChains) > 0
+	remaining := time.Until(res.NotAfter)
+	switch {
+	case !res.ChainTrusted || !res.HostnameMatches || remaining <= 0:
+		res.Status, res.Detail = "error", "证书验证失败"
+	case remaining <= 14*24*time.Hour:
+		res.Status = "warn"
+		res.Detail = fmt.Sprintf("证书即将到期（剩余 %d 天）", res.DaysRemaining)
+	default:
+		res.Status = "ok"
+		res.Detail = fmt.Sprintf("%s 有效，剩余 %d 天", res.TLSVersion, res.DaysRemaining)
+	}
+	return res
+}
+
+func (res *TLSProbeResult) describeCertificate(leaf *x509.Certificate, host string) {
+	res.HostnameMatches = leaf.VerifyHostname(host) == nil
 	res.Subject = leaf.Subject.CommonName
 	res.Issuer = leaf.Issuer.CommonName
 	if res.Issuer == "" && len(leaf.Issuer.Organization) > 0 {
 		res.Issuer = leaf.Issuer.Organization[0]
 	}
-	res.SANs = leaf.DNSNames
-	if res.SANs == nil {
-		res.SANs = []string{}
+	res.SANs = append([]string{}, leaf.DNSNames...)
+	for _, ip := range leaf.IPAddresses {
+		res.SANs = append(res.SANs, ip.String())
 	}
 	res.NotAfter = leaf.NotAfter.UTC()
-	days := int(time.Until(leaf.NotAfter).Hours() / 24)
-	res.DaysRemaining = days
-	switch {
-	case days < 0:
-		res.Status = "error"
-		res.Detail = "证书已过期"
-	case days <= 15:
-		res.Status = "warning"
-		res.Detail = fmt.Sprintf("证书即将到期（剩余 %d 天）", days)
-	default:
-		res.Status = "ok"
-		res.Detail = fmt.Sprintf("%s 有效，剩余 %d 天", res.TLSVersion, days)
-	}
-	return res
+	res.DaysRemaining = int(time.Until(leaf.NotAfter) / (24 * time.Hour))
 }

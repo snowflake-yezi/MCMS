@@ -289,6 +289,9 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	releaseA := make(chan struct{})
 	store.OnNewMessageTx = func(cbCtx context.Context, tx pgx.Tx, events []NewMessageEvent) error {
 		for _, ev := range events {
+			if ev.Item.MailboxUID != "static:"+ev.Item.MailboxID {
+				t.Errorf("wrong outbox UID: %q", ev.Item.MailboxUID)
+			}
 			if _, err := tx.Exec(cbCtx, `INSERT INTO test_outbox VALUES ($1,$2,$3)`, ev.Item.MailboxID, ev.Item.ID, ev.Item.SyncSeq); err != nil {
 				return err
 			}
@@ -314,6 +317,9 @@ func TestCommitOrderedSyncSeqAndTxOutbox(t *testing.T) {
 	}
 	ruleRan := make(chan bool, 1)
 	store.OnNewMessage = func(ruleCtx context.Context, evt NewMessageEvent) {
+		if evt.Item.MailboxUID != "static:"+evt.Item.MailboxID {
+			t.Errorf("wrong rule UID: %q", evt.Item.MailboxUID)
+		}
 		if evt.Item.MailboxID == boxA {
 			_, bounded := ruleCtx.Deadline()
 			ruleRan <- bounded && ruleCtx.Err() == nil && requestCtx.Err() != nil

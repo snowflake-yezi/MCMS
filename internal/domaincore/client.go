@@ -17,6 +17,8 @@ import (
 )
 
 var ErrNotFound = errors.New("Stalwart object not found")
+var ErrInvalidRequest = errors.New("Stalwart rejected request")
+var ErrIncompleteSnapshot = errors.New("Stalwart returned an incomplete or inconsistent snapshot")
 var ErrConflict = errors.New("Stalwart object already exists or was modified")
 var ErrDKIMPending = errors.New("publish the pending DKIM TXT before activation")
 
@@ -129,7 +131,7 @@ func (problem failure) err(method string) error {
 	case "alreadyExists", "primaryKeyViolation", "stateMismatch":
 		return ErrConflict
 	case "invalidProperties", "forbidden", "invalidArguments", "accountReadOnly", "unsupportedFilter", "invalidResultReference":
-		return fmt.Errorf("%s: %s", method, problem.Type)
+		return fmt.Errorf("%w: %s: %s", ErrInvalidRequest, method, problem.Type)
 	default:
 		return fmt.Errorf("%s rejected by Stalwart", method)
 	}
@@ -155,10 +157,17 @@ func (client *Client) create(ctx context.Context, entity string, values map[stri
 }
 
 func (client *Client) update(ctx context.Context, entity, id string, values map[string]any) error {
-	return client.updateIfInState(ctx, entity, id, "", values)
+	return client.sendUpdate(ctx, entity, id, "", values)
 }
 
 func (client *Client) updateIfInState(ctx context.Context, entity, id, ifInState string, values map[string]any) error {
+	if ifInState == "" {
+		return ErrIncompleteSnapshot
+	}
+	return client.sendUpdate(ctx, entity, id, ifInState, values)
+}
+
+func (client *Client) sendUpdate(ctx context.Context, entity, id, ifInState string, values map[string]any) error {
 	method := "x:" + entity + "/set"
 	var out struct {
 		Updated    map[string]json.RawMessage
@@ -208,49 +217,115 @@ func (client *Client) destroyMany(ctx context.Context, entity string, ids []stri
 
 func (client *Client) query(ctx context.Context, entity string, filter map[string]string) ([]string, error) {
 	var ids []string
+	var state string
+	var total *int
+	seen := map[string]bool{}
 	for {
-		args := map[string]any{"position": len(ids), "limit": 128}
+		args := map[string]any{"position": len(ids), "limit": 128, "calculateTotal": true}
 		if len(filter) > 0 {
 			args["filter"] = filter
 		}
 		var result struct {
-			IDs      []string
-			Position int
+			IDs        []string
+			Position   int
+			QueryState string
+			Total      *int
+			Limit      *int
 		}
 		if err := client.call(ctx, "x:"+entity+"/query", args, &result); err != nil {
 			return nil, err
 		}
-		if result.Position != len(ids) {
-			return nil, errors.New("unstable Stalwart query position")
+		if result.IDs == nil || result.Position != len(ids) || len(ids) > 0 && state != result.QueryState {
+			return nil, ErrIncompleteSnapshot
+		}
+		state = result.QueryState
+		if result.Total != nil {
+			if *result.Total < 0 || total != nil && *total != *result.Total {
+				return nil, ErrIncompleteSnapshot
+			}
+			total = result.Total
+		}
+		for _, id := range result.IDs {
+			if strings.TrimSpace(id) == "" || seen[id] {
+				return nil, ErrIncompleteSnapshot
+			}
+			seen[id] = true
 		}
 		ids = append(ids, result.IDs...)
-		if len(result.IDs) < 128 {
+		// The server may silently cap pages below the requested limit.
+		switch {
+		case total != nil:
+			if len(ids) == *total {
+				return ids, nil
+			}
+			if len(ids) > *total || len(result.IDs) == 0 {
+				return nil, ErrIncompleteSnapshot
+			}
+		case len(result.IDs) == 0 || result.Limit != nil && len(result.IDs) < *result.Limit:
 			return ids, nil
 		}
 	}
 }
 
-func getMany[T any](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, error) {
+type wireID struct {
+	ID string `json:"id"`
+}
+
+func (w wireID) objectID() string { return w.ID }
+
+type identified interface{ objectID() string }
+
+type getResponse[T any] struct {
+	List     []T
+	NotFound []string
+	State    string
+}
+
+// Only an explicit point lookup may interpret a missing ID as a deletion.
+func getOne[T identified](ctx context.Context, client *Client, entity, id string, properties []string) (T, error) {
+	var zero T
+	var out getResponse[T]
+	if err := client.call(ctx, "x:"+entity+"/get", map[string]any{"ids": []string{id}, "properties": properties}, &out); err != nil {
+		return zero, err
+	}
+	if len(out.List) == 0 && (len(out.NotFound) == 0 || slices.Equal(out.NotFound, []string{id})) {
+		return zero, ErrNotFound
+	}
+	if len(out.NotFound) != 0 || len(out.List) != 1 || out.List[0].objectID() != id {
+		return zero, ErrIncompleteSnapshot
+	}
+	return out.List[0], nil
+}
+
+func getMany[T identified](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, error) {
 	rows, _, err := getManyWithState[T](ctx, client, entity, ids, properties)
 	return rows, err
 }
 
-func getManyWithState[T any](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, string, error) {
+func getManyWithState[T identified](ctx context.Context, client *Client, entity string, ids, properties []string) ([]T, string, error) {
 	var result []T
 	var state string
 	for page := range slices.Chunk(ids, 32) {
-		var out struct {
-			List  []T
-			State string
-		}
+		var out getResponse[T]
 		if err := client.call(ctx, "x:"+entity+"/get", map[string]any{"ids": page, "properties": properties}, &out); err != nil {
 			return nil, "", err
 		}
-		if out.State != "" {
-			if state != "" && state != out.State {
-				return nil, "", ErrConflict
+		if len(result) > 0 && state != out.State {
+			return nil, "", errors.Join(ErrIncompleteSnapshot, ErrConflict)
+		}
+		state = out.State
+		if len(out.NotFound) != 0 || len(out.List) != len(page) {
+			return nil, "", ErrIncompleteSnapshot
+		}
+		pending := make(map[string]bool, len(page))
+		for _, id := range page {
+			pending[id] = true
+		}
+		for _, row := range out.List {
+			if !pending[row.objectID()] {
+				return nil, "", ErrIncompleteSnapshot
 			}
-			state = out.State
+			delete(pending, row.objectID())
 		}
 		result = append(result, out.List...)
 	}

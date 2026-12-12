@@ -115,14 +115,14 @@ func aliasTestDirectory(t *testing.T, pool *pgxpool.Pool) (*domain.Directory, *a
 			for id := range liveAccounts {
 				ids = append(ids, id)
 			}
-			raw, _ := json.Marshal(map[string]any{"ids": ids})
+			raw, _ := json.Marshal(map[string]any{"ids": ids, "total": len(ids)})
 			result = string(raw)
 		case "x:Account/get":
 			list := make([]map[string]any, 0, len(liveAccounts))
 			for _, acct := range liveAccounts {
 				list = append(list, acct)
 			}
-			raw, _ := json.Marshal(map[string]any{"list": list})
+			raw, _ := json.Marshal(map[string]any{"list": list, "state": "accounts-v1"})
 			result = string(raw)
 		case "x:Account/set":
 			if createMap, ok := args["create"].(map[string]any); ok && len(createMap) > 0 {
@@ -659,6 +659,43 @@ func TestOpenSendAndScopedHistory(t *testing.T) {
 	}
 }
 
+func TestOpenAuthFailuresByIP(t *testing.T) {
+	pool := openAPITestDB(t)
+	api := API{Integrations: integration.New(pool)}
+	router := chi.NewRouter()
+	api.registerOpenAPI(router)
+	request := func(ip string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/open/v1/health", nil)
+		r.RemoteAddr = ip + ":1234"
+		r.Header.Set("Authorization", "Bearer mcms_live_"+rand.Text())
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want || want == 429 && w.Header().Get("Retry-After") == "" || want == 503 && !strings.Contains(w.Body.String(), "开放平台认证服务暂不可用") {
+			t.Fatalf("%s: want %d, got %d %s", ip, want, w.Code, w.Body.String())
+		}
+	}
+	const source = "192.0.2.1"
+	// Missing authentication table: infrastructure errors never exhaust the IP.
+	for range 21 {
+		request(source, 503)
+	}
+	if err := api.Integrations.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		request(source, 401)
+	}
+	request(source, 429)
+	request("192.0.2.2", 401)
+	pool.Close()
+	request(source, 429) // Admission precedes even a broken credential lookup.
+	request("192.0.2.2", 503)
+	if window, retry := api.openRates.beginAuth(source, time.Now().Add(2*time.Minute)); retry != 0 || window.count != 1 || len(api.openRates.authWindows) != 1 {
+		t.Fatal("expired windows retained")
+	}
+}
+
 func TestOpenRateLimit(t *testing.T) {
 	api := API{OpenReadRPM: 2, OpenWriteRPM: 1}
 	for _, tc := range []struct {
@@ -709,6 +746,48 @@ func TestOpenExportFailures(t *testing.T) {
 		}
 	}()
 	api.openExportMessages(w, httptest.NewRequest("GET", "/export", nil))
+}
+
+func TestOpenTransientAuthFailureRefundsOneToken(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	api := API{Integrations: integration.New(pool), OpenReadRPM: 2, OpenWriteRPM: 1}
+	if err := api.Integrations.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: "refund", Scopes: []string{"messages:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.registerOpenAPI(router)
+	request := func(want int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/open/v1/health", nil)
+		r.Header.Set("Authorization", "Bearer "+key.Token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("want %d: got %d %s", want, w.Code, w.Body)
+		}
+	}
+	id := fmt.Sprintf("%x", sha256.Sum256([]byte(key.Token)))
+	if !api.allowOpenRequest(httptest.NewRecorder(), "POST", id) {
+		t.Fatal("write denied")
+	}
+	request(200)
+	if _, err := pool.Exec(ctx, `ALTER TABLE mcms_api_key RENAME TO offline`); err != nil {
+		t.Fatal(err)
+	}
+	request(503)
+	if _, err := pool.Exec(ctx, `ALTER TABLE offline RENAME TO mcms_api_key`); err != nil {
+		t.Fatal(err)
+	}
+	request(200)
+	request(429)
+	if api.allowOpenRequest(httptest.NewRecorder(), "POST", id) {
+		t.Fatal("503 reset write quota")
+	}
 }
 
 func TestOpenRateDenialSkipsAuthenticationQuery(t *testing.T) {

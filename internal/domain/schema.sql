@@ -71,6 +71,7 @@ CREATE OR REPLACE TRIGGER mcms_mailbox_history_delete AFTER DELETE OR UPDATE OF 
 CREATE INDEX IF NOT EXISTS mcms_managed_mailbox_domain ON mcms_managed_mailbox(domain_id);
 
 ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS cred_version bigint NOT NULL DEFAULT 1;
+ALTER TABLE mcms_managed_mailbox ADD COLUMN IF NOT EXISTS cred_reset_pending boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS mcms_static_mailbox(address text PRIMARY KEY, account_id text NOT NULL, mailbox_uid text NOT NULL DEFAULT gen_random_uuid()::text);
 
 CREATE OR REPLACE FUNCTION mcms_clear_static_drafts() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -96,3 +97,4 @@ INSERT INTO mcms_ingress_settings (id) VALUES (1) ON CONFLICT DO NOTHING;
 
 ALTER TABLE mcms_managed_domain ADD COLUMN IF NOT EXISTS default_quota_bytes bigint;
 ALTER TABLE mcms_ingress_settings ADD COLUMN IF NOT EXISTS default_quota_bytes bigint NOT NULL DEFAULT 0;
+ALTER TABLE mcms_ingress_settings ADD COLUMN IF NOT EXISTS directory_generation bigint NOT NULL DEFAULT 1;

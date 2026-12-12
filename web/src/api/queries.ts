@@ -254,7 +254,7 @@ export function useQuarantine(username: string, mailbox = '', q = '', enabled = 
       const p = new URLSearchParams()
       if (mailbox) p.set('mailbox', mailbox)
       if (q) p.set('q', q)
-      p.set('limit', '80')
+      p.set('limit', '50')
       return api<MessagesResponse>(`/api/v1/admin/quarantine?${p.toString()}`, 'GET', undefined, signal)
     },
   })

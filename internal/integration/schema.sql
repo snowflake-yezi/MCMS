@@ -82,8 +82,11 @@ CREATE TABLE IF NOT EXISTS mcms_webhook_delivery (
 ALTER TABLE mcms_webhook_delivery ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 ALTER TABLE mcms_webhook_delivery ADD COLUMN IF NOT EXISTS lease_token text NOT NULL DEFAULT '';
 
-CREATE UNIQUE INDEX IF NOT EXISTS mcms_webhook_delivery_event_uidx
-    ON mcms_webhook_delivery (subscription_id, event_type, mailbox_id, email_id)
+ALTER TABLE mcms_webhook_delivery ADD COLUMN IF NOT EXISTS mailbox_uid text NOT NULL DEFAULT '';
+DROP INDEX IF EXISTS mcms_webhook_delivery_event_uidx;
+-- Test deliveries have no email ID and may be repeated.
+CREATE UNIQUE INDEX IF NOT EXISTS mcms_webhook_delivery_mailbox_uidx
+    ON mcms_webhook_delivery (subscription_id, mailbox_id, mailbox_uid, email_id)
     WHERE email_id <> '';
 
 CREATE INDEX IF NOT EXISTS mcms_webhook_delivery_due_idx

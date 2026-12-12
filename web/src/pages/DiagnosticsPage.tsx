@@ -256,7 +256,7 @@ export function DiagnosticsPage({ username }: { username: string }) {
               <CardContent className="space-y-3">
                 {report.tlsChecks.map((t) => {
                   const pct =
-                    t.status === 'ok' || t.status === 'warning'
+                    t.status === 'ok' || t.status === 'warn'
                       ? Math.min(100, Math.max(4, Math.round((t.daysRemaining / 90) * 100)))
                       : 0
                   return (
@@ -277,7 +277,7 @@ export function DiagnosticsPage({ username }: { username: string }) {
                           variant={
                             t.status === 'ok'
                               ? 'success'
-                              : t.status === 'warning'
+                              : t.status === 'warn'
                                 ? 'warning'
                                 : 'danger'
                           }
@@ -285,25 +285,25 @@ export function DiagnosticsPage({ username }: { username: string }) {
                         >
                           {t.status === 'ok'
                             ? `剩余 ${t.daysRemaining} 天`
-                            : t.status === 'warning'
+                            : t.status === 'warn'
                               ? `即将到期 (${t.daysRemaining}天)`
                               : '不可达/异常'}
                         </Badge>
                       </div>
-                      {t.subject ? (
+                      {(t.subject || t.sans?.length > 0 || t.status === 'ok') && (
                         <>
                           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-white/[0.06]">
                             <div
                               className={cn(
                                 'h-full rounded-full',
-                                t.daysRemaining > 15 ? 'bg-emerald-500' : 'bg-amber-500',
+                                t.status === 'ok' ? 'bg-emerald-500' : 'bg-amber-500',
                               )}
                               style={{ width: `${pct}%` }}
                             />
                           </div>
                           <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                            <span>
-                              CN: <strong className="font-mono text-zinc-700 dark:text-zinc-200">{t.subject}</strong> · 颁发者：{t.issuer || '-'}
+                            <span className="min-w-0 break-all">
+                              {t.subject ? 'CN' : 'SAN'}: <strong className="font-mono text-zinc-700 dark:text-zinc-200">{t.subject || t.sans?.join(', ') || t.target}</strong> · 颁发者：{t.issuer || '-'}
                             </span>
                             {t.notAfter && (
                               <span className="font-mono text-[10px]">
@@ -312,9 +312,13 @@ export function DiagnosticsPage({ username }: { username: string }) {
                             )}
                           </div>
                         </>
-                      ) : (
-                        <p className="mt-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                      )}
+                      {t.status !== 'ok' && (
+                        <p className={cn('mt-1.5 text-[11px]', t.status === 'warn' ? 'text-amber-700 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400')}>
                           {t.detail}（{t.latencyMs}ms）
+                          <span className="block">
+                            证书链：{t.chainTrusted ? '可信' : '未通过验证'} · 主机名：{t.hostnameMatches ? '匹配' : '未通过验证'}
+                          </span>
                         </p>
                       )}
                     </div>

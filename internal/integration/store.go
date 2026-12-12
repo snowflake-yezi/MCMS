@@ -24,7 +24,7 @@ var schema string
 var (
 	ErrNotFound           = errors.New("未找到指定的集成配置")
 	ErrInvalidInput       = errors.New("参数无效")
-	ErrUnauthorized       = errors.New("API 密钥无效或已停用")
+	ErrInvalidAPIKey      = errors.New("API 密钥无效或已停用")
 	ErrDeliveryInProgress = errors.New("该 Webhook 推送正在投递中，请稍后再试")
 )
 
@@ -283,7 +283,7 @@ func (store *Store) DeleteKey(ctx context.Context, id string) error {
 func (store *Store) Authenticate(ctx context.Context, rawToken string) (APIKey, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if !strings.HasPrefix(rawToken, "mcms_live_") || len(rawToken) < 24 {
-		return APIKey{}, ErrUnauthorized
+		return APIKey{}, ErrInvalidAPIKey
 	}
 	digest := hashToken(rawToken)
 	var k APIKey
@@ -293,7 +293,7 @@ func (store *Store) Authenticate(ctx context.Context, rawToken string) (APIKey, 
 		WHERE key_hash = $1 AND enabled = true`, digest,
 	).Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.Scopes, &k.AllowedDomains, &k.Enabled, &k.CreatedAt, &k.LastUsedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return APIKey{}, ErrUnauthorized
+		return APIKey{}, ErrInvalidAPIKey
 	}
 	if err != nil {
 		return APIKey{}, err
@@ -383,6 +383,7 @@ func (store *Store) CompleteIdempotency(ctx context.Context, keyID, idemKey stri
 	_, err := completeIdempotency(ctx, store.pool, keyID, idemKey, lease, status, body)
 	return err
 }
+
 // CompleteIdempotencyTx returns the JSONB representation used for subsequent replays.
 func CompleteIdempotencyTx(ctx context.Context, tx pgx.Tx, keyID, idemKey string, lease time.Time, status int, body []byte) ([]byte, error) {
 	return completeIdempotency(ctx, tx, keyID, idemKey, lease, status, body)

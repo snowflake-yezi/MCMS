@@ -25,6 +25,15 @@ import (
 
 func integrationDB(t *testing.T) *Store {
 	t.Helper()
+	store := unmigratedIntegrationDB(t)
+	if err := store.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func unmigratedIntegrationDB(t *testing.T) *Store {
+	t.Helper()
 	dsn := os.Getenv("MCMS_TEST_POSTGRES")
 	if dsn == "" {
 		t.Skip("set MCMS_TEST_POSTGRES to an isolated PostgreSQL 17 database")
@@ -53,11 +62,48 @@ func integrationDB(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	store := New(pool)
-	if err := store.Migrate(ctx); err != nil {
+	return New(pool)
+}
+
+func TestWebhookLegacyDeliveryUpgrade(t *testing.T) {
+	ctx := t.Context()
+	store := unmigratedIntegrationDB(t)
+	_, err := store.pool.Exec(ctx, `
+CREATE TABLE mcms_webhook_delivery (
+    id text PRIMARY KEY, subscription_id text NOT NULL, event_type text NOT NULL,
+    mailbox_id text NOT NULL DEFAULT '', email_id text NOT NULL DEFAULT '', payload jsonb NOT NULL,
+    status text NOT NULL DEFAULT 'pending', attempts integer NOT NULL DEFAULT 0,
+    max_attempts integer NOT NULL DEFAULT 5, next_retry_at timestamptz NOT NULL DEFAULT now(),
+    lease_until timestamptz, lease_token text NOT NULL DEFAULT '', last_http_status integer NOT NULL DEFAULT 0,
+    last_duration_ms integer NOT NULL DEFAULT 0, last_response text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz
+);
+CREATE UNIQUE INDEX mcms_webhook_delivery_event_uidx ON mcms_webhook_delivery(subscription_id,mailbox_id,email_id) WHERE email_id <> '';
+INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,mailbox_id,email_id,payload,status) VALUES
+ ('first','sub','message.received','a@test.org','1','{"body":"kept"}','delivered'),
+ ('second','sub','message.received','a@test.org','2','{}','retrying')`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return store
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var intact bool
+	if err := store.pool.QueryRow(ctx, `SELECT count(*)=2 AND bool_and(mailbox_uid='') AND
+		bool_or(id='first' AND status='delivered' AND payload->>'body'='kept') AND bool_or(id='second' AND status='retrying')
+		FROM mcms_webhook_delivery`).Scan(&intact); err != nil || !intact {
+		t.Fatal(intact, err)
+	}
+	for i, uid := range []string{"", "owner1", "owner1", "owner2"} {
+		tag, err := store.pool.Exec(ctx, `INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,mailbox_id,mailbox_uid,email_id,payload)
+			VALUES(gen_random_uuid()::text,'sub','message.received','a@test.org',$1,'1','{}')
+			ON CONFLICT(subscription_id,mailbox_id,mailbox_uid,email_id) WHERE email_id<>'' DO NOTHING`, uid)
+		if err != nil || tag.RowsAffected() != int64(i%2) {
+			t.Fatalf("uid %q: %v %v", uid, tag, err)
+		}
+	}
 }
 
 func TestWebhookSecretEncryptionRedactionAndRotation(t *testing.T) {
@@ -339,5 +385,18 @@ func TestWebhookOutboxAtomicityUTF8AndLeasedWorkers(t *testing.T) {
 	var finalStatus string
 	if err := store.pool.QueryRow(ctx, `SELECT status FROM mcms_webhook_delivery WHERE id=$1`, ld.ID).Scan(&finalStatus); err != nil || finalStatus != "failed" {
 		t.Fatalf("expected failed status after exhausted reclaim, got %q (%v)", finalStatus, err)
+	}
+	// The legacy empty-UID delivery remains; each incarnation gets one delivery.
+	for _, uid := range []string{"old", "new", "new", "old"} {
+		evt.Item.MailboxUID = uid
+		if err := pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+			return store.EnqueueNewMessagesTx(ctx, tx, []inbox.NewMessageEvent{evt})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var intact bool
+	if err := store.pool.QueryRow(ctx, `SELECT array_agg(mailbox_uid ORDER BY mailbox_uid) = ARRAY['','new','old'] FROM mcms_webhook_delivery WHERE subscription_id=$1 AND email_id=$2`, sub.ID, evt.Item.ID).Scan(&intact); err != nil || !intact {
+		t.Fatalf("incorrect incarnation deduplication: %v", err)
 	}
 }

@@ -449,7 +449,9 @@ export interface DNSBLResult {
 export interface TLSProbeResult {
   service: string
   target: string
-  status: 'ok' | 'warning' | 'error' | string
+  status: 'ok' | 'warn' | 'error' | string
+  chainTrusted: boolean
+  hostnameMatches: boolean
   tlsVersion: string
   subject: string
   issuer: string

@@ -267,6 +267,9 @@ func (state *cursor) changes(ctx context.Context, tx pgx.Tx, source Source, mail
 	if err != nil {
 		return false, nil, err
 	}
+	for i := range events {
+		events[i].Item.MailboxUID = state.mailboxUID
+	}
 	*changed = len(delta.Changed)+len(delta.Destroyed) > 0
 	state.emailState = delta.State
 	return delta.More, events, nil

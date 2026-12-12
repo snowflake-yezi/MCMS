@@ -528,10 +528,10 @@ func (store *Store) EnqueueNewMessagesTx(ctx context.Context, tx pgx.Tx, events 
 				return err
 			}
 			batch.Queue(`
-				INSERT INTO mcms_webhook_delivery (id, subscription_id, event_type, mailbox_id, email_id, payload, status, max_attempts)
-				VALUES ($1, $2, 'message.received', $3, $4, $5::jsonb, 'pending', 5)
-				ON CONFLICT (subscription_id, event_type, mailbox_id, email_id) WHERE email_id <> '' DO NOTHING`,
-				deliveryID, sub.ID, sanitizeUTF8(evt.Item.MailboxID, 320), sanitizeUTF8(evt.Item.ID, 512), string(raw))
+				INSERT INTO mcms_webhook_delivery (id, subscription_id, event_type, mailbox_id, mailbox_uid, email_id, payload, status, max_attempts)
+				VALUES ($1, $2, 'message.received', $3, $4, $5, $6::jsonb, 'pending', 5)
+				ON CONFLICT (subscription_id, mailbox_id, mailbox_uid, email_id) WHERE email_id <> '' DO NOTHING`,
+				deliveryID, sub.ID, sanitizeUTF8(evt.Item.MailboxID, 320), evt.Item.MailboxUID, sanitizeUTF8(evt.Item.ID, 512), string(raw))
 		}
 	}
 	if batch.Len() == 0 {

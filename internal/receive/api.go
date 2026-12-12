@@ -166,11 +166,18 @@ func (api *API) loadSession(r *http.Request, refresh bool) (session, bool) {
 	}
 	key := sha256.Sum256([]byte(cookie.Value))
 	api.mutex.Lock()
-	defer api.mutex.Unlock()
 	saved, ok := api.sessions[key]
 	if !ok || time.Now().After(saved.expires) || (saved.identity.AuthSource == auth.ConfigUser && api.principal(saved) == "") {
 		delete(api.sessions, key)
+		api.mutex.Unlock()
 		return session{}, false
+	}
+	api.mutex.Unlock()
+	if saved.identity.AuthSource == auth.Mailbox {
+		records, err := api.mailboxRecords(r)
+		if err != nil || !api.bindingsMatch(saved, records) {
+			return session{}, false
+		}
 	}
 	return saved, true
 }
@@ -436,7 +443,12 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 	if matched == nil {
 		address := strings.ToLower(strings.TrimSpace(form.Username))
 		if api.JMAPURL != "" && api.client(address) != nil {
-			err := api.mailboxLogin(r.Context(), address, form.Password, records[address].AccountID)
+			before := records[address]
+			if before.CredResetPending {
+				fail(w, 401, auth.ErrResetPending.Error())
+				return
+			}
+			err := api.mailboxLogin(r.Context(), address, form.Password, before.AccountID)
 			if errors.Is(err, domain.ErrChanged) {
 				fail(w, 503, "邮箱身份已变更，请在目录同步后重试")
 				return
@@ -444,7 +456,7 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				matched = &receiveconfig.User{Name: address, Mailboxes: []string{address}}
 				rec.AuthSource = auth.Mailbox
-				rec.CredVersion = records[address].CredVersion
+				rec.CredVersion = before.CredVersion
 				valid = true
 			}
 		}
@@ -472,11 +484,36 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 	rec.ExpiresAt = active.expires
 	active.identity = rec
 	if api.Auth != nil {
+		// CreateSession checks the pre-auth UID and credential version under
+		// FOR SHARE in the same transaction that inserts the session.
 		if err := api.Auth.CreateSession(r.Context(), rec); err != nil {
+			if errors.Is(err, auth.ErrResetPending) {
+				fail(w, 401, auth.ErrResetPending.Error())
+				return
+			}
+			if rec.AuthSource == auth.Mailbox && (errors.Is(err, pgx.ErrNoRows) || errors.Is(err, auth.ErrCredentials)) {
+				fail(w, 401, "密码已变更，请使用新密码重新登录")
+				return
+			}
 			fail(w, 503, "无法保存会话")
 			return
 		}
 	} else {
+		if rec.AuthSource == auth.Mailbox {
+			current, err := api.mailboxRecords(r)
+			if err != nil {
+				fail(w, 503, "读取邮箱身份失败")
+				return
+			}
+			if current[rec.Username].CredResetPending {
+				fail(w, 401, auth.ErrResetPending.Error())
+				return
+			}
+			if !api.bindingsMatch(active, current) {
+				fail(w, 401, "密码已变更，请使用新密码重新登录")
+				return
+			}
+		}
 		api.mutex.Lock()
 		now := time.Now()
 		for key, saved := range api.sessions {
@@ -528,6 +565,12 @@ func (api *API) mailboxIdentity(addr string, records map[string]domain.MailboxRe
 	return "", false
 }
 func (api *API) bindingsMatch(active session, records map[string]domain.MailboxRecord) bool {
+	if active.identity.AuthSource == auth.Mailbox {
+		rec := records[active.user.Name]
+		if rec.CredResetPending || rec.CredVersion != active.identity.CredVersion {
+			return false
+		}
+	}
 	for _, addr := range active.user.Mailboxes {
 		uid, ok := api.mailboxIdentity(addr, records)
 		bound, exists := active.MailboxUIDs[addr]
@@ -595,7 +638,7 @@ func (api *API) resolveMailboxScope(r *http.Request, active session) (mailboxSco
 		scope.senderScope = append([]string{}, active.identity.DomainGrants...)
 	}
 	if !active.user.Admin && active.identity.AuthSource != auth.DBUser {
-		if active.identity.AuthSource == auth.Mailbox && records[active.user.Name].CredVersion != active.identity.CredVersion || !api.bindingsMatch(active, records) {
+		if !api.bindingsMatch(active, records) {
 			return scope, 403, "邮箱身份已变更，请重新登录"
 		}
 		scope.ids = active.user.Mailboxes

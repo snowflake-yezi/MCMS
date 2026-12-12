@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -26,78 +26,73 @@ import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { formatRelativeTime, parseSender } from '../lib/format'
 
+type QuarantineResult = {
+  released?: number
+  deleted?: number
+  skipped: number
+  failed: number
+  indexPending?: number
+  failedItems: { mailboxId: string; emailId: string; reason: string }[]
+}
+
+function itemKey(m: MessageItem) {
+  return JSON.stringify([m.mailboxId, m.mailboxUid, m.id])
+}
+
 export function QuarantinePage({ username, allowedDomains }: { username: string; allowedDomains?: string[] }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
   const [mailboxFilter, setMailboxFilter] = useState('')
   const [search, setSearch] = useState('')
-  const [selected, setSelected] = useState<Record<string, MessageItem>>({})
+  const [selected, setSelected] = useState(new Set<string>())
   const [confirmPurge, setConfirmPurge] = useState<MessageItem[] | null>(null)
 
   const boxesQuery = useMailboxes(username, true)
   const qQuery = useQuarantine(username, mailboxFilter, search, true)
 
-  const items = qQuery.data?.items ?? []
+  const items = qQuery.isSuccess ? qQuery.data.items : []
+  const filtered = Boolean(mailboxFilter || search.trim())
+  const hasMore = qQuery.isSuccess && qQuery.data.hasMore
   const mailboxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
-  const selectedList = useMemo(() => Object.values(selected), [selected])
-  const allChecked = items.length > 0 && items.every((m) => !!selected[`${m.mailboxId}:${m.id}`])
+  const selectedList = items.filter((m) => selected.has(itemKey(m)))
+  const allChecked = items.length > 0 && items.length === selectedList.length
 
   function toggleOne(m: MessageItem) {
-    const key = `${m.mailboxId}:${m.id}`
+    const key = itemKey(m)
     setSelected((prev) => {
-      const next = { ...prev }
-      if (next[key]) delete next[key]
-      else next[key] = m
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
       return next
     })
   }
 
   function toggleAll() {
-    if (allChecked) {
-      setSelected({})
-    } else {
-      const next: Record<string, MessageItem> = {}
-      items.forEach((m) => {
-        next[`${m.mailboxId}:${m.id}`] = m
-      })
-      setSelected(next)
-    }
+    setSelected(new Set(allChecked ? [] : items.map(itemKey)))
   }
 
-  const releaseMutation = useMutation({
-    mutationFn: (list: MessageItem[]) =>
-      api<{ released: number }>('/api/v1/admin/quarantine/release', 'POST', {
-        items: list.map((m) => ({ mailboxId: m.mailboxId, id: m.id })),
+  const mutation = useMutation({
+    mutationFn: ({ action, list }: { action: 'release' | 'delete'; list: MessageItem[] }) =>
+      api<QuarantineResult>(`/api/v1/admin/quarantine/${action}`, 'POST', {
+        items: list.map(({ mailboxId, mailboxUid, id }) => ({ mailboxId, mailboxUid, emailId: id })),
       }),
-    onSuccess: async (res) => {
-      setSelected({})
-      toast.success(`已释放 ${res.released} 封邮件至收件箱`)
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['ops', username, 'quarantine'] }),
-        client.invalidateQueries({ queryKey: ['boxes', username] }),
-        client.invalidateQueries({ queryKey: ['overview', username] }),
-      ])
-    },
-    onError: (err) => toast.error('释放失败', err instanceof Error ? err.message : '请稍后重试'),
-  })
-
-  const deleteMutation = useMutation({
-    mutationFn: (list: MessageItem[]) =>
-      api<{ deleted: number }>('/api/v1/admin/quarantine/delete', 'POST', {
-        items: list.map((m) => ({ mailboxId: m.mailboxId, id: m.id })),
-      }),
-    onSuccess: async (res) => {
-      setSelected({})
+    onSuccess: async (res, { action, list }) => {
+      const retry = list.filter((m) => res.failedItems.some((f) => f.mailboxId === m.mailboxId && f.emailId === m.id))
+      setSelected(new Set(retry.map(itemKey)))
       setConfirmPurge(null)
-      toast.success(`已永久销毁 ${res.deleted} 封隔离邮件`)
+      const summary = action === 'release' ? `已释放 ${res.released} 封` : `已永久销毁 ${res.deleted} 封`
+      const incomplete = res.failed + res.skipped
+      if (incomplete) toast.error(`${summary}，跳过/失败 ${incomplete} 封`, res.failedItems[0]?.reason)
+      else toast.success(summary)
+      if (res.indexPending) toast.info(`${res.indexPending} 封邮件的索引待同步`, '操作已生效，请稍后刷新，无需重复处理。')
       await Promise.all([
         client.invalidateQueries({ queryKey: ['ops', username, 'quarantine'] }),
         client.invalidateQueries({ queryKey: ['boxes', username] }),
         client.invalidateQueries({ queryKey: ['overview', username] }),
       ])
     },
-    onError: (err) => toast.error('销毁失败', err instanceof Error ? err.message : '请稍后重试'),
+    onError: (err, { action }) => toast.error(action === 'release' ? '释放失败' : '销毁失败', err instanceof Error ? err.message : '请稍后重试'),
   })
 
   return (
@@ -106,9 +101,11 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
         title="垃圾邮件隔离区（Quarantine）"
         glow="amber"
         badge={
-          <Badge variant={items.length > 0 ? 'danger' : 'success'} className="tabular-nums">
-            {items.length} 封待审核
-          </Badge>
+          qQuery.isSuccess && (!filtered || items.length > 0) && (
+            <Badge variant={items.length > 0 ? 'danger' : 'success'} className="tabular-nums">
+              {items.length}{hasMore ? '+' : ''} 封待审核
+            </Badge>
+          )
         }
         description="统一汇聚全站所有邮箱被拦截或规则移入垃圾箱的邮件，支持一键放行回收件箱或从内核彻底销毁。"
         actions={
@@ -118,8 +115,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                 <Button
                   variant="outline"
                   size="sm"
-                  loading={releaseMutation.isPending}
-                  onClick={() => releaseMutation.mutate(selectedList)}
+                  disabled={mutation.isPending}
+                  onClick={() => mutation.mutate({ action: 'release', list: selectedList })}
                 >
                   <RotateCcw className="h-3.5 w-3.5 text-emerald-500" />
                   批量释放 ({selectedList.length})
@@ -127,6 +124,7 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                 <Button
                   variant="danger"
                   size="sm"
+                  disabled={mutation.isPending}
                   onClick={() => setConfirmPurge(selectedList)}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -152,7 +150,7 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={mailboxFilter}
-              onChange={(e) => setMailboxFilter(e.target.value)}
+              onChange={(e) => { setMailboxFilter(e.target.value); setSelected(new Set()) }}
               className="h-8 rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             >
               <option value="">全部纳管邮箱</option>
@@ -168,19 +166,31 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
             <input
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setSelected(new Set()) }}
               placeholder="搜索隔离邮件发件人 / 主题…"
               className="h-8 w-full rounded-lg border border-zinc-200 bg-white pr-3 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
             />
           </div>
         </div>
 
-        {qQuery.isPending ? (
+        {hasMore && (
+          <p role="status" className="border-b border-zinc-100 px-4 py-2 text-xs text-zinc-600 dark:border-white/[0.08] dark:text-zinc-300">
+            当前展示前 50 封，处理后可刷新查看后续邮件
+          </p>
+        )}
+        {qQuery.isError ? (
+          <div role="alert" className="flex items-center gap-2 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            隔离邮件加载失败，请刷新重试
+          </div>
+        ) : qQuery.isPending ? (
           <div className="space-y-2.5 p-5">
             {[0, 1, 2].map((i) => (
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
+        ) : items.length === 0 && filtered ? (
+          <EmptyState icon={<Search className="h-5 w-5" />} title="没有符合筛选条件的隔离邮件" />
         ) : items.length === 0 ? (
           <EmptyState
             icon={<ShieldCheck className="h-5 w-5 text-emerald-500" />}
@@ -201,6 +211,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                     <button
                       type="button"
                       onClick={toggleAll}
+                      disabled={mutation.isPending}
+                      aria-pressed={allChecked}
                       className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                       aria-label="全选"
                     >
@@ -219,8 +231,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
                 {items.map((msg) => {
-                  const key = `${msg.mailboxId}:${msg.id}`
-                  const checked = !!selected[key]
+                  const key = itemKey(msg)
+                  const checked = selected.has(key)
                   const sender = parseSender(msg.from)
                   return (
                     <tr
@@ -231,6 +243,9 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                         <button
                           type="button"
                           onClick={() => toggleOne(msg)}
+                          aria-label={`选择 ${msg.subject || msg.id}`}
+                          aria-pressed={checked}
+                          disabled={mutation.isPending}
                           className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                         >
                           {checked ? (
@@ -268,8 +283,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                           <Button
                             variant="outline"
                             size="xs"
-                            loading={releaseMutation.isPending}
-                            onClick={() => releaseMutation.mutate([msg])}
+                            disabled={mutation.isPending}
+                            onClick={() => mutation.mutate({ action: 'release', list: [msg] })}
                           >
                             <Inbox className="h-3 w-3 text-emerald-500" />
                             释放
@@ -290,6 +305,7 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
                             variant="ghost"
                             size="icon"
                             title="从内核永久销毁"
+                            disabled={mutation.isPending}
                             className="text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
                             onClick={() => setConfirmPurge([msg])}
                           >
@@ -309,8 +325,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
       <ConfirmDialog
         open={!!confirmPurge}
         onClose={() => setConfirmPurge(null)}
-        onConfirm={() => confirmPurge && deleteMutation.mutate(confirmPurge)}
-        loading={deleteMutation.isPending}
+        onConfirm={() => confirmPurge && mutation.mutate({ action: 'delete', list: confirmPurge })}
+        loading={mutation.isPending}
         danger
         title={`永久销毁选中的 ${confirmPurge?.length ?? 0} 封隔离邮件？`}
         description="销毁操作会通过 JMAP Email/set destroy 从 Stalwart 存储与检索索引中彻底清除邮件，无法找回。"
