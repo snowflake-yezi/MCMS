@@ -88,6 +88,7 @@ export interface MailboxAlias {
 
 export interface MailboxItem {
   id: string
+  mailboxUid?: string
   address: string
   domain?: string
   description?: string

@@ -133,7 +133,9 @@ export function CommandPalette({ open, onClose, isAdmin, domains, username }: Co
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]:not([data-command-palette]), dialog[open]')) return
       if (e.key === 'Escape') {
+        e.preventDefault()
         onClose()
       } else if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -154,7 +156,7 @@ export function CommandPalette({ open, onClose, isAdmin, domains, username }: Co
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-[12vh]" role="dialog" aria-modal="true" aria-label="快捷命令面板">
+    <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-[12vh]" role="dialog" data-command-palette aria-modal="true" aria-label="快捷命令面板">
       <div className="fixed inset-0 bg-zinc-950/60 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
       <div className="animate-mcms-scale-in relative z-10 w-full max-w-xl overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/95 shadow-[0_28px_80px_-16px_rgba(0,0,0,0.28)] backdrop-blur-2xl dark:border-white/[0.11] dark:bg-[#101219]/95 dark:shadow-[0_32px_90px_-16px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.06)]">
         <div className="flex items-center gap-3 border-b border-zinc-100 px-4 py-3.5 dark:border-white/[0.07]">

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"mcms/internal/inbox"
 	"mcms/internal/secretbox"
 )
 
@@ -72,6 +74,64 @@ func TestRuleCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	match(0)
+}
+
+func TestSentThreadAndRecipientWindow(t *testing.T) {
+	s := outboundDB(t)
+	ctx := t.Context()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box, uid = "me@example.org", "owner1"
+	scope := SentScope{Directory: &inbox.MailboxScope{AllManaged: true}}
+	_, err := s.pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','example.org',true,'[]');
+		INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('me@example.org','d','acct');
+		UPDATE mcms_managed_mailbox SET mailbox_uid='owner1';
+		INSERT INTO mcms_sent_message(id,mailbox_id,mailbox_uid,from_address,to_addresses,cc_addresses,bcc_addresses,message_id,in_reply_to,sent_at,status,deleted_at)
+		SELECT lpad(i::text,5,'0'),'me@example.org','owner1','me@example.org',
+		ARRAY[CASE i WHEN 9500 THEN 'outside@example.org' WHEN 9501 THEN 'boundary@example.org'
+			WHEN 10000 THEN 'Latest@example.org' ELSE 'latest@example.org' END],
+		'{copy@example.org}','{secret@example.org}','<'||i||'@x>','<'||(i-1)||'@x>',now(),'sent',
+		CASE WHEN i=10001 THEN now() END FROM generate_series(1,10001) i;
+		ANALYZE mcms_sent_message`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]string{"": "boundary@example.org,copy@example.org,Latest@example.org", "outside": "", "BOUND": "boundary@example.org", "secret": ""} {
+		items, err := s.RecentRecipients(ctx, scope, box, uid, q)
+		if err != nil || strings.Join(items, ",") != want {
+			t.Fatalf("q=%q: %v, %v", q, items, err)
+		}
+	}
+	for _, tc := range []struct {
+		id, query string
+		count     int
+	}{{"<10@x>", "boundary", 2}, {"<missing@x>", "outside", 0}} {
+		id, count := tc.id, tc.count
+		items, more, err := s.RelatedSent(ctx, scope, box, uid, []string{id})
+		if err != nil || len(items) != count || more {
+			t.Fatal(id, items, more, err)
+		}
+		err = s.readReceipts(ctx, scope, box, uid, func(tx pgx.Tx, from string, args pgx.NamedArgs) error {
+			args["ids"] = []string{id}
+			args["pattern"] = sentPattern(tc.query)
+			for _, sql := range []string{relatedSentSQL(from), recentRecipientsSQL(from)} {
+				rows, err := tx.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS) `+sql, args)
+				if err != nil {
+					return err
+				}
+				plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+				if err != nil {
+					return err
+				}
+				t.Logf("%s:\n%s", id, strings.Join(plan, "\n"))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestMailRuleMatches(t *testing.T) {

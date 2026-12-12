@@ -14,7 +14,8 @@ async function openWorkspace(path = '/mail', sync = (): unknown => ({ partial: f
     if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [box] }
     if (url.pathname.endsWith('/bulk')) return { results: identities.map((item, i) => ({ ...item, status: i ? 'failed' : 'applied' })),
       appliedCount: 1, failedCount: 1, unattemptedCount: 0, refreshPendingCount: 0 }
-    if (url.pathname.endsWith('/messages')) return { items, hasMore: false }
+    if (url.pathname.endsWith('/messages')) return { items: items.map(item => ({ ...item, folderRoles: [url.searchParams.get('folder')] })), hasMore: false }
+    if (url.pathname.endsWith('/related')) return { items: [] }
     if (url.pathname.includes('/messages/')) return items.find(item => url.pathname.endsWith('/' + item.id))
     if (url.pathname.endsWith('/capabilities')) return { routes: { 'example.org': { available: true } } }
     return { count: 0, total: 0 }
@@ -85,6 +86,19 @@ it('submits mailbox UIDs in bulk and retains only failed selections', async () =
   expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/messages/bulk'), 'POST', { action: 'mark_read', items: identities })
   await waitFor(() => expect(first).not.toBeChecked())
   expect(second).toBeChecked()
+})
+
+it('coalesces overflow resync events without announcing new mail', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('EventSource', class { addEventListener = events.addEventListener.bind(events); close() {} })
+  const request = await openWorkspace()
+  request.mockClear()
+  for (let i = 0; i < 3; i++) events.dispatchEvent(new MessageEvent('resync', { data: '{"createdCount":1}' }))
+  await waitFor(() => {
+    expect(request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages'))).toHaveLength(1)
+    expect(request.mock.calls.some(([url]) => url.pathname.endsWith('/mailboxes'))).toBe(true)
+  })
+  expect(screen.queryByText(/收到新邮件/)).toBeNull()
 })
 
 it('refetches on pushes and visibility, and synchronizes on manual refresh', async () => {
@@ -176,6 +190,140 @@ const offPageBox = { ...box, id: offPageAddress, address: offPageAddress, inboxU
 const offPageMessage = { ...message, mailboxId: offPageAddress, address: offPageAddress, deliveredTo: [mask],
   toAddresses: [offPageAddress, mask], cc: [mask, offPageAddress, 'team@example.net'] }
 const workspace = <MailWorkspacePage user={{ name: 'owner', admin: false, sessionKey: '', principalKey: 'owner' }} />
+
+it.each(['archive', 'trash'])('opens related mail with its own actions and returns to %s', async folder => {
+  const parent = { ...message, id: 'parent', subject: 'Earlier note', timestamp: message.receivedAt, folderRoles: ['inbox'] }
+  const sent = { ...parent, id: 'sent-id', subject: 'My reply', status: 'sent', sentAt: message.receivedAt }
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [box] }
+    if (url.pathname.endsWith('/messages')) return { items: [message], hasMore: true }
+    if (url.pathname.endsWith('/one/related')) return { items: [{ ...parent, direction: 'inbound' }, { ...sent, direction: 'outbound' }] }
+    if (url.pathname.endsWith('/related')) return { items: [] }
+    if (url.pathname.endsWith('/sent/sent-id')) return { message: { ...sent, to: [box.address], bcc: [], deliveries: [], text: 'receipt body' } }
+    if (url.pathname.includes('/messages/')) return url.pathname.endsWith('/parent') ? parent : message
+    return { count: 0, total: 0 }
+  })
+  renderConsole(workspace, `/mail?folder=${folder}&mailbox=${box.id}`)
+  await userEvent.click(await screen.findByText(message.subject))
+  await userEvent.click(await screen.findByText('相关往来 (2)'))
+  await userEvent.click(screen.getByText('已发'))
+  expect(await screen.findByText('receipt body')).toBeVisible()
+  await userEvent.keyboard('{Escape}')
+  await userEvent.click(screen.getByText('收到'))
+  expect(await screen.findByRole('heading', { name: parent.subject })).toBeVisible()
+  const reader = within(screen.getByRole('article'))
+  expect(reader.getByRole('button', { name: '删除' })).toBeVisible()
+  expect(reader.getByRole('button', { name: '归档' })).toBeVisible()
+  expect(reader.queryByRole('button', { name: '移回收件箱' })).toBeNull()
+  expect(screen.queryByText(/相关往来/)).toBeNull()
+  for (const suffix of ['/one/related', '/parent']) {
+    expect(request.mock.calls.some(([url]) => url.pathname.endsWith(suffix) && url.searchParams.get('mailboxUid') === message.mailboxUid)).toBe(true)
+  }
+  await userEvent.click(screen.getByRole('button', { name: '返回列表' }))
+  expect(screen.getByLabelText('选择邮箱范围')).toHaveValue(box.id)
+  expect(screen.queryByRole('heading', { name: parent.subject })).toBeNull()
+  expect(request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages')).every(([url]) => url.searchParams.get('folder') === folder)).toBe(true)
+})
+
+it('fetches preview only on click and cleans it up on Escape', async () => {
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:photo')
+    static revokeObjectURL = vi.fn()
+  })
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [box] }
+    if (url.pathname.endsWith('/messages')) return { items: [message] }
+    if (url.pathname.endsWith('/one')) return { ...message, attachments: [{ id: 'part', name: 'photo.jpg', size: 400 }] }
+    if (url.pathname.endsWith('/preview')) return new Response('image')
+    return { items: [] }
+  })
+  renderConsole(workspace)
+  await userEvent.click(await screen.findByText(message.subject))
+  const preview = await screen.findByRole('button', { name: '预览' })
+  const requests = () => request.mock.calls.filter(([url]) => url.pathname.endsWith('/preview'))
+  expect(requests()).toHaveLength(0)
+  await userEvent.click(preview)
+  expect(await screen.findByAltText('photo.jpg')).toHaveAttribute('src', 'blob:photo')
+  expect(requests()).toHaveLength(1)
+  expect(requests()[0][0].searchParams.get('mailboxUid')).toBe(message.mailboxUid)
+  await userEvent.keyboard('x{Escape}')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByText(/已选/)).toBeNull()
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:photo')
+})
+
+it('toggles a focused or active message with x and only this loaded page with Shift+A', async () => {
+  await openWorkspace()
+  const first = screen.getByLabelText('选择邮件 Project update')
+  const second = screen.getByLabelText('选择邮件 Project follow-up')
+  first.closest<HTMLElement>('[role=button]')!.focus()
+  await userEvent.keyboard('x')
+  expect(first).toBeChecked()
+  expect(screen.getByText('已选 1 封')).toBeVisible()
+  await userEvent.keyboard('{Shift>}A{/Shift}')
+  expect(screen.getByText('已选 2 封')).toBeVisible()
+  expect(second).toBeChecked()
+  await userEvent.keyboard('{Shift>}A{/Shift}')
+  expect(first).not.toBeChecked()
+  expect(second).not.toBeChecked()
+  await userEvent.keyboard('jjx')
+  expect(second).toBeChecked()
+  await userEvent.click(screen.getByText('清空选择'))
+  await userEvent.type(screen.getByPlaceholderText(/搜主题/), 'x{Shift>}A{/Shift}')
+  expect(screen.queryByText(/已选/)).toBeNull()
+})
+
+it('ignores Shift+A when the mobile reader hides the list', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false }))
+  await openWorkspace()
+  await userEvent.click(screen.getByText(items[0].subject))
+  await screen.findByRole('heading', { name: items[0].subject })
+  await userEvent.keyboard('{Shift>}A{/Shift}')
+  await userEvent.click(screen.getByRole('button', { name: '返回列表' }))
+  expect(screen.getByLabelText('选择邮件 Project update')).not.toBeChecked()
+})
+
+it('ignores Shift+A after a refetch error leaves stale rows in the cache', async () => {
+  let failed = false
+  mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [box] }
+    if (url.pathname.endsWith('/messages')) return failed ? Response.json({ error: 'list offline' }, { status: 503 }) : { items }
+    return { count: 0, total: 0 }
+  })
+  renderConsole(workspace)
+  await screen.findByLabelText('选择邮件 Project update')
+  failed = true
+  fireEvent.focus(window)
+  await screen.findByText('list offline')
+  await userEvent.keyboard('{Shift>}A{/Shift}')
+  failed = false
+  fireEvent.focus(window)
+  expect(await screen.findByLabelText('选择邮件 Project update')).not.toBeChecked()
+})
+
+it('suggests addresses from the current sender on To and Cc but never Bcc', async () => {
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/mailboxes')) return { mailboxes: [{ ...box, mailboxUid: 'uid1' }] }
+    if (url.pathname.endsWith('/recipients')) return { items: ['friend@example.org'] }
+    if (url.pathname.endsWith('/capabilities')) return { routes: {} }
+    return { items: [], count: 0, total: 0 }
+  })
+  renderConsole(workspace)
+  await screen.findByText('邮箱范围 (1)')
+  await userEvent.keyboard('c')
+  const drawer = within(screen.getByRole('dialog'))
+  await userEvent.click(drawer.getByRole('button', { name: '抄送 Cc' }))
+  await userEvent.click(drawer.getByRole('button', { name: '密送 Bcc' }))
+  for (const label of ['收件人', '抄送 Cc']) {
+    const input = drawer.getByLabelText(label) as HTMLInputElement
+    await userEvent.type(input, 'fri')
+    await waitFor(() => expect(input.list?.options[0]?.value).toBe('friend@example.org'))
+  }
+  expect(drawer.getByLabelText('密送 Bcc')).not.toHaveAttribute('list')
+  const lookups = request.mock.calls.filter(([url]) => url.pathname.endsWith('/recipients'))
+  expect(lookups).toHaveLength(2)
+  for (const [url] of lookups) expect(Object.fromEntries(url.searchParams)).toEqual({ mailbox: box.id, mailboxUid: 'uid1', q: 'fri' })
+})
 
 function offPageWorkspace(path = '/mail', lookup = (): unknown => ({ mailboxes: [offPageBox] })) {
   const request = mockApi(url => {

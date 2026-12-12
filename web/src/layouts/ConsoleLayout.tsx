@@ -85,8 +85,9 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (!e.defaultPrevented && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
+        if (document.querySelector('[aria-modal="true"]:not([data-command-palette]), dialog[open]')) return
         setPaletteOpen((v) => !v)
       }
     }

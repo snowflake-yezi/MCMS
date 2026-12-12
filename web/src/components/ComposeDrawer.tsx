@@ -43,9 +43,27 @@ const validAddress = (address: string) => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+
 interface AddressValue { chips: string[]; pending: string }
 const allAddresses = ({ chips, pending }: AddressValue) => [...new Set([...chips, ...splitAddresses(pending)])]
 
-function AddressInput({ name, value, onChange }: {
+function AddressInput({ name, value, onChange, scope, mailbox, mailboxUid }: {
+  scope: string; mailbox?: string; mailboxUid?: string
   name: AddressField; value: AddressValue; onChange: (next: AddressValue) => void
 }) {
+  const [focused, setFocused] = useState(false)
+  const [recent, setRecent] = useState<{ key: string; items: string[] }>()
+  const list = mailbox && mailboxUid ? `compose-${name}-recent` : undefined
+  const q = value.pending.trim()
+  const queryKey = JSON.stringify([scope, mailbox, mailboxUid, q])
+  useEffect(() => {
+    setRecent(undefined)
+    if (!mailbox || !mailboxUid || !focused) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({ mailbox, mailboxUid, q })
+      void api<{ items: string[] }>(`/api/v1/send/recipients?${params}`, 'GET', undefined, controller.signal)
+        .then(({ items }) => { if (!controller.signal.aborted) setRecent({ key: queryKey, items }) })
+        .catch(() => { if (!controller.signal.aborted) setRecent(undefined) })
+    }, 180)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [queryKey, mailbox, mailboxUid, focused, q])
   const invalid = value.chips.some(address => !validAddress(address))
   function commit(pending: string) {
     onChange({ chips: allAddresses({ ...value, pending }), pending: '' })
@@ -58,7 +76,8 @@ function AddressInput({ name, value, onChange }: {
       </span>)}
       <input id={`compose-${name}`} value={value.pending} aria-invalid={invalid} placeholder="输入邮箱地址后按回车" className="min-w-28 flex-1 bg-transparent px-1 py-1 text-xs placeholder:text-zinc-400 outline-none dark:placeholder:text-zinc-500"
         onChange={e => onChange({ ...value, pending: e.target.value })}
-        onBlur={() => { if (value.pending.trim()) commit(value.pending) }}
+        list={list} autoComplete="off" onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); setRecent(undefined); if (value.pending.trim()) commit(value.pending) }}
         onPaste={e => {
           const pasted = e.clipboardData.getData('text')
           if (!/[\s,;]/.test(pasted)) return
@@ -72,6 +91,8 @@ function AddressInput({ name, value, onChange }: {
           if (e.key === 'Backspace' && !value.pending) onChange({ ...value, chips: value.chips.slice(0, -1) })
         }} />
     </div>
+    {list && <datalist id={list}>{focused && recent?.key === queryKey && recent.items.map(address =>
+      !value.chips.includes(address) && <option key={address} value={address} />)}</datalist>}
     {invalid && <p className="text-xs text-rose-600 dark:text-rose-400">请移除格式有误的地址并重新输入。</p>}
   </>
 }
@@ -108,7 +129,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const [alias, setAlias] = useState(draft.fromAddress || '')
   const [hydrated, setHydrated] = useState<MailboxItem>()
   const sender = mailboxId
-  const mailbox = hydrated?.address === sender ? hydrated : mailboxes.find(box => box.id === sender)
+  const mailbox = mailboxes.find(box => box.id === sender) ?? (hydrated?.address === sender ? hydrated : undefined)
   const aliases = mailbox?.aliases?.filter(a => a.enabled) ?? []
   const fromAddress = alias || mailbox?.address || mailboxId
   const aliasAllowed = fromAddress === mailbox?.address || aliases.some(a => a.address === fromAddress)
@@ -366,6 +387,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     } finally {
       void cache.invalidateQueries({ queryKey: ['sent-detail', username] })
       void cache.invalidateQueries({ queryKey: ['sent', username] })
+      void cache.invalidateQueries({ queryKey: ['related', username, mailbox.id] })
       sending.current = false
       setBusy(false)
     }
@@ -416,7 +438,8 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
             <div className="flex items-center justify-between"><label htmlFor={`compose-${name}`}>{labels[name]}</label>
               {name === 'to' && <div className="flex gap-1">{(['cc', 'bcc'] as const).map(k => <Button key={k} variant="ghost" size="xs" aria-expanded={visible[k]} disabled={!!(addresses[k].chips.length || addresses[k].pending)} onClick={() => setVisible({ ...visible, [k]: !visible[k] })}>{labels[k]}</Button>)}</div>}
             </div>
-            <AddressInput name={name} value={addresses[name]} onChange={value => setAddresses(prev => ({ ...prev, [name]: value }))} />
+            <AddressInput name={name} scope={username} mailbox={name === 'bcc' ? undefined : mailbox?.id} mailboxUid={mailbox?.mailboxUid}
+              value={addresses[name]} onChange={value => setAddresses(prev => ({ ...prev, [name]: value }))} />
           </div>)}
         </div>
         <label className="block space-y-1.5"><span>主题</span><input className={field} value={subject} onChange={e => setSubject(e.target.value)} placeholder="邮件主题" /></label>

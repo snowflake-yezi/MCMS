@@ -129,6 +129,10 @@ BEGIN
  EXECUTE format('CREATE INDEX IF NOT EXISTS mcms_sent_search_idx ON mcms_sent_message USING gin(search_text %I.gin_trgm_ops) WHERE deleted_at IS NULL', ext_schema);
 END $$;
 CREATE INDEX IF NOT EXISTS mcms_sent_live_owner_idx ON mcms_sent_message(mailbox_id,mailbox_uid,sent_at DESC,id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS mcms_sent_by_message_id ON mcms_sent_message (mailbox_id, mailbox_uid, message_id)
+    WHERE deleted_at IS NULL AND message_id <> '';
+CREATE INDEX IF NOT EXISTS mcms_sent_by_in_reply_to ON mcms_sent_message (mailbox_id, mailbox_uid, in_reply_to)
+    WHERE deleted_at IS NULL AND in_reply_to <> '' AND length(in_reply_to) <= 512;
 
 CREATE TABLE IF NOT EXISTS mcms_draft_canceled_key (
     owner_key text NOT NULL,
