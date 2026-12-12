@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { act, fireEvent, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
@@ -6,6 +7,50 @@ import { box } from '../../test/fixtures'
 import { mockApi, renderConsole } from '../../test/renderConsole'
 
 const loaded = { id: 'draft', revision: 1, clientKey: 'original', fromMailbox: box.id, to: ['dest@example.org'], text: 'A & B' }
+
+it('pins a late default sender across directory refreshes and respects prevented shortcuts', async () => {
+  const other = { ...box, id: 'another@example.org', address: 'another@example.org' }
+  mockApi(() => ({ routes: {}, mailboxes: [box] }))
+  function Directory() {
+    const [boxes, setBoxes] = useState<typeof box[]>([])
+    return <><button onClick={() => setBoxes(boxes.length ? [other, box] : [box])}>Refresh</button>
+      <ComposeDrawer open username="owner" isAdmin={false} mailboxes={boxes} sessionKey="" onClose={vi.fn()} /></>
+  }
+  renderConsole(<Directory />)
+  const input = screen.getByRole('combobox', { name: '发件邮箱' })
+  fireEvent.click(screen.getByText('Refresh'))
+  expect(input).toHaveValue(box.address)
+  fireEvent.click(screen.getByText('Refresh'))
+  expect(input).toHaveValue(box.address)
+  const submit = vi.spyOn(HTMLFormElement.prototype, 'requestSubmit').mockImplementation(() => {})
+  try {
+    const prevented = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, cancelable: true })
+    prevented.preventDefault()
+    window.dispatchEvent(prevented)
+    fireEvent.click(input)
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })
+    expect(submit).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: 'Enter', ctrlKey: true })
+    expect(submit).toHaveBeenCalledOnce()
+  } finally { submit.mockRestore() }
+})
+
+it('retries early edits once the sender hydrates even if the draft payload is unchanged', async () => {
+  let resolve!: (value: unknown) => void
+  const pending = new Promise(done => { resolve = done })
+  const request = mockApi(url => url.pathname.endsWith('/mailboxes') ? pending : { routes: {}, id: 'draft', revision: 2 })
+  renderConsole(<ComposeDrawer open initialDraft={loaded} username="owner" sessionKey="" isAdmin={false} mailboxes={[]} onClose={vi.fn()} />)
+  vi.useFakeTimers()
+  try {
+    fireEvent.change(screen.getByLabelText('纯文本正文'), { target: { value: 'early edit' } })
+    await act(() => vi.advanceTimersByTimeAsync(1500))
+    expect(request.mock.calls.some(([, method]) => method === 'PUT')).toBe(false)
+    await act(async () => { resolve({ mailboxes: [box] }); await vi.advanceTimersByTimeAsync(20) })
+    await act(() => vi.advanceTimersByTimeAsync(1500))
+    expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/drafts/draft'), 'PUT', expect.objectContaining({ text: 'early edit' }))
+  } finally { vi.useRealTimers() }
+})
+
 async function open(draft: ComposeDraft, status = 'unknown', conflict = 0) {
   const close = vi.fn()
   const request = mockApi((url, method) => {

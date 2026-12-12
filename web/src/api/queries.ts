@@ -151,6 +151,19 @@ export function useMailboxRail(username: string, q: string, unreadOnly: boolean)
   })
 }
 
+export function useMailboxOptions(username: string, enabled: boolean, params: Pick<MailboxQueryParams, 'q' | 'domain' | 'managed'>) {
+  const limit = 30
+  return useInfiniteQuery({
+    queryKey: ['boxes', username, 'picker', params],
+    enabled,
+    initialPageParam: 0,
+    queryFn: ({ signal, pageParam }) => api<MailboxesResponse>(mailboxList({ ...params, limit, offset: pageParam || undefined }), 'GET', undefined, signal),
+    getNextPageParam: (last, _pages, offset) => last.hasMore ? offset + limit : undefined,
+    retry: false,
+    refetchInterval: false,
+  })
+}
+
 export function useMailboxes(username: string, enabled = true, params?: MailboxQueryParams,
   { staleTime = 0, refetchInterval = 10_000 }: { staleTime?: number; refetchInterval?: number | false } = {}) {
   const url = mailboxList(params)

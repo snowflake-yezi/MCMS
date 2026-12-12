@@ -157,13 +157,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
     if (selectedMailbox) boxes.set(selectedMailbox.id, selectedMailbox)
     return [...boxes.values()]
   }, [loadedBoxes, selectedMailbox])
-  const composeBoxes = useMailboxes(scope, draft !== null, undefined, { refetchInterval: false })
-  const senderBoxes = useMemo(() => {
-    const boxes = new Map(mailboxes.map(b => [b.id, b]))
-    if (draft?.senderMailbox) boxes.set(draft.senderMailbox.id, draft.senderMailbox)
-    for (const box of composeBoxes.data?.mailboxes ?? []) boxes.set(box.id, box)
-    return [...boxes.values()]
-  }, [composeBoxes.data, mailboxes, draft?.senderMailbox])
+  const senderBox = draft?.senderMailbox ?? selectedMailbox ?? mailboxes[0]
   const facets = useMemo(() => new Map(base?.domains?.map(d => [d.name, d])), [base])
 
   // Group mailboxes by domain for clean tree in Pane 1
@@ -1167,7 +1161,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
       </article>
       <Modal open={help} onClose={()=>setHelp(false)} size="sm" title="键盘快捷键"><dl className="grid grid-cols-2 gap-2 text-sm">{Object.entries({'j / k':'下一封 / 上一封',c:'写邮件',r:'回复',a:'全部回复',f:'转发',e:'归档','#':'移至回收站',s:'切换星标',u:'切换已读状态','?':'快捷键帮助'}).map(([key,label])=><div className="flex items-center gap-2" key={key}><dt><kbd className="rounded border px-1.5">{key}</kbd></dt><dd>{label}</dd></div>)}</dl></Modal>
       <ComposeDrawer sessionKey={user.sessionKey} open={draft !== null} initialDraft={draft ?? undefined} onClose={() => setDraft(null)}
-        defaultMailbox={selectedBox} mailboxes={senderBoxes} isAdmin={user.admin} username={scope} />
+        defaultMailbox={selectedBox} mailboxes={senderBox ? [senderBox] : []} isAdmin={user.admin} username={scope} />
     </div>
   )
 }

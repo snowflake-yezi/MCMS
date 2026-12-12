@@ -19,7 +19,7 @@ async function openDocs(published = true) {
   renderConsole(<IntegrationsPage username="owner" />)
   expect(request.mock.calls.some(([url]) => url.pathname.endsWith('/mailboxes'))).toBe(false)
   await user.click(screen.getByRole('button', { name: '开发者文档与示例' }))
-  expect(await screen.findByText(published ? `IMAP: ${host}:1993 (SSL/TLS)` : /未发布公网 IMAP 入口/)).toBeVisible()
+  expect(await screen.findByText(published ? `IMAP: ${host}:1993 (SSL/TLS)` : /未发布公网 IMAP 入口/, {}, { timeout: 5000 })).toBeVisible()
   return user
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"mcms/internal/auth"
+	"mcms/internal/domain"
 )
 
 func (api *API) registerUsers(super chi.Router) {
@@ -33,6 +34,8 @@ func (api *API) registerUsers(super chi.Router) {
 func userError(w http.ResponseWriter, err error) {
 	var dbErr *pgconn.PgError
 	switch {
+	case errors.Is(err, domain.ErrChanged):
+		fail(w, 409, "邮箱身份已变更")
 	case errors.Is(err, auth.ErrSelfAdmin), errors.Is(err, auth.ErrLastAdmin), errors.Is(err, auth.ErrInput), errors.Is(err, auth.ErrCredentials):
 		fail(w, 400, err.Error())
 	case errors.Is(err, pgx.ErrNoRows):
@@ -51,7 +54,15 @@ func (api *API) listUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	answer(w, 200, map[string]any{"users": users})
 }
-func (api *API) grantResolver(r *http.Request) (auth.Resolver, error) {
+func (api *API) grantResolver(r *http.Request, grants []string) (auth.Resolver, error) {
+	if len(grants) == 0 {
+		return nil, nil
+	}
+	for _, addr := range grants {
+		if err := api.verifyStaticAccount(r.Context(), strings.ToLower(strings.TrimSpace(addr))); err != nil {
+			return nil, err
+		}
+	}
 	records, err := api.mailboxRecords(r)
 	return func(addr string) (string, bool) { return api.mailboxIdentity(addr, records) }, err
 }
@@ -66,7 +77,7 @@ func (api *API) createUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	resolve, err := api.grantResolver(r)
+	resolve, err := api.grantResolver(r, in.MailboxGrants)
 	if err != nil {
 		userError(w, err)
 		return
@@ -84,7 +95,11 @@ func (api *API) updateUser(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	resolve, err := api.grantResolver(r)
+	var grants []string
+	if in.MailboxGrants != nil {
+		grants = *in.MailboxGrants
+	}
+	resolve, err := api.grantResolver(r, grants)
 	if err != nil {
 		userError(w, err)
 		return

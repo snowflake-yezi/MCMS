@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"mcms/internal/auth"
 	"mcms/internal/domain"
@@ -267,6 +268,80 @@ func TestPasswordResetLoginFence(t *testing.T) {
 	}
 }
 
+func TestMailboxResetAfterMiddleware(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.a.test", "", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Directory: dir, Store: inbox.New(pool), Ops: ops.New(pool), Auth: auth.New(pool)}
+	for _, migrate := range []func(context.Context) error{api.Auth.Migrate, api.Store.Migrate, api.Ops.Migrate} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const addr = "box@a.test"
+	var uid string
+	if err := pool.QueryRow(ctx, `WITH d AS (INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('a','a.test',true,'[]') RETURNING id)
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) SELECT $1,id,'acct' FROM d RETURNING mailbox_uid`, addr).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	rec := auth.SessionRecord{Username: addr, Role: auth.Member, AuthSource: auth.Mailbox, MailboxBindings: map[string]string{addr: uid}, CredVersion: 1, ExpiresAt: time.Now().Add(time.Hour), TokenHash: auth.TokenHash("token")}
+	if err := api.Auth.CreateSession(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = api.Auth.LoadSession(ctx, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := context.WithValue(ctx, sessionKey{}, sessionFromRecord(rec))
+	router := chi.NewRouter()
+	router.HandleFunc("/mailboxes/{mailbox}/messages/{id}", api.message)
+	if _, found, err := api.Store.ResolveMailbox(ctx, api.sessionMailboxScope(sessionFromRecord(rec), false), addr); err != nil || !found {
+		t.Fatal("valid session was rejected", err)
+	}
+	for _, reset := range []string{"cred_reset_pending=true", "cred_version=2,cred_reset_pending=false"} {
+		if _, err := pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET `+reset); err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPatch} {
+			r := httptest.NewRequestWithContext(cached, method, "/mailboxes/"+addr+"/messages/one", strings.NewReader(`{"unread":false}`))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != 409 || !strings.Contains(w.Body.String(), "邮箱身份已变更") {
+				t.Fatalf("%s %s: %d %s", reset, method, w.Code, w.Body)
+			}
+		}
+		for _, tc := range []struct {
+			handle     http.HandlerFunc
+			path, body string
+		}{
+			{api.listBoxes, "/mailboxes", ""}, {api.listMessages, "/messages?mailbox=" + addr, ""}, {api.listMessages, "/messages", ""},
+			{api.drafts, "/drafts?mailbox=" + addr, ""}, {api.drafts, "/drafts", `{"mailboxId":"box@a.test"}`},
+			{api.sendMessage, "/send", `{"fromMailbox":"box@a.test","to":["to@a.test"],"subject":"stale"}`},
+			{api.listSent, "/sent", ""}, {api.countSent, "/sent/count", ""},
+		} {
+			method := "GET"
+			if tc.body != "" {
+				method = "POST"
+			}
+			r := httptest.NewRequestWithContext(cached, method, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			tc.handle(w, r)
+			if w.Code != 409 {
+				t.Fatalf("%s %s: %d %s", reset, tc.path, w.Code, w.Body)
+			}
+		}
+		_, err := api.Ops.SendMail(ctx, ops.SendMailInput{MailboxID: addr, MailboxUID: uid, FromAddress: addr, To: []string{"to@a.test"}, Subject: "stale", CredVersion: &rec.CredVersion})
+		if !errors.Is(err, ops.ErrUnauthorizedSender) {
+			t.Fatal("reservation accepted stale credentials", err)
+		}
+	}
+}
+
 func TestStaticAccountReplacement(t *testing.T) {
 	pool := openAPITestDB(t)
 	ctx := t.Context()
@@ -283,7 +358,11 @@ func TestStaticAccountReplacement(t *testing.T) {
 	must(sent.Migrate(ctx))
 	must(index.Migrate(ctx))
 	var generation atomic.Int32
+	var unrelated atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if name, _, _ := r.BasicAuth(); name == "other@example.test" {
+			unrelated.Add(1)
+		}
 		fmt.Fprintf(w, `{"apiUrl":"/api","downloadUrl":"/{accountId}/{blobId}","primaryAccounts":{"urn:ietf:params:jmap:mail":"acct%d"}}`, generation.Load())
 	}))
 	defer srv.Close()
@@ -291,13 +370,20 @@ func TestStaticAccountReplacement(t *testing.T) {
 	http.DefaultTransport = srv.Client().Transport
 	defer func() { http.DefaultTransport = oldTransport }()
 	const address = "static@example.test"
-	api := API{Auth: store, JMAPURL: srv.URL, Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: address}}}}
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.example.test", "", "", nil, nil)
+	must(err)
+	api := API{Directory: dir, Ops: sent, Auth: store, JMAPURL: srv.URL, loginSlots: make(chan struct{}, 1), Config: receiveconfig.Config{Mailboxes: []receiveconfig.Mailbox{{Address: address}}}}
 	c, err := stalwart.New(srv.URL, address, "password")
 	must(err)
 	api.AddStaticClient(address, c)
+	other, err := stalwart.New(srv.URL, "other@example.test", "password")
+	must(err)
+	api.AddStaticClient("other@example.test", other)
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	api.ManagedClients(work, "", "")(nil)
+	api.Store = index
+	unrelated.Store(0)
 	req := httptest.NewRequest("GET", "/", nil)
 	before, err := api.mailboxRecords(req)
 	must(err)
@@ -318,6 +404,22 @@ func TestStaticAccountReplacement(t *testing.T) {
 	_, err = index.Search(ctx, q)
 	must(err)
 	generation.Add(1)
+	cached, err := api.mailboxRecords(req)
+	must(err)
+	if cached[address].MailboxUID != prior {
+		t.Fatal("ordinary directory read probed the upstream account")
+	}
+	post := func(handler http.HandlerFunc, body string, want int) {
+		t.Helper()
+		r := httptest.NewRequestWithContext(context.WithValue(ctx, sessionKey{}, sessionFromRecord(rec)), "POST", "/", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler(w, r)
+		if w.Code != want {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	post(api.sendMessage, `{"fromMailbox":"static@example.test","to":["to@example.test"],"subject":"stale"}`, 409)
 	after, err := api.mailboxRecords(req)
 	must(err)
 	if api.clientForUID(address, prior) != nil || api.clientForUID(address, after[address].MailboxUID) == nil {
@@ -341,6 +443,18 @@ func TestStaticAccountReplacement(t *testing.T) {
 	scope, ok := api.authorizedMailboxes(httptest.NewRecorder(), req.WithContext(context.WithValue(ctx, sessionKey{}, active)))
 	if !ok || len(scope.ids) != 0 {
 		t.Fatal("old grant survived replacement")
+	}
+	generation.Add(1)
+	post(api.login, `{"username":"static@example.test","password":"password"}`, 401)
+	if api.clientForUID(address, after[address].MailboxUID) != nil {
+		t.Fatal("login retained old UID")
+	}
+	generation.Add(1)
+	post(api.createUser, `{"username":"member","password":"member-password","mailboxGrants":["static@example.test"]}`, 409)
+	var account string
+	must(pool.QueryRow(ctx, `SELECT account_id FROM mcms_static_mailbox WHERE address=$1`, address).Scan(&account))
+	if account != "acct3" || unrelated.Load() != 0 {
+		t.Fatal(account, unrelated.Load())
 	}
 }
 

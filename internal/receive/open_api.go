@@ -126,6 +126,19 @@ func (api *API) requireAnyScope(next http.HandlerFunc, scopes ...string) http.Ha
 	}
 }
 
+func (api *API) openMailboxScope(key integration.APIKey, target ...string) inbox.MailboxScope {
+	s := api.mailboxScopeBase(target...)
+	s.Domains = key.AllowedDomains
+	s.RestrictAliasDomains = len(s.Domains) > 0
+	s.AllManaged = len(s.Domains) == 0
+	for addr := range s.StaticOwners {
+		if !key.AllowsAddress(addr) {
+			delete(s.StaticOwners, addr)
+		}
+	}
+	return s
+}
+
 // Static identities come from the currently admitted client registry. A row
 // left in the database by a removed or isolated client is insufficient.
 func (api *API) openStaticOwners(key integration.APIKey, dom, box string, excluded []string) map[string]string {
@@ -147,6 +160,19 @@ func openAddressAllowed(key integration.APIKey, addr, dom, box string, excluded 
 func (api *API) resolveOpenScope(ctx context.Context, key integration.APIKey, dom, box string) ([]string, map[string]string, map[string]domain.MailboxRecord, bool, error) {
 	dom = strings.ToLower(strings.TrimSpace(dom))
 	box = strings.ToLower(strings.TrimSpace(box))
+	if box != "" {
+		s := api.openMailboxScope(key, box)
+		if api.persisted(s) {
+			if !openAddressAllowed(key, box, dom, box, s.ExcludedAddresses) {
+				return nil, nil, nil, false, nil
+			}
+			b, found, err := api.Store.ResolveMailbox(ctx, s, box)
+			if err != nil || !found {
+				return nil, nil, nil, false, err
+			}
+			return []string{box}, map[string]string{box: b.MailboxUID}, map[string]domain.MailboxRecord{box: b.MailboxRecord}, true, nil
+		}
+	}
 	var excluded []string
 	var records map[string]domain.MailboxRecord
 	if api.Directory != nil {
@@ -314,6 +340,11 @@ func (api *API) openListMailboxes(w http.ResponseWriter, r *http.Request) {
 	page, err := parseMailboxPage(r.URL.Query())
 	if err != nil {
 		fail(w, 400, err.Error())
+		return
+	}
+	s := api.openMailboxScope(key, page.target()...)
+	if api.persisted(s) {
+		api.writeSQLMailboxPage(w, r, page, s)
 		return
 	}
 	ids, owners, records, _, err := api.resolveOpenScope(r.Context(), key, "", page.address)
@@ -601,25 +632,6 @@ func (api *API) openDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, map[string]any{"deleted": true, "address": address})
 }
 
-func (api *API) openHasOnlyPersistedMailboxes(key integration.APIKey) bool {
-	if api.Auth != nil {
-		return true
-	}
-	for _, box := range api.Config.Mailboxes {
-		if key.AllowsAddress(box.Address) {
-			return false
-		}
-	}
-	api.boxesMutex.RLock()
-	defer api.boxesMutex.RUnlock()
-	for addr, entry := range api.Clients {
-		if entry.static && key.AllowsAddress(addr) {
-			return false
-		}
-	}
-	return true
-}
-
 func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 	if api.Store == nil {
 		fail(w, 503, "索引尚未就绪")
@@ -657,6 +669,10 @@ func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 	key := api.openKey(r)
 	box := strings.ToLower(strings.TrimSpace(params.Get("mailbox")))
 	dom := strings.ToLower(strings.TrimSpace(params.Get("domain")))
+	s := api.openMailboxScope(key, box)
+	if box == "" {
+		s = api.openMailboxScope(key)
+	}
 	if api.Directory != nil {
 		query.ExcludedAddresses = api.Directory.ExcludedAddresses()
 	}
@@ -664,9 +680,9 @@ func (api *API) openListMessages(w http.ResponseWriter, r *http.Request) {
 	case dom != "" && !key.AllowsDomain(dom):
 		answer(w, 200, inbox.Result{Items: []inbox.Item{}})
 		return
-	case box == "" && api.Directory != nil && api.openHasOnlyPersistedMailboxes(key):
-		query.ScopeStaticOwners = api.openStaticOwners(key, dom, "", query.ExcludedAddresses)
-		query.ScopeDomains = key.AllowedDomains
+	case box == "" && api.persisted(s):
+		query.ScopeStaticOwners = s.StaticOwners
+		query.ScopeDomains = s.Domains
 		if dom != "" {
 			query.ScopeDomains = []string{dom}
 		}

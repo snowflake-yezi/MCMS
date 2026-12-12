@@ -62,6 +62,7 @@ type API struct {
 	Config                                                    receiveconfig.Config
 	Store                                                     *inbox.Store
 	Clients                                                   map[string]clientEntry
+	staticAddresses                                           []string
 	Directory                                                 *domain.Directory
 	Registry                                                  *domain.Registry
 	Integrations                                              *integration.Store
@@ -78,6 +79,7 @@ type API struct {
 	failures                                                  map[string]failureWindow
 	sweep                                                     time.Time
 	refreshStatic                                             func(context.Context) error
+	probeStatic                                               func(context.Context, string) error
 }
 
 func (api *API) serverContext() context.Context {
@@ -428,6 +430,12 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if matched == nil {
+		if err := api.verifyStaticAccount(r.Context(), strings.ToLower(strings.TrimSpace(form.Username))); err != nil {
+			fail(w, 401, "账号或密码错误")
+			return
+		}
+	}
 	// Capture identities before checking credentials. A concurrent replacement must
 	// invalidate the resulting session, never bind old credentials to the new UID.
 	var records map[string]domain.MailboxRecord
@@ -538,9 +546,6 @@ func (api *API) mailboxRecords(r *http.Request) (map[string]domain.MailboxRecord
 		}
 	}
 	if api.refreshStatic != nil {
-		if err := api.refreshStatic(r.Context()); err != nil {
-			return nil, err
-		}
 		api.boxesMutex.RLock()
 		defer api.boxesMutex.RUnlock()
 		for addr, entry := range api.Clients {
@@ -583,6 +588,7 @@ func (api *API) bindingsMatch(active session, records map[string]domain.MailboxR
 
 // The address list, bound UIDs and alias records come from one directory snapshot.
 type mailboxScope struct {
+	directory   *inbox.MailboxScope
 	draftOwner  string
 	senderScope []string
 	ids         []string
@@ -593,6 +599,133 @@ type mailboxScope struct {
 
 func (api *API) authorizedMailboxes(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
 	return api.authorizedMailboxPage(w, r, mailboxPage{})
+}
+
+// ManagedClients captures static templates before managed clients are added.
+// Only a live, admitted client can authorize a persisted static identity.
+func (api *API) mailboxScopeBase(target ...string) inbox.MailboxScope {
+	s := inbox.MailboxScope{StaticOwners: map[string]string{}}
+	if api.Directory != nil {
+		s.ExcludedAddresses = api.Directory.ExcludedAddresses()
+	}
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	add := func(addr string) {
+		if e := api.Clients[addr]; e.static && e.uid != "" {
+			s.StaticOwners[addr] = e.uid
+		}
+	}
+	if len(target) > 0 {
+		add(target[0])
+	} else if api.staticAddresses != nil {
+		for _, addr := range api.staticAddresses {
+			add(addr)
+		}
+	} else {
+		for addr := range api.Clients {
+			add(addr)
+		}
+	}
+	return s
+}
+
+func (active session) credentialCheck() *inbox.MailboxCredentialCheck {
+	if active.identity.AuthSource != auth.Mailbox {
+		return nil
+	}
+	addr := active.identity.Username
+	return &inbox.MailboxCredentialCheck{Address: addr, MailboxUID: active.MailboxUIDs[addr], CredVersion: active.identity.CredVersion}
+}
+
+func (api *API) sessionMailboxScope(active session, requireManaged bool, target ...string) inbox.MailboxScope {
+	s := api.mailboxScopeBase(target...)
+	s.AllManaged = active.role() == auth.SuperAdmin
+	if active.role() == auth.DomainAdmin {
+		s.Domains = active.identity.DomainGrants
+		s.RestrictAliasDomains = len(s.Domains) > 0
+	}
+	s.MailboxSessionCheck = active.credentialCheck()
+	s.ExplicitOwners = active.MailboxUIDs
+	s.RequireManaged = requireManaged
+	return s
+}
+
+func (api *API) persisted(s inbox.MailboxScope) bool {
+	if api.Store == nil || api.Directory == nil {
+		return false
+	}
+	if api.Auth != nil {
+		return true
+	}
+	allowed := func(addr string) bool {
+		return s.AllManaged || slices.Contains(s.Domains, addressDomain(addr)) || (!s.RequireManaged && s.ExplicitOwners[addr] != "")
+	}
+	for _, mb := range api.Config.Mailboxes {
+		if allowed(mb.Address) {
+			return false
+		}
+	}
+	for addr, uid := range s.StaticOwners {
+		if allowed(addr) && strings.HasPrefix(uid, "static:") {
+			return false
+		}
+	}
+	return true
+}
+
+func (api *API) mailboxSession(w http.ResponseWriter, r *http.Request) (session, bool) {
+	active, ok := api.currentSession(r)
+	if !ok {
+		fail(w, 401, "请先登录")
+		return active, false
+	}
+	if api.principal(active) == "" {
+		fail(w, 403, "登录身份已变更")
+		return active, false
+	}
+	return active, true
+}
+
+func mailboxReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		fail(w, 409, "邮箱身份已变更")
+		return
+	}
+	fail(w, 503, "暂时无法读取索引")
+}
+
+func (api *API) resolveOne(w http.ResponseWriter, r *http.Request, s inbox.MailboxScope, box string) (mailboxScope, bool) {
+	result := mailboxScope{directory: &s, owners: map[string]string{}, records: map[string]domain.MailboxRecord{}}
+	b, found, err := api.Store.ResolveMailbox(r.Context(), s, box)
+	if err != nil {
+		mailboxReadError(w, err)
+		return result, false
+	}
+	if found && b.Address == box {
+		result.ids = []string{box}
+		result.owners[box] = b.MailboxUID
+		result.records[box] = b.MailboxRecord
+	}
+	return result, true
+}
+
+func (api *API) authorizedBox(w http.ResponseWriter, r *http.Request, box string) (mailboxScope, bool) {
+	if box == "" {
+		return api.authorizedMailboxes(w, r)
+	}
+	active, ok := api.mailboxSession(w, r)
+	if !ok {
+		return mailboxScope{}, false
+	}
+	s := api.sessionMailboxScope(active, false, box)
+	if !api.persisted(s) {
+		return api.authorizedMailboxes(w, r)
+	}
+	result, ok := api.resolveOne(w, r, s, box)
+	result.user = active.user
+	result.draftOwner = api.principal(active)
+	result.senderScope = active.senderDomains()
+	return result, ok
 }
 
 func (api *API) authorizedMailboxPage(w http.ResponseWriter, r *http.Request, page mailboxPage) (mailboxScope, bool) {
@@ -634,9 +767,7 @@ func (api *API) resolveMailboxScope(r *http.Request, active session) (mailboxSco
 	if scope.draftOwner == "" {
 		return scope, 403, "登录身份已变更"
 	}
-	if active.role() == auth.DomainAdmin {
-		scope.senderScope = append([]string{}, active.identity.DomainGrants...)
-	}
+	scope.senderScope = active.senderDomains()
 	if !active.user.Admin && active.identity.AuthSource != auth.DBUser {
 		if !api.bindingsMatch(active, records) {
 			return scope, 403, "邮箱身份已变更，请重新登录"
@@ -696,6 +827,13 @@ type mailboxPage struct {
 	limit, offset                int
 }
 
+func (p mailboxPage) target() []string {
+	if p.exact {
+		return []string{p.address}
+	}
+	return nil
+}
+
 func parseMailboxPage(params url.Values) (mailboxPage, error) {
 	normalized := func(key string) string { return strings.ToLower(strings.TrimSpace(params.Get(key))) }
 	p := mailboxPage{
@@ -747,6 +885,15 @@ func usageRatio(b mailboxSummary) float64 {
 func (p mailboxPage) compare(a, b mailboxSummary) int {
 	var c int
 	switch p.order {
+	case "", "address":
+		if p.term != "" && a.Address != b.Address {
+			if a.Address == p.term {
+				return -1
+			}
+			if b.Address == p.term {
+				return 1
+			}
+		}
 	case "unread":
 		c = cmp.Compare(b.UnreadCount, a.UnreadCount)
 	case "usage":
@@ -767,6 +914,15 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 	page, err := parseMailboxPage(r.URL.Query())
 	if err != nil {
 		fail(w, 400, err.Error())
+		return
+	}
+	active, ok := api.mailboxSession(w, r)
+	if !ok {
+		return
+	}
+	sqlScope := api.sessionMailboxScope(active, page.managed, page.target()...)
+	if api.persisted(sqlScope) {
+		api.writeSQLMailboxPage(w, r, page, sqlScope)
 		return
 	}
 	scope, ok := api.authorizedMailboxPage(w, r, page)
@@ -790,6 +946,28 @@ func (api *API) listBoxes(w http.ResponseWriter, r *http.Request) {
 	api.writeMailboxPage(w, r, page, ids, records, stats, scope.allowsSender, api.openConnectionInfo())
 }
 
+func (api *API) writeSQLMailboxPage(w http.ResponseWriter, r *http.Request, page mailboxPage, s inbox.MailboxScope) {
+	p, err := api.Store.ListMailboxesPage(r.Context(), s, inbox.MailboxListQuery{Q: page.term, Domain: page.domain, Address: page.address, Exact: page.exact, UnreadOnly: page.unread, Sort: page.order, Limit: page.limit, Offset: page.offset})
+	if err != nil {
+		mailboxReadError(w, err)
+		return
+	}
+	boxes := make([]mailboxSummary, 0, len(p.Mailboxes))
+	for _, b := range p.Mailboxes {
+		boxes = append(boxes, publicMailbox(b.Address, b.MailboxRecord, b.Stats, b.Aliases))
+	}
+	body := map[string]any{"mailboxes": boxes, "summary": p.Summary, "domains": p.Domains, "total": p.Total, "totalAll": p.TotalAll, "hasMore": p.HasMore, "defaultQuotaBytes": p.DefaultQuotaBytes, "mxHost": api.Directory.MXHost()}
+	if c := api.openConnectionInfo(); len(c) > 0 {
+		body["connection"] = c
+	}
+	answer(w, 200, body)
+}
+
+func publicMailbox(id string, rec domain.MailboxRecord, st inbox.MailboxStats, aliases []domain.MailboxAlias) mailboxSummary {
+	return mailboxSummary{ID: id, Address: id, Domain: addressDomain(id), Description: rec.Description, UsedBytes: rec.UsedBytes, QuotaBytes: rec.QuotaBytes, Aliases: aliases,
+		MessageCount: st.TotalCount, UnreadCount: st.UnreadCount, StarredCount: st.StarredCount, InboxCount: st.InboxCount, InboxUnread: st.InboxUnread, ArchiveCount: st.ArchiveCount, JunkCount: st.JunkCount, TrashCount: st.TrashCount, LastReceivedAt: st.LastReceivedAt}
+}
+
 func (api *API) writeMailboxPage(w http.ResponseWriter, r *http.Request, page mailboxPage, ids []string, records map[string]domain.MailboxRecord, stats map[string]inbox.MailboxStats, allowsAlias func(string) bool, connection map[string]any) {
 	boxes := make([]mailboxSummary, 0, len(ids))
 	var used, quota, aliasCount int64
@@ -806,24 +984,7 @@ func (api *API) writeMailboxPage(w http.ResponseWriter, r *http.Request, page ma
 		if aliases == nil {
 			aliases = []domain.MailboxAlias{}
 		}
-		box := mailboxSummary{
-			ID:             id,
-			Address:        id,
-			Domain:         domainName,
-			Description:    rec.Description,
-			UsedBytes:      rec.UsedBytes,
-			QuotaBytes:     rec.QuotaBytes,
-			Aliases:        aliases,
-			MessageCount:   st.TotalCount,
-			UnreadCount:    st.UnreadCount,
-			StarredCount:   st.StarredCount,
-			InboxCount:     st.InboxCount,
-			InboxUnread:    st.InboxUnread,
-			ArchiveCount:   st.ArchiveCount,
-			JunkCount:      st.JunkCount,
-			TrashCount:     st.TrashCount,
-			LastReceivedAt: st.LastReceivedAt,
-		}
+		box := publicMailbox(id, rec, st, aliases)
 		if page.matches(box) {
 			boxes = append(boxes, box)
 		}
@@ -897,18 +1058,11 @@ func (api *API) writeMailboxPage(w http.ResponseWriter, r *http.Request, page ma
 	answer(w, 200, body)
 }
 func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
-	ids := scope.ids
+	params := r.URL.Query()
+	box := params.Get("mailbox")
+	active, ok := api.mailboxSession(w, r)
 	if !ok {
 		return
-	}
-	params := r.URL.Query()
-	if box := params.Get("mailbox"); box != "" {
-		if !has(ids, box) {
-			fail(w, 404, "找不到邮箱")
-			return
-		}
-		ids = []string{box}
 	}
 	limit, offset := 30, 0
 	var err error
@@ -926,15 +1080,9 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if api.Store == nil {
-		fail(w, 503, "索引尚未就绪")
-		return
-	}
-	if len(ids) <= 8 {
-		api.promoteMailboxes(ids...)
-	}
 	query := inbox.Query{
-		Sender: params.Get("sender"), Domain: params.Get("domain"), After: params.Get("after"), Before: params.Get("before"), Text: params.Get("q"),
+		MailboxSessionCheck: active.credentialCheck(),
+		Sender:              params.Get("sender"), Domain: params.Get("domain"), After: params.Get("after"), Before: params.Get("before"), Text: params.Get("q"),
 		Folder:             params.Get("folder"),
 		UnreadOnly:         params.Get("unread") == "true",
 		StarredOnly:        params.Get("starred") == "true",
@@ -945,7 +1093,44 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 	if api.Directory != nil {
 		query.ExcludedAddresses = api.Directory.ExcludedAddresses()
 	}
-	scope.applySearchScope(&query, params.Get("mailbox"), api.Directory != nil)
+	if box == "" {
+		s := api.sessionMailboxScope(active, false)
+		if api.persisted(s) {
+			query.ScopeAll = s.AllManaged
+			query.ScopeDomains = s.Domains
+			query.ScopeStaticOwners = s.StaticOwners
+			query.ScopeBindings = s.ExplicitOwners
+			query.MailboxIDs = slices.Collect(maps.Keys(s.ExplicitOwners))
+			if !s.AllManaged && len(s.Domains) == 0 && len(query.MailboxIDs) <= 8 {
+				api.promoteMailboxes(query.MailboxIDs...)
+			}
+		} else {
+			scope, ok := api.authorizedMailboxes(w, r)
+			if !ok {
+				return
+			}
+			query.MailboxIDs, query.Owners = scope.ids, scope.owners
+			if len(scope.ids) <= 8 {
+				api.promoteMailboxes(scope.ids...)
+			}
+		}
+	} else {
+		scope, ok := api.authorizedBox(w, r, box)
+		if !ok {
+			return
+		}
+		if !has(scope.ids, box) {
+			fail(w, 404, "找不到邮箱")
+			return
+		}
+		api.promoteMailboxes(box)
+		query.MailboxIDs = []string{box}
+		query.Owners = map[string]string{box: scope.owners[box]}
+	}
+	if api.Store == nil {
+		fail(w, 503, "索引尚未就绪")
+		return
+	}
 	result, err := api.Store.Search(r.Context(), query)
 	if errors.Is(err, inbox.ErrMailboxChanged) {
 		fail(w, 409, "邮箱身份已变更")
@@ -962,47 +1147,6 @@ func (api *API) listMessages(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, result)
 }
 
-// Domain grants follow live ownership. Individual grants remain bound to a UID.
-func (scope mailboxScope) applySearchScope(q *inbox.Query, box string, persisted bool) {
-	if box != "" {
-		q.MailboxIDs = []string{box}
-		q.Owners = map[string]string{box: scope.owners[box]}
-		return
-	}
-	if persisted && (scope.user.Admin || len(scope.senderScope) > 0) {
-		staticOwners := map[string]string{}
-		var extra []string
-		var bindings map[string]string
-		for _, addr := range scope.ids {
-			uid := scope.owners[addr]
-			if strings.HasPrefix(uid, "static:") {
-				persisted = false
-				break
-			}
-			if scope.records[addr].DomainID == "" {
-				staticOwners[addr] = uid
-			}
-			if !scope.user.Admin && !slices.Contains(scope.senderScope, addressDomain(addr)) {
-				if bindings == nil {
-					bindings = make(map[string]string)
-				}
-				bindings[addr] = uid
-				extra = append(extra, addr)
-			}
-		}
-		if persisted {
-			q.ScopeAll = scope.user.Admin
-			q.ScopeDomains = scope.senderScope
-			q.ScopeStaticOwners = staticOwners
-			q.MailboxIDs = extra
-			q.ScopeBindings = bindings
-			return
-		}
-	}
-	q.MailboxIDs = scope.ids
-	q.Owners = scope.owners
-}
-
 func sessionFromRecord(rec auth.SessionRecord) session {
 	return session{identity: rec, MailboxUIDs: rec.MailboxBindings, user: receiveconfig.User{Name: rec.Username, Admin: rec.Role == auth.SuperAdmin, Mailboxes: slices.Sorted(maps.Keys(rec.MailboxBindings))}, expires: rec.ExpiresAt}
 }
@@ -1015,6 +1159,16 @@ func (s session) role() string {
 	}
 	return auth.Member
 }
+
+// Revoking the last domain leaves a domain admin with no sender authority.
+// A nil sender filter, in contrast, means unrestricted.
+func (s session) senderDomains() []string {
+	if s.role() == auth.DomainAdmin {
+		return append([]string{}, s.identity.DomainGrants...)
+	}
+	return nil
+}
+
 func (s session) allowDomain(name string) bool {
 	return s.role() == auth.SuperAdmin || (s.role() == auth.DomainAdmin && slices.Contains(s.identity.DomainGrants, name))
 }

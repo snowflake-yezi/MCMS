@@ -9,7 +9,9 @@ import (
 	"mcms/internal/auth"
 	"mcms/internal/domain"
 	"mcms/internal/inbox"
+	"mcms/internal/integration"
 	"mcms/internal/ops"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -307,6 +309,129 @@ func TestMailboxExactAndManagedScope(t *testing.T) {
 		if strings.HasPrefix(tc.query, "managed=true&limit") && !slices.Equal(got.Domains, []domainSummary{{Name: "managed.test", Count: 2}}) {
 			t.Fatalf("%s facets: %+v", tc.query, got.Domains)
 		}
+	}
+}
+
+func TestMailboxAliasAuthority(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.a.test", "", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Directory: dir, Store: inbox.New(pool), Ops: ops.New(pool), Integrations: integration.New(pool)}
+	for _, migrate := range []func(context.Context) error{api.Store.Migrate, api.Ops.Migrate, api.Integrations.Migrate} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_outbound_relay(id,name,host,port,security) VALUES('smtp','test','127.0.0.1',$1,'plain')`, ln.Addr().(*net.TCPAddr).Port); err != nil {
+		t.Fatal(err)
+	}
+	const addr = "support@a.test"
+	var uid string
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('a','a.test',true,'[]'); INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('other@a.test','a','other')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,aliases) VALUES ($1,'a','support','[{"address":"help@b.test","enabled":true}]') RETURNING mailbox_uid`, addr).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.Register(router)
+	for _, name := range []string{"member", "mailbox", "domain", "restricted key", "unrestricted key"} {
+		t.Run(name, func(t *testing.T) {
+			restricted := name == "domain" || name == "restricted key"
+			var domains []string
+			if restricted {
+				domains = []string{"a.test"}
+			}
+			prefix, token := "/api/v1", ""
+			if strings.HasSuffix(name, "key") {
+				k, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: name, Scopes: []string{"messages:send", "mailboxes:read"}, AllowedDomains: domains})
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefix, token = "/open/v1", k.Token
+			} else {
+				rec := auth.SessionRecord{Username: name, UserID: name, Role: auth.Member, AuthSource: auth.DBUser, MailboxBindings: map[string]string{addr: uid}, ExpiresAt: time.Now().Add(time.Hour)}
+				if name == "mailbox" {
+					rec.Username, rec.AuthSource, rec.CredVersion = addr, auth.Mailbox, 1
+				}
+				if name == "domain" {
+					rec.Role, rec.DomainGrants = auth.DomainAdmin, domains
+				}
+				api.sessions[sha256.Sum256([]byte(name))] = sessionFromRecord(rec)
+			}
+			request := func(path, body string) *httptest.ResponseRecorder {
+				method := "GET"
+				if body != "" {
+					method = "POST"
+				}
+				r := httptest.NewRequest(method, prefix+path, strings.NewReader(body))
+				r.Header.Set("Content-Type", "application/json")
+				if token != "" {
+					r.Header.Set("Authorization", "Bearer "+token)
+				} else {
+					r.AddCookie(&http.Cookie{Name: "mcms_session", Value: name})
+				}
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				return w
+			}
+			for _, q := range []string{"", "?q=help", "?address=support@a.test&limit=1"} {
+				w := request("/mailboxes"+q, "")
+				var p struct {
+					Total, TotalAll int
+					Summary         inbox.MailboxTotals
+					Domains         []domainSummary
+				}
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || strings.Contains(w.Body.String(), "help@b.test") == restricted {
+					t.Fatal(q, w.Code, w.Body)
+				}
+				if q == "?q=help" && (p.Total == 0) != restricted {
+					t.Fatal(w.Body)
+				}
+				if strings.Contains(q, "address=") && (p.TotalAll != 1 || p.Summary.MailboxCount != 1 || len(p.Domains) != 1 || p.Domains[0].Count != 1) {
+					t.Fatal(w.Body)
+				}
+			}
+			if token == "" {
+				if w := request("/send/capabilities", ""); w.Code != 200 || strings.Contains(w.Body.String(), "b.test") == restricted {
+					t.Fatal(w.Code, w.Body)
+				}
+			}
+			send := func() *httptest.ResponseRecorder {
+				return request("/messages/send", `{"fromMailbox":"support@a.test","fromAddress":"help@b.test","to":["to@other.test"],"subject":"test"}`)
+			}
+			if restricted {
+				if w := send(); w.Code != 403 {
+					t.Fatal(w.Code, w.Body)
+				}
+				return
+			}
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- send() }()
+			ln.SetDeadline(time.Now().Add(5 * time.Second))
+			conn, err := ln.Accept()
+			if err != nil {
+				select {
+				case w := <-done:
+					t.Fatal(w.Code, w.Body)
+				default:
+					t.Fatal(err)
+				}
+			}
+			defer conn.Close()
+			acceptAliasMail(t, conn, "help@b.test")
+			if w := <-done; w.Code != 200 {
+				t.Fatal(w.Code, w.Body)
+			}
+		})
 	}
 }
 

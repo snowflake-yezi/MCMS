@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
-import { useDomains, useMailboxes, usePlatformUsers } from '../api/queries'
+import { useDomains, usePlatformUsers } from '../api/queries'
+import { MailboxPicker } from '../components/ui/MailboxPicker'
 import type { PlatformUser, Role } from '../api/types'
 import { fieldClass } from '../components/AccountSecurity'
 import { Badge } from '../components/ui/Badge'
@@ -22,7 +23,6 @@ type Change = { path: string; method: 'POST' | 'PATCH' | 'DELETE'; body?: object
 export function UsersPage({ username, userId }: { username: string; userId?: string }) {
   const users = usePlatformUsers(username)
   const domains = useDomains(username, true)
-  const boxes = useMailboxes(username, true)
   const toast = useToast()
   const cache = useQueryClient()
   const [action, setAction] = useState<Action | null>(null)
@@ -226,7 +226,8 @@ export function UsersPage({ username, userId }: { username: string; userId?: str
             <GrantChoices
               label="授权邮箱"
               values={mailboxGrants}
-              options={boxes.data?.mailboxes.map((b) => b.address) ?? []}
+              username={username}
+              options={[]}
               change={(v) => {
                 setBoxes(v)
                 setDirty((d) => ({ ...d, boxes: true }))
@@ -293,11 +294,13 @@ export function UsersPage({ username, userId }: { username: string; userId?: str
 
 function GrantChoices({
   label,
+  username,
   values,
   options,
   change,
 }: {
   label: string
+  username?: string
   values: string[]
   options: string[]
   change: (values: string[]) => void
@@ -305,6 +308,8 @@ function GrantChoices({
   return (
     <fieldset>
       <legend>{label}</legend>
+      {username && <MailboxPicker username={username} label="添加授权邮箱" placeholder="搜索并添加邮箱" value=""
+        onChange={address => { if (!values.includes(address)) change([...values, address]) }} />}
       <div className="flex flex-wrap gap-2">
         {Array.from(new Set([...options, ...values])).map((v) => (
           <label key={v} className="flex items-center gap-1">

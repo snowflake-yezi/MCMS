@@ -121,7 +121,8 @@ type MailboxStats struct {
 }
 
 type Query struct {
-	MessageID string
+	MailboxSessionCheck *MailboxCredentialCheck
+	MessageID           string
 	// ScopeBindings pins explicit grants outside ScopeDomains to their authorized incarnation.
 	ScopeBindings     map[string]string
 	ExcludedAddresses []string
@@ -269,7 +270,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	}
 	args := []any{query.MailboxIDs}
 	filters := []string{"mailbox_id = ANY($1::text[])"}
-	joinScope := query.Owners == nil && (query.ScopeAll || len(query.ScopeDomains) > 0)
+	joinScope := query.Owners == nil && (query.ScopeAll || len(query.ScopeDomains) > 0 || query.ScopeBindings != nil)
 	ownerColumn, ownerJoin := "''::text", ""
 	if joinScope {
 		ownerColumn = "owner.mailbox_uid"
@@ -397,6 +398,9 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 			return result, err
 		}
 		defer tx.Rollback(ctx)
+		if err := query.MailboxSessionCheck.verify(ctx, tx); err != nil {
+			return result, err
+		}
 		if err := verifyOwners(ctx, tx, bindings); err != nil {
 			return result, err
 		}
@@ -629,10 +633,10 @@ func (store *Store) DailyVolume(ctx context.Context, mailboxes []string, days in
 	return buckets, rows.Err()
 }
 
-func (store *Store) DatabaseSize(ctx context.Context) int64 {
+func (store *Store) DatabaseSize(ctx context.Context) (int64, error) {
 	var sz int64
-	_ = store.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&sz)
-	return sz
+	err := store.pool.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&sz)
+	return sz, err
 }
 
 var escapePattern = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
@@ -705,7 +709,10 @@ const upsertMessage = `INSERT INTO mcms_inbox_message
 	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id)
 	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14,$15)
 	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id) =
-	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles, EXCLUDED.search_text, EXCLUDED.search_vector, EXCLUDED.scan_epoch, EXCLUDED.message_id)
+	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles,
+	 CASE WHEN mcms_inbox_message.search_text = EXCLUDED.search_text THEN mcms_inbox_message.search_text ELSE EXCLUDED.search_text END,
+	 CASE WHEN mcms_inbox_message.search_text = EXCLUDED.search_text THEN mcms_inbox_message.search_vector ELSE EXCLUDED.search_vector END,
+	 EXCLUDED.scan_epoch, EXCLUDED.message_id)
 	RETURNING email_id, sync_seq`
 
 func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalwart.Message, roles map[string]string) {

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useDomains, useMailRules, useMailboxes } from '../api/queries'
+import { MailboxPicker } from '../components/ui/MailboxPicker'
 import type { MailRule } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -45,14 +46,12 @@ function RuleEditorDrawer({
   editing,
   username,
   domains,
-  mailboxes,
   onClose,
 }: {
   open: boolean
   editing: MailRule | null
   username: string
   domains: string[]
-  mailboxes: string[]
   onClose: () => void
 }) {
   const client = useQueryClient()
@@ -166,7 +165,12 @@ function RuleEditorDrawer({
               </label>
               <select
                 value={domainFilter}
-                onChange={(e) => setDomainFilter(e.target.value)}
+                aria-label="限定域名"
+                onChange={(e) => {
+                  const domain = e.target.value
+                  setDomainFilter(domain)
+                  if (domain && !mailboxFilter.toLowerCase().endsWith(`@${domain.toLowerCase()}`)) setMailboxFilter('')
+                }}
                 className="h-8.5 w-full rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
               >
                 <option value="">全部托管域名</option>
@@ -181,18 +185,8 @@ function RuleEditorDrawer({
               <label className="mb-1 block text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
                 限定收件邮箱（可选）
               </label>
-              <select
-                value={mailboxFilter}
-                onChange={(e) => setMailboxFilter(e.target.value)}
-                className="h-8.5 w-full rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
-              >
-                <option value="">全部邮箱</option>
-                {mailboxes.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
+              <MailboxPicker label="限定收件邮箱" username={username} domain={domainFilter} managed
+                value={mailboxFilter} onChange={setMailboxFilter} clearLabel="全部邮箱" />
             </div>
           </div>
 
@@ -306,7 +300,7 @@ export function RulesPage({ username }: { username: string }) {
   const toast = useToast()
   const rulesQuery = useMailRules(username, true)
   const domainsQuery = useDomains(username, true)
-  const boxesQuery = useMailboxes(username, true)
+  const boxesQuery = useMailboxes(username, true, { managed: true, limit: 1 }, { refetchInterval: false })
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [editing, setEditing] = useState<MailRule | null>(null)
@@ -675,7 +669,6 @@ export function RulesPage({ username }: { username: string }) {
         editing={editing}
         username={username}
         domains={domains}
-        mailboxes={mailboxes}
         onClose={() => setDrawerOpen(false)}
       />
 

@@ -4,24 +4,85 @@ import (
 	"errors"
 	"mcms/internal/ops"
 	"net/http"
+	"slices"
 	"strconv"
 )
 
 func (api *API) draftCount(w http.ResponseWriter, r *http.Request) { api.serveDrafts(w, r, true) }
 func (api *API) drafts(w http.ResponseWriter, r *http.Request)     { api.serveDrafts(w, r, false) }
+func (api *API) draftScope(w http.ResponseWriter, r *http.Request, active session, id, box, key string) (ops.DraftScope, bool) {
+	s := api.sessionMailboxScope(active, false)
+	if !api.persisted(s) {
+		scope, ok := api.authorizedMailboxes(w, r)
+		return ops.DraftScope{Owner: scope.draftOwner, Mailboxes: scope.owners, SenderDomains: scope.senderScope}, ok
+	}
+	ds := ops.DraftScope{Owner: api.principal(active), Mailboxes: map[string]string{}}
+	ds.SenderDomains = active.senderDomains()
+	if s.MailboxSessionCheck != nil {
+		ds.CredVersion = &s.MailboxSessionCheck.CredVersion
+	}
+	var ids []string
+	var err error
+	// Include the old sender when updating a draft or replaying a create key.
+	if id != "" || key != "" || box == "" {
+		ids, err = api.Ops.DraftMailboxes(r.Context(), ds.Owner, id, key)
+		if err != nil {
+			mailboxReadError(w, err)
+			return ds, false
+		}
+	}
+	if box != "" && !slices.Contains(ids, box) {
+		ids = append(ids, box)
+	}
+	if len(ids) == 1 {
+		b, found, e := api.Store.ResolveMailbox(r.Context(), s, ids[0])
+		err = e
+		if found {
+			ds.Mailboxes[b.Address] = b.MailboxUID
+		}
+	} else {
+		ds.Mailboxes, err = api.Store.ResolveOwners(r.Context(), s, ids)
+	}
+	if err != nil {
+		mailboxReadError(w, err)
+		return ds, false
+	}
+	return ds, true
+}
+
 func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bool) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	active, ok := api.mailboxSession(w, r)
 	if !ok || !api.requireOps(w) {
 		return
 	}
-	ds := ops.DraftScope{Owner: scope.draftOwner, Mailboxes: scope.owners, SenderDomains: scope.senderScope}
 	ctx := r.Context()
 	id := routeParam(r, "id")
+	var d ops.Draft
+	var box, key string
+	switch r.Method {
+	case http.MethodGet:
+		box = r.URL.Query().Get("mailbox")
+	case http.MethodDelete:
+		if id == "" {
+			key = r.URL.Query().Get("createKey")
+		}
+	default:
+		if !readLimitedJSON(w, r, &d, 512<<10) {
+			return
+		}
+		box = d.MailboxID
+		if id == "" {
+			key = d.CreateKey
+		}
+	}
+	ds, ok := api.draftScope(w, r, active, id, box, key)
+	if !ok {
+		return
+	}
 	var err error
 	switch r.Method {
 	case http.MethodGet:
-		box := r.URL.Query().Get("mailbox")
-		if box != "" && !has(scope.ids, box) {
+		if box != "" && ds.Mailboxes[box] == "" {
 			fail(w, 404, "找不到邮箱")
 			return
 		}
@@ -77,10 +138,6 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 			return
 		}
 	default:
-		var d ops.Draft
-		if !readLimitedJSON(w, r, &d, 512<<10) {
-			return
-		}
 		if id != "" && d.Revision < 1 {
 			fail(w, 400, "需要草稿版本号")
 			return

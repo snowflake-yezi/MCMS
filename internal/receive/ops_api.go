@@ -305,18 +305,28 @@ func (api *API) ApplyInboundRules(ctx context.Context, ev inbox.NewMessageEvent)
 
 const quarantineLimit = 50
 
-func (api *API) quarantineScope(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
-	active := adminSession(r)
+func (api *API) batchOwners(w http.ResponseWriter, r *http.Request, active session, managed bool, ids []string) (map[string]string, bool) {
+	s := api.sessionMailboxScope(active, managed)
+	if api.persisted(s) {
+		owners, err := api.Store.ResolveOwners(r.Context(), s, ids)
+		if err != nil {
+			mailboxReadError(w, err)
+			return nil, false
+		}
+		return owners, true
+	}
 	scope, status, msg := api.resolveMailboxScope(r, active)
 	if status != 0 {
 		fail(w, status, msg)
-		return mailboxScope{}, false
+		return nil, false
 	}
-	// Personal grants outside the administrator's domains are not admin grants.
-	scope.ids = slices.DeleteFunc(scope.ids, func(id string) bool {
-		return !active.allowDomain(addressDomain(id))
-	})
-	return scope, true
+	owners := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if !managed || active.allowDomain(addressDomain(id)) {
+			owners[id] = scope.owners[id]
+		}
+	}
+	return owners, true
 }
 
 func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
@@ -324,30 +334,45 @@ func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
-	scope, ok := api.quarantineScope(w, r)
-	if !ok {
-		return
-	}
 	params := r.URL.Query()
-	ids := scope.ids
-	if mb := strings.ToLower(strings.TrimSpace(params.Get("mailbox"))); mb != "" {
-		if has(ids, mb) {
-			ids = []string{mb}
-		} else {
-			ids = []string{}
-		}
-	}
+	mb := strings.ToLower(strings.TrimSpace(params.Get("mailbox")))
 	limit, err := strconv.Atoi(params.Get("limit"))
 	if err != nil || limit < 1 || limit > quarantineLimit {
 		limit = quarantineLimit
 	}
-	res, err := api.Store.Search(r.Context(), inbox.Query{
-		MailboxIDs: ids,
-		Owners:     scope.owners,
-		Text:       params.Get("q"),
-		Folder:     "junk",
-		Limit:      limit,
-	})
+	query := inbox.Query{Text: params.Get("q"), Folder: "junk", Limit: limit}
+	active := adminSession(r)
+	s := api.sessionMailboxScope(active, true)
+	if mb != "" {
+		owners, ok := api.batchOwners(w, r, active, true, []string{mb})
+		if !ok {
+			return
+		}
+		if owners[mb] == "" {
+			answer(w, 200, inbox.Result{Items: []inbox.Item{}})
+			return
+		}
+		query.MailboxIDs = []string{mb}
+		query.Owners = owners
+	} else if api.persisted(s) {
+		query.ScopeAll = s.AllManaged
+		query.ScopeDomains = s.Domains
+		query.ScopeStaticOwners = s.StaticOwners
+		query.ExcludedAddresses = s.ExcludedAddresses
+	} else {
+		scope, status, msg := api.resolveMailboxScope(r, active)
+		if status != 0 {
+			fail(w, status, msg)
+			return
+		}
+		for _, id := range scope.ids {
+			if active.allowDomain(addressDomain(id)) {
+				query.MailboxIDs = append(query.MailboxIDs, id)
+			}
+		}
+		query.Owners = scope.owners
+	}
+	res, err := api.Store.Search(r.Context(), query)
 	if err != nil {
 		fail(w, 500, "无法查询隔离区邮件")
 		return
@@ -419,13 +444,15 @@ func (api *API) mutateQuarantine(w http.ResponseWriter, r *http.Request, destroy
 		fail(w, 400, "请提供 1–50 封隔离邮件")
 		return
 	}
+	ids := make([]string, 0, len(body.Items))
 	for _, ref := range body.Items {
+		ids = append(ids, ref.MailboxID)
 		if !adminSession(r).allowDomain(addressDomain(ref.MailboxID)) {
 			fail(w, 403, "未授权的邮箱")
 			return
 		}
 	}
-	scope, ok := api.quarantineScope(w, r)
+	owners, ok := api.batchOwners(w, r, adminSession(r), true, ids)
 	if !ok {
 		return
 	}
@@ -438,7 +465,7 @@ func (api *API) mutateQuarantine(w http.ResponseWriter, r *http.Request, destroy
 			failedItems = append(failedItems, quarantineFailure{ref.MailboxID, ref.EmailID, reason})
 		}
 		client := api.clientForUID(ref.MailboxID, ref.MailboxUID)
-		if ref.MailboxUID == "" || scope.owners[ref.MailboxID] != ref.MailboxUID || client == nil {
+		if ref.MailboxUID == "" || owners[ref.MailboxID] != ref.MailboxUID || client == nil {
 			skipped++
 			reject("邮箱身份已变更或不可用")
 			continue
@@ -650,14 +677,14 @@ func (api *API) adminDiagnostics(w http.ResponseWriter, r *http.Request) {
 	}
 	var pgSize, totalUsed, totalQuota int64
 	if api.Store != nil {
-		pgSize = api.Store.DatabaseSize(r.Context())
+		pgSize, _ = api.Store.DatabaseSize(r.Context())
 	}
 	if api.Directory != nil {
-		if recs, err := api.Directory.ListMailboxRecords(r.Context()); err == nil {
-			for _, rec := range recs {
-				totalUsed += rec.UsedBytes
-				totalQuota += rec.QuotaBytes
-			}
+		var err error
+		_, totalUsed, totalQuota, err = api.Directory.MailboxStorage(r.Context())
+		if err != nil {
+			directoryError(w, err)
+			return
 		}
 	}
 	mxHost, addresses := "", api.MXAddresses
@@ -696,7 +723,7 @@ func (api *API) adminListAuditLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) adminListDeliveryLogs(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	scope, ok := api.authorizedBox(w, r, strings.ToLower(r.URL.Query().Get("mailbox")))
 	if !ok {
 		return
 	}
@@ -776,16 +803,16 @@ func (api *API) adminListDeliveryLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) adminRelaySend(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
-	if !ok || !api.requireOps(w) {
-		return
-	}
 	id := routeParam(r, "id")
 	var f struct {
 		FromMailbox string `json:"fromMailbox"`
 		To          string `json:"to"`
 	}
 	if !readJSON(w, r, &f) {
+		return
+	}
+	scope, ok := api.authorizedBox(w, r, f.FromMailbox)
+	if !ok || !api.requireOps(w) {
 		return
 	}
 	if !has(scope.ids, f.FromMailbox) {

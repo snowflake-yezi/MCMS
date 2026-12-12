@@ -14,19 +14,39 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"mcms/internal/auth"
 	"mcms/internal/domain"
+	"mcms/internal/inbox"
 	"mcms/internal/integration"
 	"mcms/internal/ops"
 )
 
 func (api *API) sendCapabilities(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
-	if !ok || !api.requireOps(w) {
+	active, ok := api.mailboxSession(w, r)
+	if !ok {
 		return
 	}
-	domains := senderDomains(scope.ids, scope.records)
-	if scope.senderScope != nil {
-		domains = slices.DeleteFunc(domains, func(d string) bool { return !slices.Contains(scope.senderScope, d) })
+	s := api.sessionMailboxScope(active, false)
+	var domains []string
+	if api.persisted(s) {
+		var err error
+		domains, err = api.Store.SenderDomains(r.Context(), s)
+		if err != nil {
+			mailboxReadError(w, err)
+			return
+		}
+	} else {
+		scope, ok := api.authorizedMailboxes(w, r)
+		if !ok {
+			return
+		}
+		domains = senderDomains(scope.ids, scope.records)
+	}
+	if active.role() == auth.DomainAdmin {
+		domains = slices.DeleteFunc(domains, func(d string) bool { return !active.allowDomain(d) })
+	}
+	if !api.requireOps(w) {
+		return
 	}
 	result, err := api.Ops.SendCapabilities(r.Context(), domains)
 	if err != nil {
@@ -184,31 +204,57 @@ func mailActorType(admin bool) string {
 }
 
 // Session and Open API sends share admission, sender validation, and receipt ownership.
-func (api *API) sendScope(w http.ResponseWriter, r *http.Request) (mailboxScope, bool) {
+func (api *API) sendScope(w http.ResponseWriter, r *http.Request, box string) (mailboxScope, bool) {
 	key, open := r.Context().Value(openKeyCtxKey{}).(integration.APIKey)
-	if !open {
-		return api.authorizedMailboxes(w, r)
+	var target []string
+	if box != "" {
+		target = []string{box}
 	}
-	scope := mailboxScope{owners: map[string]string{}}
-	records, err := api.mailboxRecords(r)
-	if err != nil {
-		fail(w, 503, "读取邮箱身份失败")
-		return scope, false
+	var s inbox.MailboxScope
+	var active session
+	if open {
+		s = api.openMailboxScope(key, target...)
+	} else {
+		var ok bool
+		active, ok = api.mailboxSession(w, r)
+		if !ok {
+			return mailboxScope{}, false
+		}
+		s = api.sessionMailboxScope(active, false, target...)
 	}
-	scope.records = records
-	if len(key.AllowedDomains) > 0 {
-		scope.senderScope = key.AllowedDomains
-	}
-	for _, addr := range api.addresses() {
-		if key.AllowsAddress(addr) {
-			if uid, ok := api.mailboxIdentity(addr, records); ok {
-				scope.owners[addr] = uid
-				scope.ids = append(scope.ids, addr)
+	var scope mailboxScope
+	if api.persisted(s) {
+		scope.directory = &s
+		if box != "" {
+			var ok bool
+			scope, ok = api.resolveOne(w, r, s, box)
+			if !ok {
+				return scope, false
 			}
 		}
+		scope.user = active.user
+	} else if open {
+		var err error
+		scope.ids, scope.owners, scope.records, _, err = api.resolveOpenScope(r.Context(), key, "", box)
+		if err != nil {
+			mailboxReadError(w, err)
+			return scope, false
+		}
+	} else {
+		return api.authorizedMailboxes(w, r)
+	}
+	if !open {
+		scope.senderScope = active.senderDomains()
+	} else if s.RestrictAliasDomains {
+		scope.senderScope = s.Domains
 	}
 	return scope, true
 }
+
+func (scope mailboxScope) receipts() ops.SentScope {
+	return ops.SentScope{Directory: scope.directory, Owners: scope.owners, SenderDomains: scope.senderScope}
+}
+
 func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 	key, open := r.Context().Value(openKeyCtxKey{}).(integration.APIKey)
 	var audit *mutationAudit
@@ -217,11 +263,20 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		w = audit.writer
 		defer audit.finish()
 	}
-	scope, ok := api.sendScope(w, r)
-	if !ok {
-		return
+	var active session
+	if !open {
+		var ok bool
+		active, ok = api.mailboxSession(w, r)
+		if !ok {
+			return
+		}
 	}
-	user, ids := scope.user, scope.ids
+	user := active.user
+	if !open && (api.Store == nil || api.Directory == nil) {
+		if _, ok := api.authorizedMailboxes(w, r); !ok {
+			return
+		}
+	}
 	actor, slot := user.Name, user.Name
 	status, id := "error", ""
 	if open {
@@ -259,6 +314,26 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "请提供 fromMailbox")
 		return
 	}
+	if f.FromMailbox == "" {
+		s := api.sessionMailboxScope(active, false)
+		if api.persisted(s) {
+			page, err := api.Store.ListMailboxesPage(r.Context(), s, inbox.MailboxListQuery{Limit: 1})
+			if err != nil {
+				mailboxReadError(w, err)
+				return
+			}
+			if page.Total != 1 {
+				fail(w, 403, "不可使用该邮箱发信")
+				return
+			}
+			f.FromMailbox = page.Mailboxes[0].Address
+		}
+	}
+	scope, ok := api.sendScope(w, r, f.FromMailbox)
+	if !ok {
+		return
+	}
+	ids := scope.ids
 	if f.FromMailbox == "" && len(ids) == 1 {
 		f.FromMailbox = ids[0]
 	}
@@ -291,6 +366,14 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid := scope.owners[f.FromMailbox]
+	if err := api.verifyStaticAccount(r.Context(), f.FromMailbox); err != nil {
+		if errors.Is(err, domain.ErrChanged) {
+			fail(w, 409, "邮箱身份已变更")
+		} else {
+			fail(w, 503, "无法验证邮箱身份")
+		}
+		return
+	}
 	var claim openClaim
 	if open {
 		if f.ClientKey != "" {
@@ -315,6 +398,9 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	input := ops.SendMailInput{SenderDomains: scope.senderScope, RequestHash: hash, ClientKey: f.ClientKey, RetryOf: f.RetryOf, MailboxUID: uid, MailboxID: f.FromMailbox, FromAddress: from, FromName: f.FromName, To: f.To, Cc: f.Cc, Bcc: f.Bcc, Subject: f.Subject, Text: f.Text, HTML: f.HTML, InReplyTo: f.InReplyTo, References: f.References, RelayID: f.RelayID, Actor: actor, Attachments: f.Attachments}
 	if !open {
+		if active.identity.AuthSource == auth.Mailbox {
+			input.CredVersion = &active.identity.CredVersion
+		}
 		if err := input.BindRequestHash(); err != nil {
 			status = sendResponse(w, ops.SentMessage{}, err)
 			return
@@ -410,7 +496,7 @@ func sendResult(m ops.SentMessage, err error) (int, any) {
 	}
 }
 func (api *API) listSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.sendScope(w, r)
+	scope, ok := api.sendScope(w, r, r.URL.Query().Get("mailbox"))
 	if !ok {
 		return
 	}
@@ -439,15 +525,17 @@ func (api *API) listSent(w http.ResponseWriter, r *http.Request) {
 	if !api.requireOps(w) {
 		return
 	}
-	result, err := api.Ops.ListSentMessages(r.Context(), scope.owners, mailbox, q.Get("q"), limit, offset, scope.senderScope...)
+	result, err := api.Ops.ListScopedSent(r.Context(), scope.receipts(), mailbox, q.Get("q"), limit, offset)
 	if err != nil {
-		fail(w, 500, "读取发信记录失败")
+		sentError(w, err)
 		return
 	}
 	answer(w, 200, result)
 }
 func sentError(w http.ResponseWriter, err error) {
-	if errors.Is(err, ops.ErrDeletePending) {
+	if errors.Is(err, inbox.ErrMailboxChanged) {
+		mailboxReadError(w, err)
+	} else if errors.Is(err, ops.ErrDeletePending) {
 		fail(w, 409, err.Error())
 	} else if errors.Is(err, ops.ErrNotFound) {
 		fail(w, 404, "找不到发信记录")
@@ -456,11 +544,11 @@ func sentError(w http.ResponseWriter, err error) {
 	}
 }
 func (api *API) getSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.sendScope(w, r)
+	scope, ok := api.sendScope(w, r, "")
 	if !ok || !api.requireOps(w) {
 		return
 	}
-	m, err := api.Ops.GetSentMessage(r.Context(), scope.owners, chi.URLParam(r, "id"), scope.senderScope...)
+	m, err := api.Ops.GetScopedSent(r.Context(), scope.receipts(), chi.URLParam(r, "id"))
 	if err != nil {
 		sentError(w, err)
 		return
@@ -468,13 +556,13 @@ func (api *API) getSent(w http.ResponseWriter, r *http.Request) {
 	answer(w, 200, map[string]any{"message": m})
 }
 func (api *API) deleteSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	scope, ok := api.sendScope(w, r, "")
 	if !ok || !api.requireOps(w) {
 		return
 	}
 	user := scope.user
 	id := chi.URLParam(r, "id")
-	err := api.Ops.DeleteSentMessage(r.Context(), scope.owners, id, scope.senderScope...)
+	err := api.Ops.DeleteScopedSent(r.Context(), scope.receipts(), id)
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -488,7 +576,7 @@ func (api *API) deleteSent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) countSent(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	scope, ok := api.sendScope(w, r, r.URL.Query().Get("mailbox"))
 	if !ok || !api.requireOps(w) {
 		return
 	}
@@ -497,7 +585,7 @@ func (api *API) countSent(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "找不到邮箱")
 		return
 	}
-	count, err := api.Ops.CountSentMessages(r.Context(), scope.owners, mailbox, scope.senderScope...)
+	count, err := api.Ops.CountScopedSent(r.Context(), scope.receipts(), mailbox)
 	if err != nil {
 		sentError(w, err)
 		return

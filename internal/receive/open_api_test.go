@@ -458,6 +458,94 @@ func TestOpenAPIAliasDomainScopeAndIdempotencyRedaction(t *testing.T) {
 	})
 }
 
+func TestSentHistoryAdmission(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	dir, err := domain.NewDirectory(ctx, pool, nil, "mx.a.test", "", "svc@a.test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := API{Directory: dir, Store: inbox.New(pool), Ops: ops.New(pool), Integrations: integration.New(pool), Clients: map[string]clientEntry{}}
+	for _, migrate := range []func(context.Context) error{api.Store.Migrate, api.Ops.Migrate, api.Integrations.Migrate} {
+		if err := migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('a','a.test',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('pending@a.test','a','');
+ INSERT INTO mcms_static_mailbox(address,account_id) VALUES ('svc@a.test','svc'),('removed@a.test','removed'),('visible@a.test','visible'),('stale@a.test','stale');
+ INSERT INTO mcms_sent_message(id,mailbox_id,mailbox_uid,from_address,status)
+ SELECT account_id,address,mailbox_uid,address,'sent' FROM mcms_static_mailbox UNION ALL
+ SELECT 'pending',address,mailbox_uid,address,'sent' FROM mcms_managed_mailbox`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"svc@a.test", "visible@a.test"} {
+		var uid string
+		if err := pool.QueryRow(ctx, `SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1`, addr).Scan(&uid); err != nil {
+			t.Fatal(err)
+		}
+		api.Clients[addr] = clientEntry{uid: uid, static: true}
+	}
+	api.Clients["stale@a.test"] = clientEntry{uid: "old", static: true}
+	key, err := api.Integrations.CreateKey(ctx, integration.CreateKeyInput{Name: "reader", Scopes: []string{"messages:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.Register(router)
+	installTestSession(&api, "admin", sessionFromRecord(auth.SessionRecord{AuthSource: auth.DBUser, Role: auth.SuperAdmin, UserID: "admin", ExpiresAt: time.Now().Add(time.Hour)}))
+	for _, prefix := range []string{"/open/v1/sent", "/api/v1/sent"} {
+		get := func(suffix string, status int) string {
+			t.Helper()
+			r := httptest.NewRequest("GET", prefix+suffix, nil)
+			if strings.HasPrefix(prefix, "/open") {
+				r.Header.Set("Authorization", "Bearer "+key.Token)
+			} else {
+				r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "admin"})
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != status {
+				t.Fatal(prefix, suffix, w.Code, w.Body)
+			}
+			return w.Body.String()
+		}
+		var page ops.SentListResult
+		if err := json.Unmarshal([]byte(get("", 200)), &page); err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != "visible" {
+			t.Fatal(page, err)
+		}
+		get("/visible", 200)
+		for _, id := range []string{"svc", "pending", "removed", "stale"} {
+			get("/"+id, 404)
+		}
+		get("?mailbox=svc@a.test", 404)
+		if prefix == "/api/v1/sent" && !strings.Contains(get("/count", 200), `"total":1`) {
+			t.Fatal("count diverged")
+		}
+	}
+}
+
+func acceptAliasMail(t *testing.T, conn net.Conn, from string) {
+	t.Helper()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	rd := textproto.NewReader(bufio.NewReader(conn))
+	fmt.Fprint(conn, "220 ready\r\n")
+	for _, step := range [][2]string{{"EHLO ", "250 hello"}, {"MAIL FROM:<" + from + ">", "250 ok"}, {"RCPT TO:<to@other.test>", "250 ok"}, {"DATA", "354 send"}, {"QUIT", "221 bye"}} {
+		line, err := rd.ReadLine()
+		if err != nil || !strings.HasPrefix(line, step[0]) {
+			t.Fatalf("%q: %v", line, err)
+		}
+		fmt.Fprint(conn, step[1]+"\r\n")
+		if step[0] == "DATA" {
+			if _, err := rd.ReadDotBytes(); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprint(conn, "250 accepted\r\n")
+		}
+	}
+}
+
 func TestOpenSendAndScopedHistory(t *testing.T) {
 	pool := openAPITestDB(t)
 	ctx := t.Context()
@@ -533,21 +621,7 @@ func TestOpenSendAndScopedHistory(t *testing.T) {
 	if w := req(sender, "POST", path, body, "delivery"); w.Code != 409 || w.Header().Get("Retry-After") != "2" {
 		t.Fatalf("concurrent send: %d %v %s", w.Code, w.Header(), w.Body.String())
 	}
-	rd := textproto.NewReader(bufio.NewReader(conn))
-	fmt.Fprint(conn, "220 ready\r\n")
-	for _, step := range [][2]string{{"EHLO ", "250 hello"}, {"MAIL FROM:<alias@allowed.test>", "250 ok"}, {"RCPT TO:<to@other.test>", "250 ok"}, {"DATA", "354 send"}, {"QUIT", "221 bye"}} {
-		line, err := rd.ReadLine()
-		if err != nil || !strings.HasPrefix(line, step[0]) {
-			t.Fatalf("%q: %v", line, err)
-		}
-		fmt.Fprint(conn, step[1]+"\r\n")
-		if step[0] == "DATA" {
-			if _, err := rd.ReadDotBytes(); err != nil {
-				t.Fatal(err)
-			}
-			fmt.Fprint(conn, "250 accepted\r\n")
-		}
-	}
+	acceptAliasMail(t, conn, "alias@allowed.test")
 	w := <-done
 	var data struct{ Message ops.SentMessage }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Message.Status != "sent" {

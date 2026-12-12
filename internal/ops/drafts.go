@@ -45,6 +45,7 @@ type DraftSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 type DraftScope struct {
+	CredVersion   *int64
 	Owner         string
 	Mailboxes     map[string]string
 	SenderDomains []string
@@ -69,6 +70,15 @@ func (scope DraftScope) args() pgx.NamedArgs {
 }
 
 const draftListWhere = ` FROM mcms_draft WHERE ` + draftScopeSQL + ` AND (@mailbox='' OR mailbox_id=@mailbox)`
+
+// Candidate addresses only. Every read and write still enforces draftScopeSQL.
+func (s *Store) DraftMailboxes(ctx context.Context, owner, id, key string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT mailbox_id FROM mcms_draft WHERE owner_key=$1 AND ($2='' OR id=$2) AND ($3='' OR create_key=$3)`, owner, id, key)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
 
 func (s *Store) CountDrafts(ctx context.Context, scope DraftScope, mailbox string) (int, error) {
 	args := scope.args()
@@ -126,7 +136,7 @@ func (s *Store) SaveDraft(ctx context.Context, scope DraftScope, id string, d Dr
 		if scope.SenderDomains != nil && !slices.Contains(scope.SenderDomains, strings.ToLower(dom)) {
 			return ErrUnauthorizedSender
 		}
-		if err := validateSender(ctx, tx, d.MailboxID, uid, d.FromAddress); err != nil {
+		if err := validateSender(ctx, tx, d.MailboxID, uid, d.FromAddress, scope.CredVersion); err != nil {
 			return err
 		}
 		args := pgx.NamedArgs{

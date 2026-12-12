@@ -23,6 +23,7 @@ type SentAttachmentMeta struct {
 	Size int64  `json:"size"`
 }
 type SendMailInput struct {
+	CredVersion   *int64                `json:"-"`
 	SenderDomains []string              `json:"-"`
 	RequestHash   string                `json:"-"`
 	ClientKey     string                `json:"clientKey"`

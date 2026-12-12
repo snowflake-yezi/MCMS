@@ -1,5 +1,6 @@
 import { candidateZones, needsZoneConfirmation, guessRootZone, toRelativeHost, parseMXValue, formatZoneRecords, type DNSHostMode } from '../lib/dnsZone'
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { MailboxPicker } from '../components/ui/MailboxPicker'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
@@ -28,7 +29,7 @@ import {
   useDomainDNS,
   useIngressSettings,
   useIngressTLS,
-  useDomainMailboxes,
+  useMailboxDefaults,
   useDomains,
   useMailboxes,
 } from '../api/queries'
@@ -641,19 +642,21 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
 
 function DomainMailboxesTab({ domain, username }: { domain: Domain; username: string }) {
   const navigate = useNavigate()
-  const domainBoxes = useDomainMailboxes(username, domain.id)
-  const allBoxes = useMailboxes(username, true)
-  const statsByAddr = useMemo(
-    () => new Map((allBoxes.data?.mailboxes ?? []).map((b) => [b.address, b])),
-    [allBoxes.data],
-  )
+  const [offset, setOffset] = useState(0)
+  const [search, setSearch] = useState('')
+  const [q, setQuery] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => { setQuery(search.trim()); setOffset(0) }, 220)
+    return () => clearTimeout(timer)
+  }, [search])
+  const domainBoxes = useMailboxes(username, true, { domain: domain.name, managed: true, q, limit: 50, offset }, { refetchInterval: false })
   const list = domainBoxes.data?.mailboxes ?? []
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <p className="text-xs text-zinc-500 dark:text-zinc-400">
-          该域名下共有 <strong className="text-zinc-900 dark:text-white">{list.length}</strong> 个纳管邮箱
+          {q ? '匹配' : '该域名下共有'} <strong className="text-zinc-900 dark:text-white">{domainBoxes.data?.total ?? list.length}</strong> 个纳管邮箱
         </p>
         {domain.enabled && (
           <Button
@@ -666,13 +669,19 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
         )}
       </div>
 
-      {domainBoxes.isPending ? (
+      <div className="flex items-center gap-2">
+        <input type="search" aria-label="搜索域内邮箱" value={search} onChange={e => setSearch(e.target.value)}
+          placeholder="搜索邮箱、别名或描述" className="h-9 min-w-0 flex-1 rounded-lg border border-zinc-200 px-3 text-xs focus:border-indigo-500 dark:border-white/10 dark:bg-[#101219]" />
+        <Button variant="outline" size="xs" disabled={!offset || domainBoxes.isFetching} onClick={() => setOffset(offset - 50)}>上一页</Button>
+        <Button variant="outline" size="xs" disabled={!domainBoxes.data?.hasMore || domainBoxes.isFetching} onClick={() => setOffset(offset + 50)}>下一页</Button>
+      </div>
+      {domainBoxes.isError ? <p role="alert">无法加载域内邮箱</p> : domainBoxes.isPending ? (
         <Skeleton className="h-24 w-full" />
       ) : list.length === 0 ? (
         <EmptyState
           icon={<Users className="h-5 w-5" />}
-          title="此域名还没有邮箱账号"
-          description="创建邮箱后即可立即接收外网来信并在聚合收件箱中查看。"
+          title={q ? '没有匹配的邮箱' : '此域名还没有邮箱账号'}
+          description={q ? '请尝试其他关键词。' : '创建邮箱后即可立即接收外网来信并在聚合收件箱中查看。'}
         />
       ) : (
         <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-white/[0.08]">
@@ -687,7 +696,6 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
             </thead>
             <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {list.map((box) => {
-                const st = statsByAddr.get(box.address)
                 return (
                   <tr key={box.address} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.06]/30">
                     <td className="px-4 py-2.5">
@@ -699,11 +707,11 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
                       </div>
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-300">
-                      {st?.messageCount ?? 0}
+                      {box.messageCount ?? 0}
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums">
-                      {(st?.unreadCount ?? 0) > 0 ? (
-                        <Badge variant="info">{st?.unreadCount}</Badge>
+                      {(box.unreadCount ?? 0) > 0 ? (
+                        <Badge variant="info">{box.unreadCount}</Badge>
                       ) : (
                         <span className="text-zinc-400">0</span>
                       )}
@@ -732,9 +740,9 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
 function DomainSettingsTab({ domain, username }: { domain: Domain; username: string }) {
   const client = useQueryClient()
   const toast = useToast()
-  const allBoxes = useMailboxes(username, true)
+  const defaults = useMailboxDefaults(username, domain.effectiveDefaultQuotaBytes == null && domain.defaultQuotaBytes == null)
   const quota = useQuotaChoice(domain.defaultQuotaBytes ?? null)
-  const effective = domain.effectiveDefaultQuotaBytes ?? domain.defaultQuotaBytes ?? allBoxes.data?.defaultQuotaBytes
+  const effective = domain.effectiveDefaultQuotaBytes ?? domain.defaultQuotaBytes ?? defaults.data?.defaultQuotaBytes
   const currentQuota = effective == null ? '—' : quotaLabel(effective)
   const [target, setTarget] = useState(domain.catchAll || '')
   const [pauseModal, setPauseModal] = useState(false)
@@ -777,24 +785,13 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
           }}
           className="mt-4 flex flex-wrap items-center gap-2.5"
         >
-          <select
-            value={target}
-            disabled={!allBoxes.data || update.isPending}
-            onChange={(e) => setTarget(e.target.value)}
-            className="h-9 min-w-[240px] flex-1 rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
-          >
-            <option value="">关闭 Catch-all 泛收件</option>
-            {(allBoxes.data?.mailboxes ?? []).map((b) => (
-              <option key={b.address} value={b.address}>
-                {b.address}
-              </option>
-            ))}
-          </select>
+          <MailboxPicker label="Catch-all 泛收件" username={username} value={target} onChange={setTarget}
+            managed disabled={update.isPending} clearLabel="关闭 Catch-all 泛收件" />
           <Button
             type="submit"
             size="sm"
             loading={update.isPending}
-            disabled={!allBoxes.data || target === (domain.catchAll || '')}
+            disabled={target === (domain.catchAll || '')}
           >
             保存路由
           </Button>
@@ -1143,7 +1140,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
 
               <CardContent>
                 {tab === 'dns' && <DomainDNSTab openTLS={() => setIngressTab('tls')} superAdmin={superAdmin} key={active.id} domain={active} username={username} />}
-                {tab === 'mailboxes' && <DomainMailboxesTab domain={active} username={username} />}
+                {tab === 'mailboxes' && <DomainMailboxesTab key={active.id} domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab
                     key={`${active.id}:${active.catchAll}:${active.enabled}:${active.defaultQuotaBytes}`}

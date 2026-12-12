@@ -143,10 +143,10 @@ func (s *Store) ListRelays(ctx context.Context) ([]OutboundRelay, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) CountRelays(ctx context.Context) int {
+func (s *Store) CountRelays(ctx context.Context) (int, error) {
 	var c int
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcms_outbound_relay WHERE enabled = true`).Scan(&c)
-	return c
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcms_outbound_relay WHERE enabled = true`).Scan(&c)
+	return c, err
 }
 
 func (s *Store) CreateRelay(ctx context.Context, in RelayInput) (OutboundRelay, error) {

@@ -12,6 +12,7 @@ import { MailHtmlPreview } from './MailHtmlPreview'
 import { Badge } from './ui/Badge'
 import { Button } from './ui/Button'
 import { Drawer } from './ui/Drawer'
+import { MailboxPicker } from './ui/MailboxPicker'
 import { useToast } from './ui/Toast'
 
 export interface ComposeDraft extends Partial<Omit<SendMailPayload, 'attachments'>> {
@@ -99,9 +100,15 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const toast = useToast()
   const navigate = useNavigate()
   const capabilities = useSendCapabilities(username, open)
-  const [mailboxId, setMailboxId] = useState(draft.fromMailbox || defaultMailbox || '')
+  const [mailboxId, setMailboxId] = useState(draft.fromMailbox || defaultMailbox || mailboxes[0]?.id || '')
+  const firstMailbox = mailboxes[0]?.id
+  useEffect(() => {
+    if (!mailboxId && firstMailbox) setMailboxId(firstMailbox)
+  }, [mailboxId, firstMailbox])
   const [alias, setAlias] = useState(draft.fromAddress || '')
-  const mailbox = mailboxId ? mailboxes.find(box => box.id === mailboxId) : mailboxes[0]
+  const [hydrated, setHydrated] = useState<MailboxItem>()
+  const sender = mailboxId
+  const mailbox = hydrated?.address === sender ? hydrated : mailboxes.find(box => box.id === sender)
   const aliases = mailbox?.aliases?.filter(a => a.enabled) ?? []
   const fromAddress = alias || mailbox?.address || mailboxId
   const aliasAllowed = fromAddress === mailbox?.address || aliases.some(a => a.address === fromAddress)
@@ -207,7 +214,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   useEffect(() => {
     const timer = window.setTimeout(() => { if (!busy && !paused.current) void save().catch(() => {}) }, 1500)
     return () => window.clearTimeout(timer)
-  }, [snapshot, busy])
+  }, [snapshot, busy, !!mailbox])
 
   const unsaved = () => pendingWrites.current > 0 || ((hasContent || !!draftId.current || ambiguousCreate.current) && snapshot !== savedSnapshot.current)
   const blocker = useBlocker(unsaved)
@@ -294,7 +301,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
+      if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
         e.preventDefault()
         form.current?.requestSubmit()
       }
@@ -386,11 +393,11 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       </div>}
       <fieldset disabled={busy || !!warning || blocker.state === 'blocked'} className="space-y-4 text-xs font-medium text-zinc-700 dark:text-zinc-300">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label className="space-y-1.5"><span>发件邮箱</span>
-            <select className={field} value={mailbox?.id ?? ''} onChange={e => { setMailboxId(e.target.value); setAlias('') }}>
-              {!mailbox && <option value="">请选择授权邮箱</option>}
-              {mailboxes.map(box => <option key={box.id} value={box.id}>{box.address}</option>)}
-            </select></label>
+          <div className="min-w-0 space-y-1.5"><span>发件邮箱</span>
+            <MailboxPicker username={username} label="发件邮箱" placeholder="请选择授权邮箱" value={sender}
+              knownMailbox={mailbox} onHydrate={setHydrated}
+              onChange={(address, box) => { setMailboxId(address); setHydrated(box); setAlias('') }} />
+          </div>
           <label className="space-y-1.5"><span>发件人显示名</span><input className={field} value={fromName} onChange={e => setFromName(e.target.value)} placeholder="选填" /></label>
         </div>
         {(aliases.length > 0 || (mailbox && !aliasAllowed)) && <label className="block space-y-1.5"><span>发件身份（主邮箱或已启用别名）</span>

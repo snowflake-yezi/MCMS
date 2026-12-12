@@ -64,7 +64,9 @@ func Load(path string) (Config, error) {
 		return config, errors.New("invalid receive configuration JSON")
 	}
 	addresses := make(map[string]bool)
-	for _, box := range config.Mailboxes {
+	for i := range config.Mailboxes {
+		box := &config.Mailboxes[i]
+		box.Address = strings.ToLower(strings.TrimSpace(box.Address))
 		parsed, err := mail.ParseAddress(box.Address)
 		if err != nil || parsed.Address != box.Address || box.Password == "" || addresses[box.Address] {
 			return config, errors.New("invalid or duplicate mailbox configuration")
@@ -78,7 +80,9 @@ func Load(path string) (Config, error) {
 			return config, errors.New("invalid or duplicate web account")
 		}
 		names[name] = true
-		for _, address := range user.Mailboxes {
+		for i, address := range user.Mailboxes {
+			address = strings.ToLower(strings.TrimSpace(address))
+			user.Mailboxes[i] = address
 			if !addresses[address] {
 				return config, errors.New("unknown mailbox in grant")
 			}

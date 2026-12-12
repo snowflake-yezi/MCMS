@@ -15,7 +15,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useMailboxes, useQuarantine } from '../api/queries'
+import { useQuarantine } from '../api/queries'
+import { MailboxPicker } from '../components/ui/MailboxPicker'
 import type { MessageItem } from '../api/types'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -39,7 +40,7 @@ function itemKey(m: MessageItem) {
   return JSON.stringify([m.mailboxId, m.mailboxUid, m.id])
 }
 
-export function QuarantinePage({ username, allowedDomains }: { username: string; allowedDomains?: string[] }) {
+export function QuarantinePage({ username }: { username: string; allowedDomains?: string[] }) {
   const navigate = useNavigate()
   const client = useQueryClient()
   const toast = useToast()
@@ -48,13 +49,11 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
   const [selected, setSelected] = useState(new Set<string>())
   const [confirmPurge, setConfirmPurge] = useState<MessageItem[] | null>(null)
 
-  const boxesQuery = useMailboxes(username, true)
   const qQuery = useQuarantine(username, mailboxFilter, search, true)
 
   const items = qQuery.isSuccess ? qQuery.data.items : []
   const filtered = Boolean(mailboxFilter || search.trim())
   const hasMore = qQuery.isSuccess && qQuery.data.hasMore
-  const mailboxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
   const selectedList = items.filter((m) => selected.has(itemKey(m)))
   const allChecked = items.length > 0 && items.length === selectedList.length
 
@@ -148,18 +147,8 @@ export function QuarantinePage({ username, allowedDomains }: { username: string;
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 bg-zinc-50/70 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={mailboxFilter}
-              onChange={(e) => { setMailboxFilter(e.target.value); setSelected(new Set()) }}
-              className="h-8 rounded-lg border border-zinc-200 bg-white px-2.5 font-mono text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100"
-            >
-              <option value="">全部纳管邮箱</option>
-              {mailboxes.map((m) => (
-                <option key={m.address} value={m.address}>
-                  {m.address}
-                </option>
-              ))}
-            </select>
+            <MailboxPicker username={username} label="隔离邮箱" managed clearLabel="全部纳管邮箱" value={mailboxFilter}
+              onChange={address => { setMailboxFilter(address); setSelected(new Set()) }} />
           </div>
           <div className="relative w-full sm:w-64">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />

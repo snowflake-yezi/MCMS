@@ -40,7 +40,15 @@ func TestLoadConfig(t *testing.T) {
 			t.Fatal(got, err)
 		}
 	}
+	if err := os.WriteFile(path, []byte(`{"mailboxes":[{"address":" A@B.test ","password":"p"}],"users":[{"name":"user","hash":"h","mailboxes":[" a@B.TEST"]}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || got.Mailboxes[0].Address != "a@b.test" || got.Users[0].Mailboxes[0] != "a@b.test" {
+		t.Fatal(got, err)
+	}
 	for _, raw := range []string{
+		`{"mailboxes":[{"address":"a@b.test","password":"p"},{"address":" A@B.TEST ","password":"p"}]}`,
 		`{`,
 		`{"mailboxes":[{"address":"invalid","password":"p"}]}`,
 		`{"mailboxes":[{"address":"a@b"}]}`,

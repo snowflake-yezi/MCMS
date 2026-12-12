@@ -119,10 +119,10 @@ func (s *Store) ListRules(ctx context.Context) ([]MailRule, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) CountEnabledRules(ctx context.Context) int {
+func (s *Store) CountEnabledRules(ctx context.Context) (int, error) {
 	var c int
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcms_mail_rule WHERE enabled = true`).Scan(&c)
-	return c
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcms_mail_rule WHERE enabled = true`).Scan(&c)
+	return c, err
 }
 
 func (s *Store) CreateRule(ctx context.Context, in RuleInput) (MailRule, error) {

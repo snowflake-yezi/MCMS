@@ -595,6 +595,12 @@ func (directory *Directory) FindDomainByName(ctx context.Context, name string) (
 	return item, err
 }
 
+func (directory *Directory) MailboxStorage(ctx context.Context) (count, used, quota int64, err error) {
+	err = directory.pool.QueryRow(ctx, `SELECT count(*),coalesce(sum(used_bytes),0),coalesce(sum(quota_bytes),0)
+ FROM mcms_managed_mailbox WHERE account_id<>''`).Scan(&count, &used, &quota)
+	return
+}
+
 func (directory *Directory) ListMailboxRecords(ctx context.Context) (map[string]MailboxRecord, error) {
 	rows, err := directory.pool.Query(ctx, `SELECT address, cred_version, cred_reset_pending, mailbox_uid, domain_id, account_id, used_bytes, quota_bytes, description, aliases FROM mcms_managed_mailbox`)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"mcms/internal/delivery"
 	"mcms/internal/domain"
+	"mcms/internal/inbox"
 )
 
 const sentColumns = `id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,bcc_addresses,subject,text_body,html_body,message_id,in_reply_to,relay_id,relay_name,status,error_message,attachments,size_bytes,actor,sent_at,deliveries,references_header,retry_of`
@@ -29,9 +30,10 @@ func sentHash(value string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func scanSent(row pgx.Row) (SentMessage, error) {
+func scanSent(row pgx.Row, extra ...any) (SentMessage, error) {
 	var m SentMessage
-	err := row.Scan(&m.ID, &m.MailboxID, &m.FromAddress, &m.FromName, &m.To, &m.Cc, &m.Bcc, &m.Subject, &m.Text, &m.HTML, &m.MessageID, &m.InReplyTo, &m.RelayID, &m.RelayName, &m.Status, &m.ErrorMessage, &m.Attachments, &m.SizeBytes, &m.Actor, &m.SentAt, &m.Deliveries, &m.References, &m.RetryOf, &m.Snippet)
+	fields := []any{&m.ID, &m.MailboxID, &m.FromAddress, &m.FromName, &m.To, &m.Cc, &m.Bcc, &m.Subject, &m.Text, &m.HTML, &m.MessageID, &m.InReplyTo, &m.RelayID, &m.RelayName, &m.Status, &m.ErrorMessage, &m.Attachments, &m.SizeBytes, &m.Actor, &m.SentAt, &m.Deliveries, &m.References, &m.RetryOf, &m.Snippet}
+	err := row.Scan(append(fields, extra...)...)
 	return m, err
 }
 
@@ -103,7 +105,7 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 	}
 	defer tx.Rollback(context.Background())
 	// Hold the managed row through reservation, including alias authorization.
-	if err := validateSender(ctx, tx, owner, in.MailboxUID, in.FromAddress); err != nil {
+	if err := validateSender(ctx, tx, owner, in.MailboxUID, in.FromAddress, in.CredVersion); err != nil {
 		return empty, err
 	}
 	uid := in.MailboxUID
@@ -228,7 +230,33 @@ const sentScope = ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + curr
  AND ($4::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($4::text[]))
  AND ($3='' OR search_text ILIKE $3 ESCAPE '!')`
 
+type SentScope struct {
+	Directory     *inbox.MailboxScope
+	Owners        map[string]string // pinned selection or legacy config-only directory
+	SenderDomains []string
+}
+
+func (scope SentScope) relation(ctx context.Context, tx pgx.Tx) (string, pgx.NamedArgs, error) {
+	args := pgx.NamedArgs{"owners": scope.Owners}
+	condition := currentOwner + ` AND mailbox_uid=(@owners::jsonb ->> mailbox_id)`
+	if scope.Directory != nil {
+		owners, params, err := scope.Directory.OwnerRelation(ctx, tx)
+		if err != nil {
+			return "", nil, err
+		}
+		args = params
+		condition = `(mailbox_id,mailbox_uid) IN (` + owners + `)`
+	}
+	args["senders"] = scope.SenderDomains
+	return ` FROM mcms_sent_message WHERE deleted_at IS NULL AND ` + condition + `
+ AND (@senders::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY(@senders))`, args, nil
+}
+
 func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, mailboxFilter, query string, limit, offset int, allowedSenderDomains ...string) (SentListResult, error) {
+	return s.ListScopedSent(ctx, SentScope{Owners: owners, SenderDomains: allowedSenderDomains}, mailboxFilter, query, limit, offset)
+}
+
+func (s *Store) ListScopedSent(ctx context.Context, scope SentScope, mailboxFilter, query string, limit, offset int) (SentListResult, error) {
 	result := SentListResult{Items: []SentMessageSummary{}}
 	if _, err := s.ReconcileStalePending(ctx); err != nil {
 		return result, err
@@ -238,10 +266,17 @@ func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, 
 	}
 	offset = max(offset, 0)
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT count(*)`+sentScope, owners, mailboxFilter, sentPattern(query), allowedSenderDomains).Scan(&result.Total); err != nil {
+		from, args, err := scope.relation(ctx, tx)
+		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+sentScope+` ORDER BY sent_at DESC,id DESC LIMIT $5 OFFSET $6`, owners, mailboxFilter, sentPattern(query), allowedSenderDomains, limit, offset)
+		from += ` AND (@box='' OR mailbox_id=@box) AND (@pattern='' OR search_text ILIKE @pattern ESCAPE '!')`
+		args["box"], args["pattern"] = mailboxFilter, sentPattern(query)
+		if err := tx.QueryRow(ctx, `SELECT count(*)`+from, args).Scan(&result.Total); err != nil {
+			return err
+		}
+		args["limit"], args["offset"] = limit, offset
+		rows, err := tx.Query(ctx, `SELECT id,mailbox_id,from_address,from_name,to_addresses,cc_addresses,subject,`+snippetSQL+`,relay_id,relay_name,status,error_message,jsonb_array_length(attachments),size_bytes,sent_at,deliveries`+from+` ORDER BY sent_at DESC,id DESC LIMIT @limit OFFSET @offset`, args)
 		if err != nil {
 			return err
 		}
@@ -260,13 +295,22 @@ func (s *Store) ListSentMessages(ctx context.Context, owners map[string]string, 
 	return result, err
 }
 func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id string, allowedSenderDomains ...string) (SentMessage, error) {
+	return s.GetScopedSent(ctx, SentScope{Owners: owners, SenderDomains: allowedSenderDomains}, id)
+}
+
+func (s *Store) GetScopedSent(ctx context.Context, scope SentScope, id string) (SentMessage, error) {
 	var m SentMessage
 	if _, err := s.ReconcileStalePending(ctx); err != nil {
 		return m, err
 	}
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var err error
-		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3::text[]))`, id, owners, allowedSenderDomains))
+		from, args, err := scope.relation(ctx, tx)
+		if err != nil {
+			return err
+		}
+		args["id"] = id
+		var uid string
+		m, err = scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+`,mailbox_uid`+from+` AND id=@id`, args), &uid)
 		if err != nil {
 			return err
 		}
@@ -274,7 +318,7 @@ func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id
 		if root == "" {
 			root = m.ID
 		}
-		latest, err := latestOutcomes(ctx, tx, root, m.MailboxID, owners[m.MailboxID])
+		latest, err := latestOutcomes(ctx, tx, root, m.MailboxID, uid)
 		if err != nil {
 			return err
 		}
@@ -296,10 +340,19 @@ func (s *Store) GetSentMessage(ctx context.Context, owners map[string]string, id
 	return m, err
 }
 func (s *Store) DeleteSentMessage(ctx context.Context, owners map[string]string, id string, allowedSenderDomains ...string) error {
+	return s.DeleteScopedSent(ctx, SentScope{Owners: owners, SenderDomains: allowedSenderDomains}, id)
+}
+
+func (s *Store) DeleteScopedSent(ctx context.Context, scope SentScope, id string) error {
 	// Keep a quota receipt while erasing message contents and personal details.
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		var status string
-		err := tx.QueryRow(ctx, `SELECT status FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND id=$1 AND mailbox_uid=($2::jsonb ->> mailbox_id) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3)) FOR UPDATE`, id, owners, allowedSenderDomains).Scan(&status)
+		from, args, err := scope.relation(ctx, tx)
+		if err != nil {
+			return err
+		}
+		args["id"] = id
+		err = tx.QueryRow(ctx, `SELECT status`+from+` AND id=@id FOR UPDATE`, args).Scan(&status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -351,16 +404,25 @@ func latestOutcomes(ctx context.Context, tx pgx.Tx, root, owner, uid string) (ma
 	return latest, rows.Err()
 }
 
-func (s *Store) CountSentMessages(ctx context.Context, owners map[string]string, mailbox string, domains ...string) (int64, error) {
+func (s *Store) CountScopedSent(ctx context.Context, scope SentScope, mailbox string) (int64, error) {
 	var count int64
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_sent_message WHERE deleted_at IS NULL AND `+currentOwner+` AND mailbox_uid=($1::jsonb ->> mailbox_id) AND ($2='' OR mailbox_id=$2) AND ($3::text[] IS NULL OR lower(split_part(from_address,'@',2))=ANY($3))`, owners, mailbox, domains).Scan(&count)
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		from, args, err := scope.relation(ctx, tx)
+		if err != nil {
+			return err
+		}
+		args["box"] = mailbox
+		return tx.QueryRow(ctx, `SELECT count(*)`+from+` AND (@box='' OR mailbox_id=@box)`, args).Scan(&count)
+	})
 	return count, err
 }
 
-func validateSender(ctx context.Context, tx pgx.Tx, owner, expectedUID, from string) error {
+func validateSender(ctx context.Context, tx pgx.Tx, owner, expectedUID, from string, expectedVersion *int64) error {
 	var uid string
+	var version int64
+	var pending bool
 	var aliases []domain.MailboxAlias
-	err := tx.QueryRow(ctx, `SELECT mailbox_uid,aliases FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid, &aliases)
+	err := tx.QueryRow(ctx, `SELECT mailbox_uid,aliases,cred_version,cred_reset_pending FROM mcms_managed_mailbox WHERE address=$1 FOR SHARE`, owner).Scan(&uid, &aliases, &version, &pending)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -372,7 +434,7 @@ func validateSender(ctx context.Context, tx pgx.Tx, owner, expectedUID, from str
 			return err
 		}
 	}
-	if uid == "" || uid != expectedUID {
+	if uid == "" || uid != expectedUID || expectedVersion != nil && (pending || version != *expectedVersion) {
 		return ErrUnauthorizedSender
 	}
 	if from != owner && !slices.ContainsFunc(aliases, func(a domain.MailboxAlias) bool { return a.Enabled && strings.EqualFold(a.Address, from) }) {

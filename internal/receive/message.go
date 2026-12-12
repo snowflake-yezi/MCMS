@@ -32,11 +32,11 @@ func routeParam(r *http.Request, name string) string {
 	return value
 }
 func (api *API) message(w http.ResponseWriter, r *http.Request) {
-	scope, ok := api.authorizedMailboxes(w, r)
+	box, id := routeParam(r, "mailbox"), routeParam(r, "id")
+	scope, ok := api.authorizedBox(w, r, box)
 	if !ok {
 		return
 	}
-	box, id := routeParam(r, "mailbox"), routeParam(r, "id")
 	if !has(scope.ids, box) {
 		fail(w, 404, "找不到邮件")
 		return
@@ -213,7 +213,7 @@ func (api *API) bulkMessages(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	r = r.WithContext(ctx)
-	scope, ok := api.authorizedMailboxes(w, r)
+	active, ok := api.mailboxSession(w, r)
 	if !ok {
 		return
 	}
@@ -244,12 +244,20 @@ func (api *API) bulkMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Check the whole batch before mutating its first message.
+	ids := make([]string, 0, len(f.Items))
 	for _, item := range f.Items {
-		if !has(scope.ids, item.MailboxID) || item.ID == "" {
+		ids = append(ids, item.MailboxID)
+	}
+	owners, ok := api.batchOwners(w, r, active, false, ids)
+	if !ok {
+		return
+	}
+	for _, item := range f.Items {
+		if owners[item.MailboxID] == "" || item.ID == "" {
 			fail(w, 404, "找不到邮件")
 			return
 		}
-		if item.MailboxUID == "" || item.MailboxUID != scope.owners[item.MailboxID] || api.clientForUID(item.MailboxID, item.MailboxUID) == nil {
+		if item.MailboxUID == "" || item.MailboxUID != owners[item.MailboxID] || api.clientForUID(item.MailboxID, item.MailboxUID) == nil {
 			fail(w, 409, "邮箱身份已变更")
 			return
 		}

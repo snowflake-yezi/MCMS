@@ -87,11 +87,23 @@ func (api *API) mailboxLogin(ctx context.Context, address, password, expectedID 
 	return err
 }
 
+// Only credential, grant and send boundaries probe upstream. Reads use the
+// admitted registry; managed addresses never wait on a static probe.
+func (api *API) verifyStaticAccount(ctx context.Context, addr string) error {
+	if api.Auth == nil || api.JMAPURL == "" || api.probeStatic == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	return api.probeStatic(ctx, addr)
+}
+
 func (api *API) ManagedClients(ctx context.Context, username, password string) func(map[string]domain.MailboxRecord) {
 	// At startup Clients contains the credentials from receive.json. Keep these
 	// available if an overlapping managed account is later removed.
 	api.boxesMutex.Lock()
 	staticClients := api.Clients
+	api.staticAddresses = append([]string{}, slices.Collect(maps.Keys(staticClients))...)
 	api.Clients = map[string]clientEntry{}
 	api.boxesMutex.Unlock()
 	type worker struct {
@@ -114,69 +126,79 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 	// Serialize probe and reconciliation work. Readers only need boxesMutex.
 	var staticProbeMu sync.Mutex
 	managed := map[string]domain.MailboxRecord{}
+	refreshOne := func(probeCtx context.Context, addr string, template clientEntry) (bool, error) {
+		if _, ok := managed[addr]; ok {
+			return false, nil
+		}
+		c := template.client
+		uid := "static:" + addr
+		accountID := ""
+		if api.Auth != nil && api.JMAPURL != "" {
+			c = c.Fresh()
+			var err error
+			accountID, err = c.AccountID(probeCtx)
+			if err == nil && ctx.Err() == nil {
+				uid, err = api.Auth.StaticIdentity(probeCtx, addr, accountID)
+			}
+			if probeCtx.Err() != nil || ctx.Err() != nil {
+				return false, errors.Join(probeCtx.Err(), ctx.Err())
+			}
+			if err != nil {
+				slog.Warn("static mailbox probe failed; isolating mailbox", "mailbox", addr, "error", err)
+				w, ok := workers[addr]
+				if ok {
+					w.cancel()
+					delete(workers, addr)
+				}
+				api.boxesMutex.Lock()
+				delete(api.Clients, addr)
+				api.boxesMutex.Unlock()
+				return ok, err
+			}
+			c.PinAccount(accountID, uid)
+		}
+		if w, ok := workers[addr]; ok {
+			if w.uid == uid {
+				return false, nil
+			}
+			w.cancel()
+		}
+		api.boxesMutex.Lock()
+		work, cancel := context.WithCancel(ctx)
+		api.Clients[addr] = clientEntry{client: c, uid: uid, accountID: accountID, static: true, work: work}
+		api.boxesMutex.Unlock()
+		workers[addr] = worker{uid, cancel}
+		return true, nil
+	}
 	refresh := func(probeCtx context.Context) bool {
 		changed := false
 		for addr, template := range staticClients {
 			if probeCtx.Err() != nil || ctx.Err() != nil {
-				return changed
+				break
 			}
-			if _, ok := managed[addr]; ok {
-				continue
-			}
-			c := template.client
-			uid := "static:" + addr
-			accountID := ""
-			if api.Auth != nil && api.JMAPURL != "" {
-				c = c.Fresh()
-				var err error
-				accountID, err = c.AccountID(probeCtx)
-				if probeCtx.Err() != nil || ctx.Err() != nil {
-					return changed
-				}
-				if err != nil {
-					slog.Warn("static mailbox probe failed; isolating mailbox", "mailbox", addr, "error", err)
-					if w, ok := workers[addr]; ok {
-						w.cancel()
-						delete(workers, addr)
-						changed = true
-					}
-					api.boxesMutex.Lock()
-					delete(api.Clients, addr)
-					api.boxesMutex.Unlock()
-					continue
-				}
-				uid, err = api.Auth.StaticIdentity(probeCtx, addr, accountID)
-				if probeCtx.Err() != nil || ctx.Err() != nil {
-					return changed
-				}
-				if err != nil {
-					slog.Warn("static mailbox identity resolution failed; isolating mailbox", "mailbox", addr, "error", err)
-					if w, ok := workers[addr]; ok {
-						w.cancel()
-						delete(workers, addr)
-						changed = true
-					}
-					api.boxesMutex.Lock()
-					delete(api.Clients, addr)
-					api.boxesMutex.Unlock()
-					continue
-				}
-				c.PinAccount(accountID, uid)
-			}
-			if w, ok := workers[addr]; ok {
-				if w.uid == uid {
-					continue
-				}
-				w.cancel()
-			}
-			api.boxesMutex.Lock()
-			work, cancel := context.WithCancel(ctx)
-			api.Clients[addr] = clientEntry{client: c, uid: uid, accountID: accountID, static: true, work: work}
-			api.boxesMutex.Unlock()
-			workers[addr] = worker{uid, cancel}
-			changed = true
+			updated, _ := refreshOne(probeCtx, addr, template)
+			changed = changed || updated
 		}
 		return changed
+	}
+	api.probeStatic = func(probeCtx context.Context, addr string) error {
+		template, ok := staticClients[addr]
+		if !ok {
+			return nil
+		}
+		staticProbeMu.Lock()
+		defer staticProbeMu.Unlock()
+		if err := probeCtx.Err(); err != nil {
+			return err
+		}
+		changed, err := refreshOne(probeCtx, addr, template)
+		if changed {
+			updateScheduler()
+			if err == nil {
+				return domain.ErrChanged
+			}
+		}
+		return err
 	}
 	api.refreshStatic = func(ctx context.Context) error {
 		staticProbeMu.Lock()
@@ -282,10 +304,6 @@ type adminSessionKey struct{}
 func adminSession(r *http.Request) session {
 	active, _ := r.Context().Value(adminSessionKey{}).(session)
 	return active
-}
-func (api *API) adminAddresses(r *http.Request) []string {
-	s := adminSession(r)
-	return slices.DeleteFunc(api.addresses(), func(addr string) bool { return !s.allowDomain(addressDomain(addr)) })
 }
 func (api *API) requireSuperAdmin(next http.Handler) http.Handler {
 	return api.requireAdmin(next, false)
@@ -500,7 +518,7 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	domainList, settings, err := api.Directory.OverviewSnapshot(ctx)
 	if err != nil {
-		directoryError(w, err)
+		fail(w, 503, "无法读取概览")
 		return
 	}
 	active := adminSession(r)
@@ -521,71 +539,30 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 			dnsUnchecked++
 		}
 	}
-	addresses := api.adminAddresses(r)
-	var totalMsgs, unreadMsgs, starredMsgs, recent24h, junkMsgs int64
-	recentItems := []inbox.Item{}
-	dailyVolume := []inbox.DayVolume{}
+	stats := inbox.OverviewStats{RecentMessages: []inbox.Item{}, DailyVolume: []inbox.DayVolume{}}
 	var dbBytes int64
 	if api.Store != nil {
-		if active.user.Admin {
-			dbBytes = api.Store.DatabaseSize(ctx)
-		}
-		if len(addresses) > 0 {
-			if stats, statsErr := api.Store.Stats(ctx, addresses); statsErr == nil {
-				for _, st := range stats {
-					totalMsgs += st.TotalCount
-					unreadMsgs += st.UnreadCount
-					starredMsgs += st.StarredCount
-					junkMsgs += st.JunkCount
-				}
-			}
-			if count, countErr := api.Store.CountSince(ctx, addresses, time.Now().Add(-24*time.Hour)); countErr == nil {
-				recent24h = count
-			}
-			if items, recentErr := api.Store.Recent(ctx, addresses, 8); recentErr == nil {
-				recentItems = items
-			}
-		}
-		if vol, volErr := api.Store.DailyVolume(ctx, addresses, 7); volErr == nil {
-			dailyVolume = vol
-		}
-	}
-	var totalUsedBytes, totalQuotaBytes int64
-	var totalAliases int
-	if recs, recErr := api.Directory.ListMailboxRecords(ctx); recErr == nil {
-		for addr, rec := range recs {
-			if !active.allowDomain(addressDomain(addr)) {
-				continue
-			}
-			totalUsedBytes += rec.UsedBytes
-			totalQuotaBytes += rec.QuotaBytes
-			for _, a := range rec.Aliases {
-				if active.allowDomain(addressDomain(a.Address)) {
-					totalAliases++
-				}
-			}
+		stats, err = api.Store.OverviewAggregates(ctx, api.sessionMailboxScope(active, true), time.Now().Add(-24*time.Hour), 7)
+		if err == nil && active.user.Admin {
+			dbBytes, err = api.Store.DatabaseSize(ctx)
 		}
 	}
 	var rulesEnabled, relaysEnabled, apiKeysActive, webhooksActive int
-	if api.Ops != nil && active.user.Admin {
-		rulesEnabled = api.Ops.CountEnabledRules(ctx)
-		relaysEnabled = api.Ops.CountRelays(ctx)
+	if err == nil && api.Ops != nil && active.user.Admin {
+		rulesEnabled, err = api.Ops.CountEnabledRules(ctx)
+		if err == nil {
+			relaysEnabled, err = api.Ops.CountRelays(ctx)
+		}
 	}
-	if api.Integrations != nil && active.user.Admin {
-		if keys, kErr := api.Integrations.ListKeys(ctx); kErr == nil {
-			for _, k := range keys {
-				if k.Enabled {
-					apiKeysActive++
-				}
-			}
+	if err == nil && api.Integrations != nil && active.user.Admin {
+		apiKeysActive, err = api.Integrations.CountActiveKeys(ctx)
+		if err == nil {
+			webhooksActive, err = api.Integrations.CountActiveWebhooks(ctx)
 		}
-		if whs, wErr := api.Integrations.ListWebhooks(ctx); wErr == nil {
-			for _, wh := range whs {
-				if wh.Enabled {
-					webhooksActive++
-				}
-			}
-		}
+	}
+	if err != nil {
+		fail(w, 503, "无法读取概览")
+		return
 	}
 	answer(w, 200, map[string]any{
 		"mxHost": settings.EffectiveMXHost, "mxAddresses": settings.EffectiveAddresses,
@@ -598,20 +575,20 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 			"dnsAttention": dnsAttention,
 			"dnsUnchecked": dnsUnchecked,
 		},
-		"mailboxes": map[string]int{
-			"total":   len(addresses),
-			"aliases": totalAliases,
+		"mailboxes": map[string]int64{
+			"total":   stats.MailboxCount,
+			"aliases": stats.AliasCount,
 		},
 		"messages": map[string]int64{
-			"total":   totalMsgs,
-			"unread":  unreadMsgs,
-			"starred": starredMsgs,
-			"last24h": recent24h,
-			"junk":    junkMsgs,
+			"total":   stats.Total,
+			"unread":  stats.Unread,
+			"starred": stats.Starred,
+			"last24h": stats.Recent24h,
+			"junk":    stats.Junk,
 		},
 		"storage": map[string]int64{
-			"usedBytes":  totalUsedBytes,
-			"quotaBytes": totalQuotaBytes,
+			"usedBytes":  stats.UsedBytes,
+			"quotaBytes": stats.QuotaBytes,
 			"dbBytes":    dbBytes,
 		},
 		"ops": map[string]int{
@@ -620,9 +597,9 @@ func (api *API) overview(w http.ResponseWriter, r *http.Request) {
 			"apiKeysActive":  apiKeysActive,
 			"webhooksActive": webhooksActive,
 		},
-		"dailyVolume":    dailyVolume,
+		"dailyVolume":    stats.DailyVolume,
 		"domainList":     domainList,
-		"recentMessages": recentItems,
+		"recentMessages": stats.RecentMessages,
 	})
 }
 
@@ -632,6 +609,8 @@ func directoryError(w http.ResponseWriter, err error) {
 }
 func directoryFailure(err error) (int, string) {
 	switch {
+	case errors.Is(err, inbox.ErrMailboxChanged):
+		return 409, "邮箱身份已变更"
 	case errors.Is(err, domain.ErrAliasRollback):
 		return 502, domain.ErrAliasRollback.Error()
 	case errors.Is(err, domain.ErrForbiddenDomain):

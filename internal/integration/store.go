@@ -269,6 +269,18 @@ func (store *Store) SetKeyEnabled(ctx context.Context, id string, enabled bool) 
 	return k, err
 }
 
+func (store *Store) CountActiveKeys(ctx context.Context) (int, error) {
+	var n int
+	err := store.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_api_key WHERE enabled`).Scan(&n)
+	return n, err
+}
+
+func (store *Store) CountActiveWebhooks(ctx context.Context) (int, error) {
+	var n int
+	err := store.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_webhook_subscription WHERE enabled`).Scan(&n)
+	return n, err
+}
+
 func (store *Store) DeleteKey(ctx context.Context, id string) error {
 	tag, err := store.pool.Exec(ctx, `DELETE FROM mcms_api_key WHERE id = $1`, id)
 	if err != nil {

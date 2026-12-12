@@ -13,6 +13,24 @@ import (
 	"mcms/internal/domaincore"
 )
 
+func TestMailboxStorage(t *testing.T) {
+	ctx := t.Context()
+	d := &Directory{pool: ingressPool(t)}
+	if err := Migrate(ctx, d.pool); err != nil {
+		t.Fatal(err)
+	}
+	if n, used, quota, err := d.MailboxStorage(ctx); err != nil || n != 0 || used != 0 || quota != 0 {
+		t.Fatal(n, used, quota, err)
+	}
+	if _, err := d.pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','example.org',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id,used_bytes,quota_bytes) VALUES ('a','d','one',10,100),('b','d','two',20,200),('c','d','',40,400)`); err != nil {
+		t.Fatal(err)
+	}
+	if n, used, quota, err := d.MailboxStorage(ctx); err != nil || n != 2 || used != 30 || quota != 300 {
+		t.Fatal(n, used, quota, err)
+	}
+}
+
 func TestRefreshMailboxUsage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
