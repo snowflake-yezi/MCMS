@@ -38,8 +38,9 @@ func (source *fixtureMail) Folders(context.Context) ([]stalwart.Folder, error) {
 
 func (source *fixtureMail) State(context.Context) (string, error) { return source.state, nil }
 
-func (source *fixtureMail) ListIDs(_ context.Context, offset, limit int) ([]string, string, error) {
-	return source.ids[offset:min(offset+limit, len(source.ids))], source.state, nil
+func (source *fixtureMail) ListIDs(_ context.Context, offset, limit int) (stalwart.ListResult, error) {
+	total := len(source.ids)
+	return stalwart.ListResult{IDs: source.ids[offset:min(offset+limit, total)], QueryState: source.state, Total: &total, Position: &offset}, nil
 }
 
 func (source *fixtureMail) Changes(_ context.Context, state string, _ int) (stalwart.Delta, error) {
@@ -861,5 +862,151 @@ func TestMigrateRecoversInvalidConcurrentIndex(t *testing.T) {
 	var valid bool
 	if err := pool.QueryRow(ctx, `SELECT indisvalid AND indrelid='mcms_inbox_message'::regclass FROM pg_index WHERE indexrelid='mcms_inbox_by_message_id'::regclass`).Scan(&valid); err != nil || !valid {
 		t.Fatal(valid, err)
+	}
+}
+
+type cappedSource struct {
+	*fixtureMail
+	busy  bool
+	calls int
+}
+
+func (s *cappedSource) ListIDs(ctx context.Context, offset, limit int) (stalwart.ListResult, error) {
+	s.calls++
+	if s.busy && offset > 0 {
+		id := fmt.Sprintf("new%d", s.calls)
+		s.ids = append(s.ids, id)
+		s.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+		s.state = id
+		s.change.State = id
+		s.change.Created = append(s.change.Created, id)
+		s.change.Changed = s.change.Created
+	}
+	page, err := s.fixtureMail.ListIDs(ctx, offset, min(limit, 16))
+	if !s.busy {
+		page.Total = nil
+	}
+	return page, err
+}
+func TestCappedAndBusySnapshots(t *testing.T) {
+	pool := inboxTestPool(t)
+	ctx := t.Context()
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "busy@test"
+	src := &cappedSource{fixtureMail: &fixtureMail{messages: map[string]stalwart.Message{}, state: "baseline"}}
+	for i := range 40 {
+		id := fmt.Sprint(i)
+		src.ids = append(src.ids, id)
+		src.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+	}
+	// Seed all historical rows and force a rescan. A clamped page must never prune them.
+	if err := store.Sync(ctx, box, src.fixtureMail); err != nil {
+		t.Fatal(err)
+	}
+	for _, busy := range []bool{false, true} {
+		src.busy = busy
+		src.calls = 0
+		if _, err := pool.Exec(ctx, `UPDATE mcms_inbox_sync SET email_state=''`); err != nil {
+			t.Fatal(err)
+		}
+		events := map[string]int{}
+		store.OnNewMessage = func(_ context.Context, event NewMessageEvent) { events[event.Item.ID]++ }
+		more, err := store.SyncBounded(ctx, box, src, 10, 0)
+		if err != nil || more {
+			t.Fatal("scan failed to finish", err, more)
+		}
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_inbox_message`).Scan(&n); err != nil || n != len(src.ids) {
+			t.Fatal(busy, n, len(src.ids), err)
+		}
+		if !busy && src.calls != 4 {
+			t.Fatal("missing empty page confirmation", src.calls)
+		}
+		if busy && (src.calls < 3 || len(events) == 0) {
+			t.Fatal("missing changes after scan", events)
+		}
+		for _, id := range src.change.Created {
+			if events[id] != 1 {
+				t.Fatal(id, events)
+			}
+		}
+	}
+}
+
+type arrivingMail struct {
+	*fixtureMail
+	calls int
+}
+
+func (s *arrivingMail) ListIDs(ctx context.Context, offset, _ int) (stalwart.ListResult, error) {
+	s.calls++
+	id := fmt.Sprintf("new-%d", s.calls)
+	s.ids = append(s.ids, id)
+	s.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+	s.state = id
+	s.change.State = id
+	s.change.Created = append(s.change.Created, id)
+	s.change.Changed = s.change.Created
+	return s.fixtureMail.ListIDs(ctx, offset, 1)
+}
+
+func TestSnapshotOffsetShiftAndContinuousArrivals(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src := &fixtureMail{messages: map[string]stalwart.Message{}, state: "initial"}
+	for i := 1; i <= 65; i++ {
+		id := fmt.Sprint(i)
+		src.ids = append(src.ids, id)
+		src.messages[id] = stalwart.Message{ID: id, ReceivedAt: time.Now()}
+	}
+	const box = "shift@test"
+	if err := store.Sync(ctx, box, src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE mcms_inbox_sync SET email_state=''`); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := store.SyncBounded(ctx, box, src, 1, 0); err != nil || !more {
+		t.Fatal(more, err)
+	}
+	src.ids = src.ids[1:]
+	delete(src.messages, "1")
+	src.state = "deleted"
+	src.change = stalwart.Delta{State: src.state, Destroyed: []string{"1"}}
+	if err := store.Sync(ctx, box, src); err != nil {
+		t.Fatal(err)
+	}
+	var intact bool
+	if err := pool.QueryRow(ctx, `SELECT count(*)=64 AND bool_or(email_id='33') AND bool_and(email_id<>'1' AND m.scan_epoch=s.scan_epoch) FROM mcms_inbox_message m JOIN mcms_inbox_sync s USING(mailbox_id)`).Scan(&intact); err != nil || !intact {
+		t.Fatal("shifted message lost", err)
+	}
+
+	busy := &arrivingMail{fixtureMail: &fixtureMail{ids: []string{"old"}, state: "before", messages: map[string]stalwart.Message{"old": {ID: "old", ReceivedAt: time.Now()}}}}
+	var events []string
+	store.OnNewMessage = func(_ context.Context, e NewMessageEvent) { events = append(events, e.Item.ID) }
+	for step := 0; step < 8; step++ {
+		more, err := store.SyncBounded(ctx, "busy@test", busy, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if busy.calls != 2 || !reflect.DeepEqual(events, []string{"new-1", "new-2"}) {
+		t.Fatal(busy.calls, events)
 	}
 }

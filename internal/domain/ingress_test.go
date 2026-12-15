@@ -205,6 +205,12 @@ func TestRestartRepairsEnvMXAndCachesLatestRead(t *testing.T) {
 	if _, err := reader.IngressSettings(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := NewDirectory(ctx, pool, nil, "mx.new.test", "8.8.8.8", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT records FROM mcms_managed_domain WHERE id='d'`).Scan(&records); err != nil || !slices.Equal(records, Recommend("domain.test", "mx.saved.test", "8.8.8.8", nil)) {
+		t.Fatal("stale environment address", records, err)
+	}
 	pool.Close() // Force the fallback path after a successful cross-instance read.
 	if host := reader.MXHost(); host != "mx.saved.test" {
 		t.Fatal(host)

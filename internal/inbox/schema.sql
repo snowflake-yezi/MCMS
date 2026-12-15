@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS mcms_inbox_sync (
     role_state text NOT NULL DEFAULT ''
 );
 
+ALTER TABLE mcms_inbox_sync ADD COLUMN IF NOT EXISTS scan_total integer NOT NULL DEFAULT 0;
+ALTER TABLE mcms_inbox_sync ADD COLUMN IF NOT EXISTS scan_unstable boolean NOT NULL DEFAULT false;
+ALTER TABLE mcms_inbox_sync ADD COLUMN IF NOT EXISTS scan_verifying boolean NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS mcms_inbox_message (
     mailbox_id text NOT NULL REFERENCES mcms_inbox_sync(mailbox_id),
     email_id text NOT NULL,

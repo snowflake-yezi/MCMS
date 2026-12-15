@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -265,6 +266,37 @@ func TestPasswordResetLoginFence(t *testing.T) {
 				t.Fatal(w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestSlidingSessionGETDoesNotWriteCookie(t *testing.T) {
+	ctx := t.Context()
+	pool := openAPITestDB(t)
+	api := API{Auth: auth.New(pool)}
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Auth.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_user(id,username,role,password_hash) VALUES ('op','op','super_admin','fixture')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Auth.CreateSession(ctx, auth.SessionRecord{AuthSource: auth.DBUser, UserID: "op", TokenVersion: 1, TokenHash: auth.TokenHash("old"), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE mcms_session SET last_seen_at=now()-interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	api.Register(router)
+	r := httptest.NewRequest("GET", "/api/v1/session", nil)
+	r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "old"})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	rec, err := api.Auth.CheckSession(ctx, "old")
+	if err != nil || rec.ExpiresAt.Before(time.Now().Add(11*time.Hour)) || w.Code != 200 || len(w.Result().Header.Values("Set-Cookie")) != 0 {
+		t.Fatal(w.Code, w.Header(), rec.ExpiresAt, err)
 	}
 }
 
@@ -558,12 +590,34 @@ func TestBulkContinuesDuringStaticProbe(t *testing.T) {
 	case <-time.After(api.BulkTimeout):
 		t.Fatal("static probe blocked bulk client lookup")
 	}
+	wait, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	verified := make(chan error, 1)
+	go func() { verified <- api.verifyStaticAccount(wait, box) }()
+	select {
+	case err := <-verified:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("verification blocked behind probe")
+	}
 	stopProbe()
 	if err := <-probeDone; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if api.clientForUID(box, uid) != pinned || api.scheduler.Snapshot().Active != 1 {
 		t.Fatal("canceled probe evicted healthy mailbox")
+	}
+	patch := httptest.NewRecorder()
+	starred := true
+	api.updateMessage(patch, httptest.NewRequest("PATCH", "/", nil), pinned, box, "one", messagePatch{Starred: &starred})
+	var outcome struct {
+		Code    string
+		Applied bool
+	}
+	if patch.Code != 503 || json.Unmarshal(patch.Body.Bytes(), &outcome) != nil || outcome.Code != "index_refresh_pending" || !outcome.Applied {
+		t.Fatal(patch.Code, patch.Body)
 	}
 }
 
@@ -626,7 +680,11 @@ func TestRecreatedMailboxUIDFence(t *testing.T) {
 			r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "compose"})
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, r)
-			if w.Code != want || (want == 409 && !strings.Contains(w.Body.String(), `"code":"mailbox_changed"`)) {
+			conflict := "mailbox_changed"
+			if strings.Contains(body, `"draftId"`) {
+				conflict = "draft_conflict"
+			}
+			if w.Code != want || (want == 409 && !strings.Contains(w.Body.String(), `"code":"`+conflict+`"`)) {
 				t.Fatalf("%s %s: got %d %s, want %d", method, path, w.Code, w.Body.String(), want)
 			}
 			return w.Body.Bytes()
@@ -648,6 +706,80 @@ func TestRecreatedMailboxUIDFence(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM mcms_draft), (SELECT count(*) FROM mcms_sent_message)`).Scan(&drafts, &receipts); err != nil || drafts != 1 || receipts != 0 {
 			t.Fatalf("drafts=%d receipts=%d: %v", drafts, receipts, err)
 		}
+		send := func(rev int) {
+			request("POST", "/send", fmt.Sprintf(`{"fromMailbox":%q,"draftId":%q,"draftRevision":%d,"to":["to@example.test"],"subject":"conflict"}`, address, draft.ID, rev), 409)
+		}
+		send(0)
+		send(1)
+		request("DELETE", "/drafts/"+draft.ID+"?revision=2", "", 200)
+		send(2)
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var smtp atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				smtp.Add(1)
+				c.Close()
+			}
+		}()
+		if _, err = pool.Exec(ctx, `INSERT INTO mcms_outbound_relay(id,name,host,port,security,is_default) VALUES ('local','test','127.0.0.1',$1,'plain',true)`, ln.Addr().(*net.TCPAddr).Port); err != nil {
+			t.Fatal(err)
+		}
+		for _, mutation := range []string{`UPDATE mcms_draft SET revision=revision+1 WHERE id=$1`, `DELETE FROM mcms_draft WHERE id=$1`} {
+			body := request("POST", "/drafts", fmt.Sprintf(`{"mailboxId":%q}`, address), 200)
+			if err := json.Unmarshal(body, &draft); err != nil {
+				t.Fatal(err)
+			}
+			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			tx, err := pool.Begin(wait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err = tx.Exec(wait, mutation, draft.ID); err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequestWithContext(wait, "POST", "/api/v1/send", strings.NewReader(fmt.Sprintf(`{"fromMailbox":%q,"draftId":%q,"draftRevision":1,"to":["to@example.test"],"subject":"conflict"}`, address, draft.ID)))
+			r.Header.Set("Content-Type", "application/json")
+			r.AddCookie(&http.Cookie{Name: "mcms_session", Value: "compose"})
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); router.ServeHTTP(w, r) }()
+			// Commit the competing writer only once reservation is waiting on its row.
+			for {
+				var blocked bool
+				if err := tx.QueryRow(wait, `SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&blocked); err != nil {
+					t.Fatal(err)
+				}
+				if blocked {
+					break
+				}
+				select {
+				case <-done:
+					t.Fatalf("reservation bypassed draft lock: %d %s", w.Code, w.Body)
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			if err := tx.Commit(wait); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if w.Code != 409 || !strings.Contains(w.Body.String(), `"code":"draft_conflict"`) || smtp.Load() != 0 {
+				t.Fatal(w.Code, w.Body, smtp.Load())
+			}
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM mcms_sent_message`).Scan(&receipts); err != nil || receipts != 0 {
+			t.Fatal(receipts, err)
+		}
+
 	})
 	if _, err := pool.Exec(ctx, `INSERT INTO mcms_inbox_sync(mailbox_id) VALUES('box@example.test');
 	INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)

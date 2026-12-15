@@ -27,12 +27,12 @@ func (historicalMail) State(context.Context) (string, error)              { retu
 func (historicalMail) Changes(context.Context, string, int) (stalwart.Delta, error) {
 	return stalwart.Delta{State: "initial"}, nil
 }
-func (historicalMail) ListIDs(_ context.Context, offset, limit int) ([]string, string, error) {
+func (historicalMail) ListIDs(_ context.Context, offset, limit int) (stalwart.ListResult, error) {
 	var ids []string
 	for i := offset; i < min(64, offset+limit); i++ {
 		ids = append(ids, fmt.Sprint(i))
 	}
-	return ids, "q", nil
+	return stalwart.ListResult{IDs: ids, QueryState: "q"}, nil
 }
 func (historicalMail) GetForIndex(_ context.Context, ids []string) ([]stalwart.Message, []string, error) {
 	var messages []stalwart.Message

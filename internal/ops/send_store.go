@@ -139,6 +139,13 @@ func (s *Store) SendMail(ctx context.Context, in SendMailInput) (SentMessage, er
 			return scanSent(tx.QueryRow(ctx, `SELECT `+sentColumns+`,`+snippetSQL+` FROM mcms_sent_message WHERE mailbox_id=$1 AND mailbox_uid=$2 AND client_key_hash=$3 AND deleted_at IS NULL`, owner, uid, keyHash))
 		}
 	}
+	// Replays return the existing receipt above. Every new reservation holds
+	// the draft through the pending insert, releasing it before SMTP.
+	if in.DraftID != "" {
+		if err := lockSendDraft(ctx, tx, in); err != nil {
+			return empty, err
+		}
+	}
 	if in.RetryOf != "" {
 		var root string
 		err = tx.QueryRow(ctx, `SELECT root.id FROM mcms_sent_message attempt JOIN mcms_sent_message root ON root.id=coalesce(nullif(attempt.retry_of,''),attempt.id) WHERE attempt.id=$1 AND attempt.mailbox_id=$2 AND attempt.mailbox_uid=$3 AND attempt.deleted_at IS NULL AND root.mailbox_id=$2 AND root.mailbox_uid=$3 AND root.deleted_at IS NULL AND ($4::text[] IS NULL OR lower(split_part(attempt.from_address,'@',2))=ANY($4) AND lower(split_part(root.from_address,'@',2))=ANY($4)) FOR UPDATE OF root`, in.RetryOf, owner, uid, in.SenderDomains).Scan(&root)

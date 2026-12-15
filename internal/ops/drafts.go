@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"mcms/internal/inbox"
 )
 
 type Draft struct {
@@ -45,6 +46,7 @@ type DraftSummary struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 type DraftScope struct {
+	Directory     *inbox.MailboxScope
 	CredVersion   *int64
 	Owner         string
 	Mailboxes     map[string]string
@@ -109,6 +111,23 @@ func (s *Store) GetDraft(ctx context.Context, scope DraftScope, id string) (Draf
 	}
 	return d, err
 }
+
+// validateSender already holds the current mailbox identity through commit.
+func lockSendDraft(ctx context.Context, tx pgx.Tx, in SendMailInput) error {
+	if in.DraftRevision < 1 || in.DraftOwner == "" {
+		return ErrDraftConflict
+	}
+	scope := DraftScope{Owner: in.DraftOwner, Mailboxes: map[string]string{in.MailboxID: in.MailboxUID}, SenderDomains: in.SenderDomains}
+	args := scope.args()
+	args["id"], args["mailbox"] = in.DraftID, in.MailboxID
+	var live int64
+	err := tx.QueryRow(ctx, `SELECT revision FROM mcms_draft WHERE `+draftScopeSQL+` AND id=@id AND mailbox_id=@mailbox FOR UPDATE`, args).Scan(&live)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && live != in.DraftRevision {
+		return ErrDraftConflict
+	}
+	return err
+}
+
 func (s *Store) SaveDraft(ctx context.Context, scope DraftScope, id string, d Draft) (Draft, error) {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if id == "" {
@@ -202,6 +221,20 @@ func (s *Store) DeleteDraftByCreateKey(ctx context.Context, scope DraftScope, ke
 		}
 		if key == "" {
 			return nil
+		}
+		// A concurrent create may have committed while we waited for lockDraftOwner.
+		if scope.Directory != nil {
+			owners, params, err := scope.Directory.OwnerRelation(ctx, tx)
+			if err != nil {
+				return err
+			}
+			params["owner"], params["create"] = scope.Owner, key
+			var allowed map[string]string
+			err = tx.QueryRow(ctx, `SELECT coalesce(jsonb_object_agg(address,b.mailbox_uid),'{}') FROM (`+owners+`) b JOIN mcms_draft d ON d.mailbox_id=b.address WHERE d.owner_key=@owner AND d.create_key=@create`, params).Scan(&allowed)
+			if err != nil {
+				return err
+			}
+			args["mailboxes"] = allowed
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM mcms_draft_canceled_key WHERE owner_key=$1 AND created_at < now() - interval '24 hours'`, scope.Owner); err != nil {
 			return err

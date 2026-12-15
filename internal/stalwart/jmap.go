@@ -242,14 +242,59 @@ func (client *Client) State(ctx context.Context) (string, error) {
 	err := client.call(ctx, "Email/get", map[string]any{"ids": []string{}, "properties": []string{"id"}}, &result)
 	return result.State, err
 }
-func (client *Client) ListIDs(ctx context.Context, position, limit int) ([]string, string, error) {
-	var result struct {
-		IDs        []string
-		QueryState string
-	}
-	err := client.call(ctx, "Email/query", map[string]any{"position": position, "limit": limit, "sort": []any{map[string]any{"property": "receivedAt", "isAscending": true}}}, &result)
-	return result.IDs, result.QueryState, err
+
+type ListResult struct {
+	IDs             []string
+	QueryState      string
+	Position, Total *int
+	Unstable        bool `json:"-"`
 }
+
+func (client *Client) ListIDs(ctx context.Context, position, limit int) (ListResult, error) {
+	var result ListResult
+	err := client.call(ctx, "Email/query", map[string]any{"position": position, "limit": limit, "calculateTotal": true, "sort": []any{map[string]any{"property": "receivedAt", "isAscending": true}}}, &result)
+	// Some servers omit total despite calculateTotal. A negative position
+	// asks for the last row, whose absolute position gives a finite bound.
+	if err == nil && position == 0 && result.Total == nil && len(result.IDs) > 0 {
+		var tail ListResult
+		err = client.call(ctx, "Email/query", map[string]any{"position": -1, "limit": 1, "sort": []any{map[string]any{"property": "receivedAt", "isAscending": true}}}, &tail)
+		if err == nil {
+			if tail.Position == nil || *tail.Position < 0 {
+				return result, errors.New("missing JMAP tail position")
+			}
+			total := max(len(result.IDs), *tail.Position+len(tail.IDs))
+			result.Total = &total
+			result.Unstable = tail.QueryState != result.QueryState
+		}
+	}
+	return result, err
+}
+
+// MissingIDs rejects partial or mismatched replies before any index pruning.
+func (client *Client) MissingIDs(ctx context.Context, ids []string) ([]string, error) {
+	var result struct {
+		List     []struct{ ID string }
+		NotFound []string
+	}
+	if err := client.call(ctx, "Email/get", map[string]any{"ids": ids, "properties": []string{"id"}}, &result); err != nil {
+		return nil, err
+	}
+	pending := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	for _, item := range result.List {
+		delete(pending, item.ID)
+	}
+	for _, id := range result.NotFound {
+		delete(pending, id)
+	}
+	if len(pending) != 0 || len(result.List)+len(result.NotFound) != len(ids) {
+		return nil, errors.New("inconsistent JMAP existence response")
+	}
+	return result.NotFound, nil
+}
+
 func (client *Client) Changes(ctx context.Context, since string, limit int) (Delta, error) {
 	var result struct {
 		NewState                    string

@@ -404,7 +404,11 @@ func (s *Store) readSession(ctx context.Context, raw string, refresh bool) (r Se
 		r.Refreshed = false
 	}
 	if err == nil && r.Refreshed {
-		_, err = s.pool.Exec(ctx, `UPDATE mcms_session SET last_seen_at=now(),expires_at=now()+interval '12 hours' WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND last_seen_at<now()-interval '15 minutes'`, r.TokenHash)
+		err = s.pool.QueryRow(ctx, `UPDATE mcms_session SET last_seen_at=now(),expires_at=now()+interval '12 hours' WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND last_seen_at<now()-interval '15 minutes' RETURNING expires_at`, r.TokenHash).Scan(&r.ExpiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return s.readSession(ctx, raw, false)
+		}
+		r.Refreshed = err == nil
 	}
 	return
 }

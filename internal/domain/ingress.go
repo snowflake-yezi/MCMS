@@ -295,8 +295,6 @@ func (d *Directory) changeIngress(ctx context.Context, update func(pgx.Tx, Ingre
 			if old.EffectiveMXHost == current.EffectiveMXHost && old.EffectiveAddresses == current.EffectiveAddresses {
 				return nil
 			}
-		} else if old.MXHost != "" {
-			return nil
 		}
 		type snapshot struct {
 			ID, Name string

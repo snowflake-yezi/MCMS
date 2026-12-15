@@ -225,9 +225,6 @@ func buildNormalizedMessage(in SendMailInput, relay OutboundRelay) ([]byte, stri
 	id := "<" + randomID("", 16) + "@" + domain + ">"
 	addr := mail.Address{Name: in.FromName, Address: from}
 	fromHeader := addr.String()
-	if strings.IndexFunc(in.FromName, func(r rune) bool { return r > 127 }) >= 0 {
-		fromHeader = mime.QEncoding.Encode("utf-8", in.FromName) + " <" + from + ">"
-	}
 	var b bytes.Buffer
 	for _, h := range [][2]string{{"Date", time.Now().UTC().Format(time.RFC1123Z)}, {"Message-ID", id}, {"From", fromHeader}, {"To", strings.Join(in.To, ", ")}, {"Cc", strings.Join(in.Cc, ", ")}, {"Reply-To", reply}, {"Subject", mime.QEncoding.Encode("utf-8", in.Subject)}, {"In-Reply-To", in.InReplyTo}, {"References", in.References}, {"MIME-Version", "1.0"}} {
 		if h[1] != "" || h[0] == "Subject" {

@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/net/idna"
 )
 
 type SendAttachmentInput struct {
@@ -23,6 +24,9 @@ type SentAttachmentMeta struct {
 	Size int64  `json:"size"`
 }
 type SendMailInput struct {
+	DraftID       string                `json:"-"`
+	DraftRevision int64                 `json:"-"`
+	DraftOwner    string                `json:"-"`
 	CredVersion   *int64                `json:"-"`
 	SenderDomains []string              `json:"-"`
 	RequestHash   string                `json:"-"`
@@ -130,7 +134,7 @@ func NormalizeExternalMailAddress(value string) (string, error) {
 		return "", invalidMail("邮箱地址含控制字符")
 	}
 	a, err := mail.ParseAddress(strings.TrimSpace(value))
-	if err != nil || len(a.Address) > 254 {
+	if err != nil {
 		return "", invalidMail("邮箱地址格式无效")
 	}
 	// ParseAddress unquotes quoted local parts. Reject any resulting mailbox that
@@ -139,6 +143,10 @@ func NormalizeExternalMailAddress(value string) (string, error) {
 		return "", invalidMail("不支持的邮箱地址格式")
 	}
 	local, domain, _ := strings.Cut(a.Address, "@")
+	domain, err = idna.Lookup.ToASCII(domain)
+	if err != nil || len(local)+1+len(domain) > 254 {
+		return "", invalidMail("邮箱地址格式无效")
+	}
 	return local + "@" + strings.ToLower(domain), nil
 }
 func normalizeRecipients(in *SendMailInput) error {

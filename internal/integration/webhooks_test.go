@@ -125,7 +125,7 @@ func TestWebhookShutdownDrain(t *testing.T) {
 	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_subscription(id,name,target_url,allow_private,secret) VALUES ('a','a',$1,true,'x')`, server.URL); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload) VALUES ('d','a','message.received','{}')`); err != nil {
+	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_delivery(id,subscription_id,event_type,payload,max_attempts) VALUES ('d','a','message.received','{}',1)`); err != nil {
 		t.Fatal(err)
 	}
 	go s.Run(ctx)
@@ -141,7 +141,7 @@ func TestWebhookShutdownDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	var finalized bool
-	if err := s.pool.QueryRow(drain, `SELECT status='retrying' AND lease_token='' AND attempts=1 FROM mcms_webhook_delivery WHERE id='d'`).Scan(&finalized); err != nil || !finalized {
+	if err := s.pool.QueryRow(drain, `SELECT status='retrying' AND lease_token='' AND attempts=0 FROM mcms_webhook_delivery WHERE id='d'`).Scan(&finalized); err != nil || !finalized {
 		t.Fatal(finalized, err)
 	}
 	s.pool.Close()
@@ -217,6 +217,21 @@ func TestWebhookSecretEncryptionRedactionAndRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.SetSecretBox(box1)
+	t.Run("patch filters", func(t *testing.T) {
+		sender, subject, empty := "alice", "invoice", ""
+		sub, err := store.CreateWebhook(ctx, WebhookInput{Name: "filtered", TargetURL: "https://hooks.example.com/events", FilterSender: &sender, FilterSubject: &subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		renamed, err := store.UpdateWebhook(ctx, sub.ID, WebhookInput{Name: "renamed"})
+		if err != nil || renamed.FilterSender != sender || renamed.FilterSubject != subject {
+			t.Fatal(renamed, err)
+		}
+		cleared, err := store.UpdateWebhook(ctx, sub.ID, WebhookInput{FilterSender: &empty, FilterSubject: &empty})
+		if err != nil || cleared.FilterSender != "" || cleared.FilterSubject != "" {
+			t.Fatal(cleared, err)
+		}
+	})
 
 	// Insert a legacy plaintext row directly to test EncryptLegacySecrets.
 	_, err = store.pool.Exec(ctx, `
@@ -498,5 +513,26 @@ func TestWebhookOutboxAtomicityUTF8AndLeasedWorkers(t *testing.T) {
 	var intact bool
 	if err := store.pool.QueryRow(ctx, `SELECT array_agg(mailbox_uid ORDER BY mailbox_uid) = ARRAY['','new','old'] FROM mcms_webhook_delivery WHERE subscription_id=$1 AND email_id=$2`, sub.ID, evt.Item.ID).Scan(&intact); err != nil || !intact {
 		t.Fatalf("incorrect incarnation deduplication: %v", err)
+	}
+}
+
+func TestCanceledWebhookTestIsTerminal(t *testing.T) {
+	s := integrationDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cancel(); <-release }))
+	defer srv.Close()
+	defer close(release)
+	if _, err := s.pool.Exec(ctx, `INSERT INTO mcms_webhook_subscription(id,name,target_url,allow_private,secret) VALUES ('a','a',$1,true,'x')`, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.SendTest(ctx, "a")
+	if err != nil || ctx.Err() == nil || d.Status != "failed" || d.Attempts != 1 || d.CompletedAt == nil {
+		t.Fatal(d, err)
+	}
+	var done bool
+	if err := s.pool.QueryRow(t.Context(), `SELECT status='failed' AND completed_at IS NOT NULL AND attempts=1 AND lease_until IS NULL AND lease_token='' FROM mcms_webhook_delivery WHERE id=$1`, d.ID).Scan(&done); err != nil || !done {
+		t.Fatal(done, err)
 	}
 }

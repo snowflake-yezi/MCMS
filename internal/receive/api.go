@@ -173,15 +173,20 @@ func readLimitedJSON(w http.ResponseWriter, r *http.Request, into any, limit int
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
-		fail(w, 400, "请求格式无效")
-		return false
+	err := decoder.Decode(into)
+	if err == nil {
+		if _, err = decoder.Token(); errors.Is(err, io.EOF) {
+			return true
+		}
 	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		answer(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large", "error": "请求内容过大，请精简后再试"})
+	} else {
 		fail(w, 400, "请求格式无效")
-		return false
 	}
-	return true
+	return false
+
 }
 func (api *API) current(r *http.Request) (receiveconfig.User, bool) {
 	s, ok := api.currentSession(r)
@@ -257,11 +262,8 @@ func (api *API) Register(router chi.Router) {
 	group = group.With(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/api/v1/login" && r.URL.Path != "/api/v1/logout" {
-				active, ok := api.loadSession(r, true)
-				if ok && active.identity.Refreshed {
-					cookie, _ := r.Cookie("mcms_session")
-					api.cookie(w, cookie.Value, 12*3600)
-				}
+				// A mutation may rotate or revoke this token. Only renew on reads.
+				active, ok := api.loadSession(r, r.Method == http.MethodGet)
 				switch r.Method {
 				case "POST", "PUT", "PATCH", "DELETE":
 					if keys := r.Header.Values("X-MCMS-Session-Key"); keys != nil && !isIngressMutation(r) && (!ok || len(keys) != 1 || keys[0] != active.publicKey()) {
@@ -329,6 +331,11 @@ func (api *API) Register(router chi.Router) {
 	group.Route("/api/v1/admin", api.registerAdmin)
 	api.registerOpenAPI(router)
 }
+
+// PostgreSQL enforces the sliding idle timeout. Only login and rotation
+// issue cookies, so a delayed read cannot restore a revoked token.
+const sessionCookieSeconds = 30 * 24 * 3600
+
 func (api *API) cookie(w http.ResponseWriter, token string, seconds int) {
 	http.SetCookie(w, &http.Cookie{Name: "mcms_session", Value: token, Path: "/", MaxAge: seconds, Secure: api.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 }
@@ -591,7 +598,7 @@ func (api *API) login(w http.ResponseWriter, r *http.Request) {
 		api.sessions[sha256.Sum256([]byte(token))] = active
 		api.mutex.Unlock()
 	}
-	api.cookie(w, token, 12*3600)
+	api.cookie(w, token, sessionCookieSeconds)
 	api.audit(r, matched.Name, "admin", "auth.login", "session", matched.Name, "控制台登录成功", "ok", map[string]any{"admin": matched.Admin, "principalId": principalID(rec), "authSource": rec.AuthSource})
 	answer(w, 200, map[string]any{"user": api.publicUser(active)})
 }

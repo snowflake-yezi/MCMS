@@ -251,3 +251,23 @@ func TestSchedulerShutdownDrain(t *testing.T) {
 		t.Fatal("admitted work after shutdown")
 	}
 }
+
+func TestManualPriorityAcrossTiers(t *testing.T) {
+	var s syncScheduler
+	wanted := map[string]string{}
+	for i := range 100 {
+		wanted[fmt.Sprintf("%d@cold.test", i)] = "uid"
+	}
+	s.SetMailboxes(wanted)
+	active := session{user: receiveconfig.User{Admin: true}}
+	for range 2 {
+		ids, total := s.priority(active, 64)
+		if len(ids) != 64 || total != 100 {
+			t.Fatal(len(ids), total)
+		}
+		s.Promote(ids...)
+	}
+	if got := s.Snapshot().Hot; got != 100 {
+		t.Fatalf("only %d distinct mailboxes selected", got)
+	}
+}
