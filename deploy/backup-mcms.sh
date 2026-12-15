@@ -59,7 +59,7 @@ dest=$output/mcms-$mode-$stamp-${stage##*-}
 if [[ -z $pg ]]; then pg=$("${dc[@]}" ps -q postgres 2>/dev/null); fi
 [[ -n $pg ]] || die 'PostgreSQL is not running'
 if [[ $mode == full ]]; then
-    "${dc[@]}" config --format json 2>/dev/null | "${files[@]}" layout "$shared" "$env_file" "$project" "$policy"
+    "${dc[@]}" config --format json 2>/dev/null | "${files[@]}" layout "$shared" "$stage/runtime.env" "$project" "$policy"
     "${files[@]}" network "$stage" "$project" backup
     docker image inspect caddy:2-alpine >/dev/null 2>&1
     stalwart=$("${dc[@]}" ps -aq stalwart 2>/dev/null)

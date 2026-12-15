@@ -43,6 +43,16 @@ def valid_tls(directory):
         return False
 
 
+def restore_admin(root, shared):
+    inventory = json.loads((root / 'manifest.json').read_text())['sha256']
+    for name in ADMIN:
+        target = Path(shared) / name
+        if name in inventory:
+            subprocess.run(['install', '-T', '-m', '0600', root / name, target], check=True)
+        else:
+            target.unlink(missing_ok=True)
+
+
 def collect(root, shared, env, mode, policy):
     shutil.copyfile(env, root / 'runtime.env')
     settings(root / 'runtime.env', policy == 'allow-legacy')
@@ -236,7 +246,7 @@ def prune(root, mode, days):
 if __name__ == '__main__':
     command, directory, *args = sys.argv[1:]
     try:
-        {'collect': collect, 'seal': seal, 'verify': verify, 'prune': prune,
+        {'collect': collect, 'seal': seal, 'verify': verify, 'prune': prune, 'restore-admin': restore_admin,
          'layout': check_layout, 'network': network, 'directory': directory_check}[command](Path(directory), *args)
     except Exception:
         # Parsing errors may include credentials or mail content.

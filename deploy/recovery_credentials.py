@@ -41,7 +41,7 @@ def settings(path, allow_legacy):
         match = re.fullmatch(r'\s*(?:export\s+)?(\w+)\s*=\s*(.*)', line)
         require(match, 'Invalid runtime.env assignment')
         key, value = match.groups()
-        if key not in (primary, previous, 'MCMS_DB_PASSWORD', 'MCMS_IMAGE', 'MCMS_MX_HOST'):
+        if key not in (primary, previous, 'MCMS_DB_PASSWORD', 'MCMS_IMAGE', 'MCMS_MX_HOST', 'MCMS_WEB_HOST'):
             continue
         require(key not in values, 'Duplicate runtime.env setting')
         value = re.split(r'\s+#', value)[0].strip()

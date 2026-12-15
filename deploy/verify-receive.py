@@ -13,6 +13,11 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener, HTTPCookieProcessor
 
 
+def check(cond, message):
+    if not cond:
+        raise RuntimeError(message)
+
+
 def main():
     parser = argparse.ArgumentParser(description="SMTP to MCMS inbox acceptance")
     parser.add_argument("--smtp-host", default=os.environ.get('MCMS_MX_HOST'), help="MX hostname for TLS (MCMS_MX_HOST)")
@@ -72,7 +77,7 @@ def main():
     credentials = dict(line.split("=", 1) for line in args.login_file.read_text(encoding="utf-8").splitlines() if line)
     request("login", "POST", credentials)
     boxes = request("mailboxes")["mailboxes"]
-    assert args.mailbox in [box["address"] for box in boxes], "missing mailbox grant"
+    check(args.mailbox in [box["address"] for box in boxes], "missing mailbox grant")
     params = urlencode({"q":marker, "folder":"all", "mailbox":args.mailbox})
     deadline = time.monotonic() + 120
     while True:
@@ -84,17 +89,19 @@ def main():
         time.sleep(2)
     path = "mailboxes/" + quote(args.mailbox, safe="") + "/messages/" + quote(found[0]["id"], safe="")
     detail = request(path)
-    assert marker in detail["text"], "body mismatch"
+    check(marker in detail["text"], "body mismatch")
     attachment = next(part for part in detail["attachments"] if part["name"] == "验收附件.txt")
-    assert request(path + "/attachments/" + quote(attachment["id"], safe="")) == payload, "attachment mismatch"
-    assert b"multipart/mixed" in request(path + "/raw"), "missing original MIME"
+    downloaded = request(path + "/attachments/" + quote(attachment["id"], safe=""))
+    check(downloaded == payload, "attachment mismatch")
+    raw = request(path + "/raw")
+    check(b"multipart/mixed" in raw, "missing original MIME")
     request(path, "PATCH", {"unread":False, "starred":True})
     state = request(path)
-    assert not state["unread"] and state["starred"], "message flags not persisted"
+    check(not state["unread"] and state["starred"], "message flags not persisted")
     for folder in ["trash", "inbox"]:
         request(path, "PATCH", {"folder":folder})
         results = request("messages?" + urlencode({"folder":folder, "q":marker, "mailbox":args.mailbox}))["items"]
-        assert any(item["id"] == detail["id"] for item in results), "folder move not indexed"
+        check(any(item["id"] == detail["id"] for item in results), "folder move not indexed")
     request(path, "PATCH", {"unread":True, "starred":False})
     request("logout", "POST", {})
     print("PASS SMTP receipt, search, body, attachment, original EML, flags and folder moves", marker)

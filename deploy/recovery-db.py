@@ -138,33 +138,35 @@ SELECT coalesce(
 
 
 def high_water(psql):
+    """Return the last issued value, zero for an unused sequence, or None if absent."""
     sql = SYNC_SEQUENCE + r"""
 \if :{?seq}
-SELECT format('SELECT coalesce((SELECT last_value FROM %s), 0)', :'seq'::regclass) \gexec
-\else
-SELECT 0;
+SELECT format('SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM %s', :'seq'::regclass) \gexec
 \endif
 """
-    return int(subprocess.check_output(psql, input=sql, text=True, stderr=subprocess.DEVNULL))
+    value = subprocess.check_output(psql, input=sql, text=True, stderr=subprocess.DEVNULL).strip()
+    return int(value) if value else None
 
 
 def prepare(directory, live, staged, minimum):
-    previous = high_water(live)
+    previous = high_water(live) or 0
     restored = high_water(staged)
     legacy = json.loads((directory / 'manifest.json').read_text())['schema_format'] == 'legacy'
-    require(restored or legacy, 'Missing restored sync_seq sequence')
-    target = max(restored, previous, minimum)
+    require(restored is not None or legacy, 'Missing restored sync_seq sequence')
+    restored_issued = restored or 0
+    target = max(restored_issued, previous, minimum)
     sql = r"""
 SELECT 'DELETE FROM public.mcms_session' WHERE to_regclass('public.mcms_session') IS NOT NULL \gexec
 """
-    if target > restored:
-        require(restored, 'Cannot advance missing legacy sync_seq sequence')
+    if target > restored_issued:
+        require(restored is not None, 'Cannot advance missing legacy sync_seq sequence')
         target += 1000
         require(target < 2**63 - 1, 'Not enough sync_seq headroom')
         sql += SYNC_SEQUENCE + f"SELECT setval(:'seq'::regclass, {target}, true);\n"
     subprocess.run(staged, input=sql, text=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    require(high_water(staged) == target, 'Restored sync_seq high-water mismatch')
-    print(f'sync_seq high-water: pre-restore={previous} snapshot={restored} minimum={minimum} post-restore={target}')
+    expected = target if restored is not None else None
+    require(high_water(staged) == expected, 'Restored sync_seq high-water mismatch')
+    print(f'sync_seq high-water: pre-restore={previous} snapshot={restored_issued} minimum={minimum} post-restore={target}')
 
 
 if __name__ == '__main__':

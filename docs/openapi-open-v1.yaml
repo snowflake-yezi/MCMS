@@ -424,6 +424,11 @@ paths:
                   maxLength: 128
                 autoGeneratePassword:
                   type: boolean
+              anyOf:
+              - required: [password]
+              - required: [autoGeneratePassword]
+                properties:
+                  autoGeneratePassword: {const: true}
               additionalProperties: false
       responses:
         '200':
@@ -645,6 +650,8 @@ paths:
           $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
         '503':
           $ref: '#/components/responses/503'
   /messages/{mailbox}/{id}:
@@ -832,6 +839,8 @@ paths:
           $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
         '503':
           $ref: '#/components/responses/503'
   /export/messages:
@@ -894,6 +903,8 @@ paths:
           $ref: '#/components/responses/409'
         '429':
           $ref: '#/components/responses/429'
+        '502':
+          $ref: '#/components/responses/502'
         '503':
           $ref: '#/components/responses/503'
   /messages/send:
@@ -901,6 +912,8 @@ paths:
       summary: Submit outbound mail
       description: Requires messages:send. A non-empty clientKey in the body returns 400. A non-empty relayId returns 403.
         Use Idempotency-Key and configure sender-domain routing instead.
+        Supply mailboxUid from GET /mailboxes to guard against reuse of the sender address.
+        If it no longer matches fromMailbox, the server returns HTTP 409.
       parameters:
       - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -935,6 +948,7 @@ paths:
           $ref: '#/components/responses/403'
         '409':
           $ref: '#/components/responses/409'
+          description: Stale mailboxUid, retry or idempotency conflict, deleted Sent replay, or pending delivery.
         '415':
           $ref: '#/components/responses/415'
         '429':
@@ -1720,10 +1734,11 @@ components:
             url: {type: string, format: uri}
     Mailbox:
       type: object
-      required: [id, address, domain, description, usedBytes, quotaBytes, messageCount, unreadCount, lastReceivedAt, aliases, starredCount, inboxCount, inboxUnread, archiveCount, junkCount, trashCount]
+      required: [id, mailboxUid, address, domain, description, usedBytes, quotaBytes, messageCount, unreadCount, lastReceivedAt, aliases, starredCount, inboxCount, inboxUnread, archiveCount, junkCount, trashCount]
       properties:
         id:
           type: string
+        mailboxUid: {type: string}
         address:
           type: string
         domain:
@@ -1815,6 +1830,7 @@ components:
       properties:
         fromMailbox:
           type: string
+        mailboxUid: {type: string}
         fromAddress:
           type: string
         fromName:

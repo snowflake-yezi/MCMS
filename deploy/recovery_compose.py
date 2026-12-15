@@ -57,6 +57,12 @@ def check_layout(shared, env, project, policy):
             'Compose PostgreSQL settings differ from runtime.env')
     for key in ('MCMS_SECRETS_KEY', 'MCMS_SECRETS_KEY_PREVIOUS', 'MCMS_MX_HOST'):
         require(app.get(key, '') == values.get(key, ''), f'Compose {key} differs from runtime.env')
+    for service in ('mcms', 'caddy'):
+        environment = services[service].get('environment', {})
+        if 'MCMS_WEB_HOST' in environment:
+            host = values.get('MCMS_WEB_HOST', '')
+            require(host.strip(), 'Missing MCMS_WEB_HOST in runtime.env')
+            require(environment['MCMS_WEB_HOST'] == host, 'Compose MCMS_WEB_HOST differs from runtime.env')
     require(model['networks']['default']['name'] == f'{project}_default' and
             not model['networks']['default'].get('external'), 'Unexpected Compose network')
     if f'{project}_default' in docker('network', 'ls', '--format', '{{.Name}}').splitlines():

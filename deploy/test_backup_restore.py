@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live PG17 recovery drill. Requires Docker, Bash and a free loopback port 54335."""
+"""Live PG17 recovery drill. Requires Docker, Bash and a free MCMS_DRILL_PORT (default 54335)."""
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -21,8 +21,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 DEPLOY = Path(__file__).resolve().parent
-NAME = 'mcms-pg-f2'
-PG_PORT = '127.0.0.1:54335:5432'
+NAME = os.environ.get('MCMS_DRILL_CONTAINER', 'mcms-pg-f2')
+PG_PORT = f"127.0.0.1:{os.environ.get('MCMS_DRILL_PORT', '54335')}:5432"
 SEED = """
 INSERT INTO mcms_user(id,username,role,password_hash) VALUES ('admin','ops','domain_admin','test-hash');
 INSERT INTO mcms_user_domain_grant VALUES ('admin','a.test');
@@ -136,8 +136,9 @@ class RecoveryDrill(unittest.TestCase):
             psql = ('exec', '-i', pg, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'mcms')
             schemas = [DEPLOY.parent / 'internal' / package / 'schema.sql'
                        for package in ('auth', 'domain', 'inbox', 'integration', 'ops')]
+            cls.schema = 'SET client_min_messages=warning;\n' + '\n'.join(p.read_text() for p in schemas)
             seed = SEED.replace('HOOK_CIPHER', webhook).replace('RELAY_CIPHER', outbound)
-            docker(*psql, sql='SET client_min_messages=warning;\n' + '\n'.join(p.read_text() for p in schemas) + seed)
+            docker(*psql, sql=cls.schema + seed)
             cls.tables = docker(*psql, sql="SELECT tablename FROM pg_tables WHERE schemaname='public' "
                                           "AND starts_with(tablename,'mcms_')").splitlines()
             stats = docker(*psql, sql='SELECT count(*),sum(total_count),sum(inbox_unread),sum(starred_count) '
@@ -345,14 +346,11 @@ class RecoveryDrill(unittest.TestCase):
         self.rehash(path, json.loads((path / 'manifest.json').read_text()))
         self.script('restore-mcms.sh', '--verify-isolated', path, warning='Invalid or expired TLS')
 
-    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'Full apply requires root for chown')
-    def test_full_synthetic_apply(self):
+    def synthetic_project(self):
         # A random project owns all volumes. Never pass the production file to Compose.
         project = 'dr-f2-' + secrets.token_hex(6)
-        shared = shutil.copytree(self.root / 'shared', self.root / 'target')
-        (shared / 'smtp-pause.json').write_text(json.dumps({
-            'username': 'mcms_rcpt_0123456789abcdef', 'password': self.private[4]}))
-        compose = self.root / 'synthetic.json'
+        shared = shutil.copytree(self.root / 'shared', self.root / project)
+        compose = self.root / f'{project}.json'
         tls = f'{shared}/tls:/run/mcms-tls:ro'
         stub = {'image': 'caddy:2-alpine', 'entrypoint': ['sh', '-ec'], 'command': [
             'mkdir -p /srv/api/v1; echo ok > /srv/api/v1/status; exec caddy file-server --root /srv --listen :8080']}
@@ -373,6 +371,73 @@ class RecoveryDrill(unittest.TestCase):
             'volumes': {'pgdata': {}, 'mail_config': {}, 'mail_data': {}}}))
         dc = ('compose', '-p', project, '--env-file', str(shared / 'runtime.env'), '-f', str(compose))
         args = ('--project-name', project, '--compose-file', compose, '--shared-dir', shared)
+        return shared, compose, dc, args
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'Full backup requires root-owned files')
+    def test_full_backup_requires_archived_web_host(self):
+        shared, compose, dc, args = self.synthetic_project()
+        model = json.loads(compose.read_text())
+        model['services']['caddy']['environment'] = {'MCMS_WEB_HOST': '${MCMS_WEB_HOST:?required}'}
+        compose.write_text(json.dumps(model))
+        runtime = shared / 'runtime.env'
+        original = runtime.read_text()
+        host = 'web.a.test'
+        runtime.write_text(original + f'MCMS_WEB_HOST={host}\n')
+        output = self.root / 'missing-host'
+        try:
+            docker(*dc, 'up', '-d', '--wait', 'postgres')
+            for assignment in ('', 'MCMS_WEB_HOST=\n', 'MCMS_WEB_HOST="  "\n'):
+                with self.subTest(assignment=assignment):
+                    runtime.write_text(original + assignment)
+                    self.script('backup-mcms.sh', *args, '--output-dir', output,
+                                env=dict(os.environ, MCMS_WEB_HOST=host), failure='Missing MCMS_WEB_HOST')
+                    self.assertFalse(list(output.iterdir()))
+        finally:
+            runtime.write_text(original + f'MCMS_WEB_HOST={host}\n')
+            docker(*dc, 'down', '-v')
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'Full apply requires root for chown')
+    def test_empty_backup_cursor_and_absent_optional_files(self):
+        shared, _, dc, args = self.synthetic_project()
+        psql = ('exec', '-i', NAME, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'mcms')
+        try:
+            docker(*dc, 'up', '-d', '--wait')
+            docker(*psql, sql=self.schema)
+            self.assertEqual(docker(*psql, sql='SELECT last_value,is_called FROM mcms_inbox_message_sync_seq_seq'),
+                             '1|f')
+            mail = docker(*dc, 'ps', '-q', 'stalwart')
+            for dest in ('/etc/stalwart', '/var/lib/stalwart'):
+                docker('exec', mail, 'touch', dest + '/fixture')
+            backup = Path(self.script('backup-mcms.sh', *args, '--output-dir', self.root / 'backups'))
+            manifest = json.loads((backup / 'manifest.json').read_text())
+            self.assertEqual(manifest['table_counts']['mcms_inbox_message'], 0)
+            optional = ('smtp-pause.json', 'stalwart-admin.json', 'web-login.txt')
+            for name in optional:
+                self.assertNotIn(name, manifest['sha256'])
+                (shared / name).write_text('stale')
+            (shared / 'unrelated').write_text('keep')
+            result = self.script('restore-mcms.sh', '--apply', '--confirm-destructive', backup, *args,
+                                 '--min-sync-seq', '1')
+            self.assertIn('pre-restore=0 snapshot=0 minimum=1 post-restore=1001', result)
+            seq = docker(*psql, sql="""
+                INSERT INTO mcms_inbox_sync(mailbox_id) VALUES ('ops@a.test');
+                INSERT INTO mcms_inbox_message(mailbox_id,email_id,subject,sender,recipients,received_at,
+                    snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
+                VALUES ('ops@a.test','first','','','',now(),'',true,false,false,'{inbox}','','',1);
+                SELECT sync_seq FROM mcms_inbox_message WHERE sync_seq > 1;
+            """)
+            self.assertGreater(int(seq), 1)
+            for name in optional:
+                self.assertFalse((shared / name).exists())
+            self.assertEqual((shared / 'unrelated').read_text(), 'keep')
+        finally:
+            docker(*dc, 'down', '-v')
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'Full apply requires root for chown')
+    def test_full_synthetic_apply(self):
+        shared, compose, dc, args = self.synthetic_project()
+        (shared / 'smtp-pause.json').write_text(json.dumps({
+            'username': 'mcms_rcpt_0123456789abcdef', 'password': self.private[4]}))
         try:
             bad_stop = json.loads(compose.read_text())
             bad_stop['services']['stalwart']['command'] = ["trap 'exit 1' TERM; while :; do sleep 1; done"]

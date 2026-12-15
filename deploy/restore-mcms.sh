@@ -70,8 +70,11 @@ if [[ $action == verify-isolated ]]; then
     # network, volumes, credentials or Compose operations in this branch.
     export POSTGRES_PASSWORD
     POSTGRES_PASSWORD=$(openssl rand -hex 32)
+    drill_port=${MCMS_DRILL_PORT:-54335}
+    [[ $drill_port =~ ^[1-9][0-9]{0,4}$ && $drill_port -le 65535 ]] || die 'Invalid MCMS_DRILL_PORT'
     network=$(docker network create --internal "mcms-dr-f2-$$")
-    disposable=$(docker create --name mcms-pg-f2 --network "$network" -p 127.0.0.1:54335:5432 \
+    disposable=$(docker create --name "${MCMS_DRILL_CONTAINER:-mcms-pg-f2}" --network "$network" \
+        -p "127.0.0.1:$drill_port:5432" \
         -e POSTGRES_USER=mcms -e POSTGRES_PASSWORD postgres:17-alpine 2>/dev/null)
     unset POSTGRES_PASSWORD
     pg=$disposable
@@ -80,7 +83,7 @@ if [[ $action == verify-isolated ]]; then
 else
     ((EUID == 0)) || die 'Apply requires root'
     [[ $shared == /* && $shared != / && ! -L $shared ]] || die 'Unsafe shared directory'
-    unset MCMS_DB_PASSWORD MCMS_SECRETS_KEY MCMS_SECRETS_KEY_PREVIOUS MCMS_IMAGE MCMS_MX_HOST
+    unset MCMS_DB_PASSWORD MCMS_SECRETS_KEY MCMS_SECRETS_KEY_PREVIOUS MCMS_IMAGE MCMS_MX_HOST MCMS_WEB_HOST
     [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'Invalid Compose project'
     dc=(docker compose -p "$project" --env-file "$backup/runtime.env" -f "$compose")
     archive=$(realpath -e -- "$backup")
@@ -137,9 +140,7 @@ fi
 phase=configuration
 install -m 0600 "$backup/runtime.env" "$shared/runtime.env"
 install -o 65532 -g 65532 -m 0400 "$backup/receive.json" "$backup/directory.json" "$shared/"
-for name in smtp-pause.json stalwart-admin.json web-login.txt; do
-    if [[ -f $backup/$name ]]; then install -m 0600 "$backup/$name" "$shared/"; fi
-done
+"${files[@]}" restore-admin "$backup" "$shared"
 if [[ -e $shared/tls ]]; then mv -T "$shared/tls" "$shared/tls.before-$suffix"; fi
 if [[ -n $tls_dir ]]; then
     install -d -m 0700 "$shared/tls"

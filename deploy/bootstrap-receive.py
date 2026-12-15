@@ -255,12 +255,13 @@ def run(options):
         auth = credentials['username'] + ':' + credentials['password']
         local = Jmap(options.mx_host, auth)
         secure = Jmap(options.mx_host, auth, tls=True)
-        if recovery_lines:
-            try:
-                wait_admin(local)
-            except (OSError, http.client.HTTPException, SetupError):
-                compose('restart', 'stalwart')
-                wait_admin(local)
+        try:
+            wait_admin(local)
+        except (OSError, http.client.HTTPException, SetupError):
+            if not recovery_lines:
+                raise
+            compose('restart', 'stalwart')
+            wait_admin(local)
         provision_cert(local)
         if recovery_lines:
             kept = ''.join(line for line in lines if line not in recovery_lines)
