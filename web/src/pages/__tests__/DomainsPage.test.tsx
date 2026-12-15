@@ -134,3 +134,30 @@ it('sets and clears the authorized domain quota override', async () => {
     expect(await screen.findByText(caption)).toBeVisible()
   }
 })
+
+it('blocks dismissal during domain creation and selects the new domain on success', async () => {
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const domains = [{ id: 'first', name: 'old.test', enabled: true }]
+  const domain = { id: 'second', name: 'new.test', enabled: true }
+  mockApi(async (url, method) => {
+    if (method === 'POST') { await pending; domains.push(domain); return { domain } }
+    if (url.pathname.endsWith('/domains')) return { domains }
+    return { records: [], checks: [] }
+  })
+  const { router } = renderConsole(<DomainsPage username="owner" superAdmin />, '/domains?add=1&selected=first')
+  await userEvent.type(screen.getByLabelText('域名（无需前缀）'), domain.name)
+  await userEvent.click(screen.getByRole('button', { name: '确认接入' }))
+  const dialog = screen.getByRole('dialog')
+  await waitFor(() => expect(within(dialog).getByText('取消')).toBeDisabled())
+  await userEvent.keyboard('{Escape}')
+  expect(dialog).toBeVisible()
+  await userEvent.click(dialog.previousElementSibling!)
+  expect(dialog).toBeVisible()
+  await userEvent.click(within(dialog).getByLabelText('关闭弹窗'))
+  expect(dialog).toBeVisible()
+  expect(router.state.location.search).toBe('?add=1&selected=first')
+  finish()
+  await waitFor(() => expect(router.state.location.search).toBe('?selected=second'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})

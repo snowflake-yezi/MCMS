@@ -22,7 +22,7 @@ import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Drawer } from '../components/ui/Drawer'
-import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { EmptyState, QueryError, Skeleton } from '../components/ui/EmptyState'
 import { Modal, ConfirmDialog } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
@@ -97,6 +97,7 @@ function RelayEditorDrawer({
   const [security, setSecurity] = useState(editing?.security ?? 'tls')
   const [usernameField, setUsernameField] = useState(editing?.username ?? '')
   const [password, setPassword] = useState('')
+  const [fromRewrite, setFromRewrite] = useState(editing?.fromRewrite ?? '')
   const [dailyLimit, setDailyLimit] = useState(String(editing?.dailyLimit ?? 0))
   const [isDefault, setIsDefault] = useState(editing?.isDefault ?? false)
   const [enabled, setEnabled] = useState(editing?.enabled ?? true)
@@ -130,6 +131,7 @@ function RelayEditorDrawer({
         security,
         username: usernameField.trim(),
         password,
+        fromRewrite: fromRewrite.trim(),
         dailyLimit: Number(dailyLimit) || 0,
         enabled,
         isDefault,
@@ -299,6 +301,14 @@ function RelayEditorDrawer({
           </div>
         </div>
 
+        <div>
+          <label htmlFor="relay-from-rewrite" className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">发件人地址改写 (可选)</label>
+          <input id="relay-from-rewrite" type="email" value={fromRewrite} onChange={e => setFromRewrite(e.target.value)}
+            placeholder="noreply@yourdomain.com" aria-describedby="relay-from-help"
+            className="h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-xs text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-white/[0.1] dark:bg-[#101219] dark:text-zinc-100" />
+          <p id="relay-from-help" className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">留空时使用发件邮箱自身的地址。</p>
+        </div>
+
         <div className="flex flex-col gap-2 rounded-lg border border-zinc-200 p-3 text-xs dark:border-white/[0.08]">
           <label className="flex items-center justify-between cursor-pointer">
             <span className="font-medium text-zinc-700 dark:text-zinc-200">设为全站默认发信通道</span>
@@ -465,7 +475,7 @@ export function RelaysPage({ username }: { username: string }) {
               <Skeleton className="h-28 w-full" />
               <Skeleton className="h-28 w-full" />
             </div>
-          ) : relays.length === 0 ? (
+          ) : relaysQuery.isError ? <QueryError query={relaysQuery} /> : relays.length === 0 ? (
             <EmptyState
               icon={<Send className="h-5 w-5" />}
               title="尚未添加发信通道"
@@ -602,7 +612,13 @@ export function RelaysPage({ username }: { username: string }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
-              {domains.length === 0 ? (
+              {domainsQuery.isError ? (
+                <tr><td colSpan={3}><QueryError query={domainsQuery} /></td></tr>
+              ) : relaysQuery.isError ? (
+                <tr><td colSpan={3} className="p-5 text-zinc-500">无法读取发信路由，请在上方重试加载中继通道。</td></tr>
+              ) : domainsQuery.isPending || relaysQuery.isPending ? (
+                <tr><td colSpan={3} className="p-5"><Skeleton className="h-12" /></td></tr>
+              ) : domains.length === 0 ? (
                 <tr>
                   <td colSpan={3} className="px-5 py-8 text-center text-zinc-400">
                     暂无托管域名
@@ -671,7 +687,7 @@ export function RelaysPage({ username }: { username: string }) {
         </form>
       </Modal>
       <RelayEditorDrawer
-        key={editing ? `edit-${editing.id}` : `new-${drawerOpen}`}
+        key={`${editing?.id ?? 'new'}-${drawerOpen}`}
         open={drawerOpen}
         editing={editing}
         username={username}

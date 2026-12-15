@@ -18,3 +18,15 @@ it('keeps a matching rule mailbox but clears it on a switch to another domain', 
   await user.selectOptions(domain, 'b.test')
   expect(mailbox).toHaveValue('')
 })
+
+it('shows a retryable error before the empty rules state', async () => {
+  let offline = true
+  mockApi(url => offline && url.pathname.endsWith('/rules')
+    ? Response.json({ error: '规则读取失败' }, { status: 503 }) : { rules: [], domains: [], mailboxes: [] })
+  renderConsole(<RulesPage username="admin" />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('规则读取失败')
+  expect(screen.queryByText('尚未配置入站分拣规则')).toBeNull()
+  offline = false
+  await userEvent.click(screen.getByText('重试'))
+  expect(await screen.findByText('尚未配置入站分拣规则')).toBeVisible()
+})

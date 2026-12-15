@@ -23,7 +23,7 @@ import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { Drawer } from '../components/ui/Drawer'
-import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { EmptyState, QueryError, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
@@ -415,7 +415,7 @@ export function RulesPage({ username }: { username: string }) {
                 <Skeleton key={i} className="h-12 w-full" />
               ))}
             </div>
-          ) : rules.length === 0 ? (
+          ) : rulesQuery.isError ? <QueryError query={rulesQuery} /> : rules.length === 0 ? (
             <EmptyState
               icon={<Filter className="h-5 w-5" />}
               title="尚未配置入站分拣规则"

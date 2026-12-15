@@ -284,7 +284,7 @@ export function QuarantinePage({ username }: { username: string; allowedDomains?
                             title="在收件箱阅读全文"
                             onClick={() =>
                               navigate(
-                                `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=junk`,
+                                `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=junk${msg.mailboxUid ? `&mailboxUid=${encodeURIComponent(msg.mailboxUid)}` : ''}`,
                               )
                             }
                           >

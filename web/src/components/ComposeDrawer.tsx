@@ -43,6 +43,10 @@ const validAddress = (address: string) => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+
 interface AddressValue { chips: string[]; pending: string }
 const allAddresses = ({ chips, pending }: AddressValue) => [...new Set([...chips, ...splitAddresses(pending)])]
 const mailboxChanged = (err: unknown) => err instanceof ApiError && err.status === 409 && err.data?.code === 'mailbox_changed'
+const draftQuotaFull = (err: unknown) => err instanceof ApiError && err.status === 409 &&
+  (err.code === 'draft_limit' || err.code === 'draft_quota_exceeded' || (!err.code && /50.*草稿|草稿.*50/.test(err.message)))
+const composeError = (err: unknown) => err instanceof ApiError && err.status === 413
+  ? '正文或附件过大，超过 16 MiB 限制' : err instanceof Error ? err.message : '请求失败，请稍后重试。'
 const senderNotice = '发件邮箱身份已变更。请核实并重新选择发件邮箱，再保存或发送。'
 
 function AddressInput({ name, value, onChange, scope, mailbox, mailboxUid }: {
@@ -168,7 +172,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const needsStoredKey = useRef(!!draft.id && !draft.clientKey)
   const revision = useRef(draft.revision ?? 0)
   const [createIdentity] = useState(() => createDraftSubmission())
-  const ambiguousCreate = useRef(false)
+  const everAmbiguousCreate = useRef(false)
   const [deleted, setDeleted] = useState(false)
   const pendingWrites = useRef(0)
   const firstCreate = useRef('')
@@ -178,6 +182,8 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
   const saveQueue = useRef(Promise.resolve())
   const deleting = useRef(false)
   const [saveStatus, setSaveStatus] = useState('')
+  const [failedClose, setFailedClose] = useState<{ destination?: string; quotaSnapshot?: string }>()
+  const abandoned = useRef(false)
   const snapshot = JSON.stringify({ mailboxId, mailboxUid, fromAddress, fromName, subject, text, html, htmlMode,
     to: allAddresses(addresses.to), cc: allAddresses(addresses.cc), bcc: allAddresses(addresses.bcc),
     inReplyTo: draft.inReplyTo, references: draft.references, retryOf, clientKey: submission.currentKey() })
@@ -197,7 +203,8 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     const task = saveQueue.current.then(async () => {
       if (paused.current) throw new Error('请先处理草稿版本冲突')
       const storeKey = forSend && needsStoredKey.current
-      if (deleting.current || (!forceCreate && !hasContent && !draftId.current && !firstCreate.current) || (!storeKey && savedSnapshot.current === target)) return
+      if (deleting.current || abandoned.current || (!storeKey && savedSnapshot.current === target)) return
+      if (!forceCreate && !hasContent && !draftId.current && !everAmbiguousCreate.current) return
       if (senderConflict) throw new Error(senderNotice)
       if (!mailbox) throw new Error('请选择发件邮箱')
       setSaveStatus('正在保存草稿…')
@@ -207,20 +214,21 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
         let saved: SavedDraft
         try {
           saved = await api<SavedDraft>('/api/v1/drafts', 'POST', {...JSON.parse(firstCreate.current), createKey: createIdentity.currentKey()}, undefined, sessionKey)
-          ambiguousCreate.current = false
         } catch (err) {
           if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            // Retry corrected fields, but this rejection cannot rule out an earlier commit.
             firstCreate.current = ''
-            ambiguousCreate.current = false
           } else {
-            ambiguousCreate.current = true
+            everAmbiguousCreate.current = true
           }
           throw err
         }
         draftId.current = saved.id
-        revision.current = saved.revision
+        // A replay can return another tab's edits. We only authored revision 1.
+        revision.current = 1
         if (saved.revision !== 1) { pause(); throw new Error('草稿已在其他窗口更新') }
-        savedSnapshot.current = firstCreate.current
+        // A replay may return the original row even after a 4xx and a corrected POST.
+        if (!everAmbiguousCreate.current) savedSnapshot.current = firstCreate.current
       }
       if (storeKey || savedSnapshot.current !== target) {
         try {
@@ -236,22 +244,24 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
         needsStoredKey.current = false
         savedSnapshot.current = target
       }
+      setFailedClose(undefined)
       setSaveStatus('草稿已保存')
       invalidateDrafts()
     }).finally(() => { pendingWrites.current-- })
     saveQueue.current = task.catch((err: Error) => {
       if (mailboxChanged(err)) setRejectedUid(mailboxUid)
-      setSaveStatus(`草稿未保存：${err.message}`)
+      setSaveStatus(`草稿未保存：${composeError(err)}`)
     })
     return task
   }
   useEffect(() => {
-    if (senderConflict) return
+    if (senderConflict || failedClose?.quotaSnapshot === snapshot) return
     const timer = window.setTimeout(() => { if (!busy && !paused.current) void save().catch(() => {}) }, 1500)
     return () => window.clearTimeout(timer)
-  }, [snapshot, busy, !!mailbox, senderConflict])
+  }, [snapshot, busy, !!mailbox, senderConflict, failedClose?.quotaSnapshot])
 
-  const unsaved = () => pendingWrites.current > 0 || ((hasContent || !!draftId.current || ambiguousCreate.current) && snapshot !== savedSnapshot.current)
+  const unsaved = () => !abandoned.current && (pendingWrites.current > 0 ||
+    ((hasContent || !!draftId.current || everAmbiguousCreate.current) && snapshot !== savedSnapshot.current))
   const blocker = useBlocker(unsaved)
   useEffect(() => {
     function beforeUnload(event: BeforeUnloadEvent) {
@@ -266,7 +276,10 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     void save().then(() => {
       if (current && !deleting.current) { blocker.proceed(); onClose() }
     }, err => {
-      if (current && !deleting.current) { blocker.reset(); toast.error('保存草稿失败', String(err)) }
+      if (!current || deleting.current) return
+      if (draftQuotaFull(err)) setFailedClose({ quotaSnapshot: snapshot })
+      else blocker.reset()
+      toast.error('保存草稿失败', composeError(err))
     })
     return () => { current = false }
   }, [blocker])
@@ -278,27 +291,38 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     firstCreate.current = ''
     savedSnapshot.current = ''
     createIdentity.rotate()
+    everAmbiguousCreate.current = false
     paused.current = false
     setDeleted(false)
     setSendConflict(false)
     setRetryOf(undefined)
     const clientKey = submission.rotate()
     try { await save(JSON.stringify({...JSON.parse(snapshot), retryOf: undefined, clientKey}), false, true) }
-    catch (err) { toast.error('保存草稿失败', String(err)) }
+    catch (err) { toast.error('保存草稿失败', composeError(err)) }
     finally { setBusy(false) }
+  }
+  function finishClose(destination?: string) {
+    if (blocker.state === 'blocked') blocker.proceed()
+    else if (destination) void navigate(destination)
+    onClose()
   }
   async function closeDraft(destination?: string) {
     if (sending.current || deleting.current || closing.current) return
     closing.current = true
     setBusy(true)
-    try { await save(); onClose(); if (destination) navigate(destination) }
-    catch (err) { closing.current = false; setBusy(false); toast.error('保存草稿失败', String(err)) }
+    try { await save(); finishClose(destination) }
+    catch (err) {
+      closing.current = false
+      setBusy(false)
+      setFailedClose({ destination, quotaSnapshot: draftQuotaFull(err) ? snapshot : undefined })
+      toast.error('保存草稿失败', composeError(err))
+    }
   }
   async function removeDraft() {
     deleting.current = true
     await saveQueue.current
     const path = draftId.current ? `/api/v1/drafts/${draftId.current}?revision=${revision.current}`
-      : ambiguousCreate.current ? `/api/v1/drafts?createKey=${encodeURIComponent(createIdentity.currentKey())}` : null
+      : everAmbiguousCreate.current ? `/api/v1/drafts?createKey=${encodeURIComponent(createIdentity.currentKey())}` : null
     if (path) {
       try { await api(path, 'DELETE', undefined, undefined, sessionKey) }
       catch (err) { if (!(err instanceof ApiError && err.status === 404)) throw err }
@@ -330,7 +354,7 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       setRetryOf(undefined)
       await save(JSON.stringify({...JSON.parse(snapshot), retryOf: undefined, clientKey}))
       setSendConflict(false); setError('')
-    } catch (err) { toast.error('保存草稿失败', String(err)) }
+    } catch (err) { toast.error('保存草稿失败', composeError(err)) }
     finally { setBusy(false) }
   }
 
@@ -373,7 +397,16 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       const payload: SendMailPayload = { clientKey, retryOf, fromMailbox: mailbox.id, mailboxUid, fromAddress, fromName, to, cc, bcc, subject, ...composeBody(htmlMode, text, html),
         inReplyTo: draft.inReplyTo, references: draft.references,
         attachments: await Promise.all(files.map(encodeAttachment)) }
-      await save(JSON.stringify({...JSON.parse(snapshot), clientKey}), true)
+      try {
+        await save(JSON.stringify({...JSON.parse(snapshot), clientKey}), true)
+      } catch (err) {
+        if (draftId.current || !draftQuotaFull(err)) throw err
+        toast.info('已达 50 封草稿上限，无法自动保存，将直接发送。')
+      }
+      if (draftId.current) {
+        payload.draftId = draftId.current
+        payload.draftRevision = revision.current
+      }
       submitted = true
       const res = await api<{ message: SentMessage }>('/api/v1/messages/send', 'POST', payload, undefined, sessionKey)
       void cache.invalidateQueries({ queryKey: ['overview', username] })
@@ -387,10 +420,14 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
       onSent?.(res.message)
       onClose()
     } catch (err) {
-      const reason = err instanceof Error ? err.message : '发送失败，请稍后重试。'
+      const reason = composeError(err)
       if (mailboxChanged(err)) {
         setRejectedUid(mailboxUid)
       } else if (submitted && err instanceof ApiError && err.status === 409) {
+        if (err.code === 'draft_conflict') {
+          pause()
+          return
+        }
         setSendConflict(true)
         setError('较早版本已提交或回执已变更。请先核实已发送记录，当前草稿已保留。')
       } else if (submitted && (!(err instanceof ApiError) || err.status >= 500)) {
@@ -418,7 +455,20 @@ function ComposeForm({ open, initialDraft: draft = {}, defaultMailbox, mailboxes
     <form id="mail-compose" ref={form} onSubmit={send}>
       {senderConflict && <div role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">{senderNotice}</div>}
       {deleted && <div role="alert">该草稿已在其他窗口删除，自动保存已暂停。<Button type="button" disabled={busy} onClick={() => void saveAsNew()}>保存为新草稿</Button></div>}
-      {revisionConflict && <div role="alert">草稿已在其他窗口更新，自动保存已暂停。可以继续编辑，或放弃本地修改。{draftId.current ? <Button type="button" disabled={busy} onClick={() => void reloadDraft()}>重新载入最新草稿</Button> : <Button type="button" disabled={busy} onClick={onClose}>放弃本地修改</Button>}</div>}
+      {revisionConflict && <div role="alert">草稿已在其他窗口更新或删除，自动保存已暂停。可以继续编辑，或放弃本地修改。
+        {draftId.current && <Button type="button" disabled={busy} onClick={() => void reloadDraft()}>重新载入最新草稿</Button>}
+        <Button type="button" disabled={busy} onClick={onClose}>放弃本地修改</Button>
+      </div>}
+      {failedClose && !revisionConflict && <div role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">
+        未能保存草稿。<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => {
+          abandoned.current = true
+          finishClose(failedClose.destination)
+        }}>放弃未保存内容并关闭</Button>
+        {blocker.state === 'blocked' && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => {
+          blocker.reset()
+          setFailedClose(undefined)
+        }}>继续编辑</Button>}
+      </div>}
       {sendConflict && <Button disabled={busy || revisionConflict} onClick={() => void useNewKey()}>作为新邮件重新发送</Button>}
       {warning && <div role="alert" className="mb-4 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">
         <p>投递回执状态：{warning.status}。请先核实已发送记录，以免重复投递。</p>

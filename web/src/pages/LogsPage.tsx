@@ -14,7 +14,7 @@ import { useAuditLogs, useDeliveryLogs, useDomains } from '../api/queries'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
-import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { EmptyState, QueryError, Skeleton } from '../components/ui/EmptyState'
 import { PageHeader } from '../components/ui/PageHeader'
 import { cn } from '../lib/cn'
 import { formatFullTime, parseSender } from '../lib/format'
@@ -43,6 +43,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
   const domains = domainsQuery.data?.domains ?? []
   const auditEntries = auditQuery.data?.entries ?? []
   const deliveries = deliveryQuery.data?.pages.flatMap(p => p.entries) ?? []
+  const hasRows = deliveries.length > 0
 
   return (
     <div className="animate-mcms-fade-up space-y-5">
@@ -135,7 +136,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                 <Skeleton key={i} className="h-10 w-full" />
               ))}
             </div>
-          ) : auditEntries.length === 0 ? (
+          ) : auditQuery.isError ? <QueryError query={auditQuery} /> : auditEntries.length === 0 ? (
             <EmptyState
               icon={<ScrollText className="h-5 w-5" />}
               title="暂无审计日志记录"
@@ -246,7 +247,7 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
                 <Skeleton key={i} className="h-10 w-full" />
               ))}
             </div>
-          ) : deliveryQuery.isError ? <p role="alert" className="p-4">{deliveryQuery.error.message}</p> : deliveries.length === 0 ? (
+          ) : !hasRows && deliveryQuery.isError ? <QueryError query={deliveryQuery} /> : !hasRows ? (
             <EmptyState
               icon={<Terminal className="h-5 w-5" />}
               title="暂无投递流水"
@@ -317,7 +318,14 @@ export function LogsPage({ username, superAdmin }: { username: string; superAdmi
               </table>
             </div>
           )}
-          {deliveryQuery.hasNextPage && <Button disabled={deliveryQuery.isFetching} onClick={() => void deliveryQuery.fetchNextPage()}>加载更多</Button>}
+          {hasRows && deliveryQuery.isError ? (
+            <QueryError query={{
+              error: deliveryQuery.error,
+              refetch: deliveryQuery.isFetchNextPageError ? deliveryQuery.fetchNextPage : deliveryQuery.refetch,
+            }} />
+          ) : deliveryQuery.hasNextPage && (
+            <Button disabled={deliveryQuery.isFetching} onClick={() => void deliveryQuery.fetchNextPage()}>加载更多</Button>
+          )}
         </Card>
       )}
     </div>

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Download, Eye, X } from 'lucide-react'
 import type { AttachmentItem } from '../../api/types'
 import { formatBytes } from '../../lib/format'
+import { useOverlayKeys } from '../ui/overlayStack'
 import { Skeleton } from '../ui/EmptyState'
 
 function isRaster(file: AttachmentItem) {
@@ -43,23 +44,16 @@ export function AttachmentLightbox({ file, base, query, index, count, move, clos
     const el = dialog.current!
     el.querySelector('button')?.focus()
   }, [])
-  useEffect(() => {
-    function keyboard(event: KeyboardEvent) {
-      if (event.defaultPrevented || Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]')).at(-1) !== dialog.current) return
-      if (event.key === 'Escape') close()
-      else if (event.key === 'ArrowLeft') move(-1)
-      else if (event.key === 'ArrowRight') move(1)
-      else if (event.key === 'Tab') {
-        const controls = Array.from(dialog.current!.querySelectorAll<HTMLElement>('button, a[href]'))
-        const current = controls.indexOf(document.activeElement as HTMLElement)
-        controls[(current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus()
-      } else return
-      event.preventDefault()
-      event.stopImmediatePropagation()
-    }
-    window.addEventListener('keydown', keyboard, true)
-    return () => window.removeEventListener('keydown', keyboard, true)
-  }, [close, move])
+  useOverlayKeys(true, close, event => {
+    if (event.key === 'ArrowLeft') move(-1)
+    else if (event.key === 'ArrowRight') move(1)
+    else if (event.key === 'Tab') {
+      const controls = Array.from(dialog.current!.querySelectorAll<HTMLElement>('button, a[href]'))
+      const current = controls.indexOf(document.activeElement as HTMLElement)
+      controls[(current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus()
+    } else return
+    event.preventDefault()
+  })
   return createPortal(<div ref={dialog} role="dialog" aria-modal="true" aria-label="附件预览"
     className="fixed inset-0 z-[70] flex flex-col bg-zinc-950/95 p-3 text-sm text-white sm:p-5">
     <div className="flex items-center gap-3 pb-3">

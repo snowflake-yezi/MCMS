@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useOverlayKeys } from './ui/overlayStack'
 import { useNavigate } from 'react-router-dom'
 import {
   Activity,
@@ -113,45 +114,36 @@ export function CommandPalette({ open, onClose, isAdmin, domains, username }: Co
         item.keywords.toLowerCase().includes(q),
     )
     return [
-      ...matched,
+      ...matched.slice(0, 11),
       {
         id: 'search-mail-action',
         group: '全文搜信',
         title: `在全部邮箱中搜索 “${query.trim()}”`,
         subtitle: '跳转聚合收件箱检索主题、发件人与正文',
-        to: `/mail?q=${encodeURIComponent(query.trim())}`,
+        to: `/mail?q=${encodeURIComponent(query.trim())}&scope=all`,
         icon: Search,
         keywords: q,
       },
-    ].slice(0, 12)
+    ]
   }, [allItems, query])
 
   useEffect(() => {
     setActiveIndex(0)
   }, [query])
 
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]:not([data-command-palette]), dialog[open]')) return
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setActiveIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setActiveIndex((i) => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0))
-      } else if (e.key === 'Enter' && filtered[activeIndex]) {
-        e.preventDefault()
-        navigate(filtered[activeIndex].to)
-        onClose()
-      }
+  useOverlayKeys(open, onClose, e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setActiveIndex((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActiveIndex((i) => (filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0))
+    } else if (e.key === 'Enter' && filtered[activeIndex]) {
+      e.preventDefault()
+      navigate(filtered[activeIndex].to)
+      onClose()
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeIndex, filtered, navigate, onClose, open])
+  })
 
   if (!open) return null
 

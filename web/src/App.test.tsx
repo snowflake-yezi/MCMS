@@ -1,4 +1,3 @@
-import { transferableAbortController } from 'node:util'
 import type { ReactNode } from 'react'
 import { screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -16,8 +15,6 @@ vi.mock('./layouts/ConsoleLayout', () => ({
 it('keeps navigation available after a chunk failure and recovers on pathname change', async () => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {})
   try {
-    // The data router passes its signal to Node's native Request during navigation.
-    vi.stubGlobal('AbortController', transferableAbortController().constructor)
     mockApi(() => ({ configured: true, user: { name: 'owner', admin: true, principalKey: 'owner', sessionKey: '' } }))
     renderConsole(<App />, '/overview')
     expect(await screen.findByRole('alert')).toHaveTextContent('页面加载失败')

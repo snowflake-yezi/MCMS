@@ -97,8 +97,6 @@ function ConnectDomainModal({
         client.invalidateQueries({ queryKey: ['overview', username] }),
       ])
       toast.success('域名已接入', `${domain.name} 已自动生成 DKIM 密钥`)
-      onCreated(domain)
-      onClose()
     },
     onError: (err) => setError(err instanceof Error ? err.message : '接入失败，请重试。'),
   })
@@ -106,15 +104,16 @@ function ConnectDomainModal({
   function handleSubmit(e: FormEvent) {
     e.preventDefault()
     const clean = name.trim().toLowerCase()
-    if (!clean) return
+    if (!clean || connect.isPending) return
     setError('')
-    connect.mutate(clean)
+    // Per-call callbacks are dropped if this modal unmounts while creating.
+    connect.mutate(clean, { onSuccess: ({ domain }) => onCreated(domain) })
   }
 
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!connect.isPending) onClose() }}
       title="接入托管域名"
       description="输入你已持有的域名，MCMS 会自动在 Stalwart 创建域并生成 2048-bit RSA DKIM 密钥。"
       size="sm"
@@ -147,6 +146,7 @@ function ConnectDomainModal({
             id="connect-domain-input"
             type="text"
             required
+            disabled={connect.isPending}
             autoFocus
             maxLength={253}
             spellCheck={false}
@@ -1171,6 +1171,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
         username={username}
         initialName={prefillDomain}
         onCreated={(domain) => {
+          setConnectOpen(false)
           selectDomain(domain.id)
           setTab('dns')
         }}

@@ -88,6 +88,79 @@ it('submits mailbox UIDs in bulk and retains only failed selections', async () =
   expect(second).toBeChecked()
 })
 
+it('uses the deep link UID on every detail request', async () => {
+  const request = await openWorkspace(`/mail?mailbox=${box.id}&message=msg-1&mailboxUid=first%2Buid`)
+  await screen.findByRole('heading', { name: items[0].subject })
+  const detailReads = request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages/msg-1'))
+  expect(detailReads.map(([url]) => url.searchParams.get('mailboxUid'))).toEqual(['first+uid'])
+})
+
+it('resets all mailbox and message filters for a global search on the same route', async () => {
+  const request = mockApi(url => url.pathname.endsWith('/mailboxes') ? { mailboxes: [box] } : { items, count: 0 })
+  const { router } = renderConsole(workspace, `/mail?mailbox=${box.id}&folder=junk&unread=1`)
+  await screen.findByLabelText('选择邮件 Project update')
+  await userEvent.click(screen.getByText('筛选条件'))
+  fireEvent.change(screen.getByLabelText('发件人'), { target: { value: 'alice' } })
+  await userEvent.click(screen.getByLabelText('仅含附件'))
+  await act(() => router.navigate('/mail?q=project&scope=all'))
+  const latest = request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages')).at(-1)![0]
+  expect(Object.fromEntries(latest.searchParams)).toEqual({ mailbox: '', folder: 'all', q: 'project', sender: '', domain: '', after: '', before: '', offset: '0', limit: '30' })
+})
+
+it('toggles a focused star with Enter and Space without opening the reader', async () => {
+  const request = await openWorkspace()
+  screen.getAllByRole('button', { name: '加星标' })[0].focus()
+  await userEvent.keyboard('{Enter} ')
+  expect(request.mock.calls.filter(([, method]) => method === 'PATCH')).toHaveLength(2)
+  expect(request.mock.calls.some(([url, method]) => method === 'GET' && url.pathname.endsWith('/messages/msg-1'))).toBe(false)
+})
+
+it('leaves the newly opened reader alone when an earlier archive finishes', async () => {
+  const request = await openWorkspace()
+  await userEvent.click(screen.getByText(items[0].subject))
+  const reader = within(await screen.findByRole('article'))
+  const archive = await reader.findByRole('button', { name: '归档' })
+  let finish!: (value: object) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await userEvent.click(archive)
+  await userEvent.click(screen.getByText(items[1].subject))
+  await reader.findByRole('heading', { name: items[1].subject })
+  finish({})
+  await screen.findByText('已移至归档')
+  expect(reader.getByRole('heading', { name: items[1].subject })).toBeVisible()
+})
+
+it('treats index_refresh_pending as applied, refreshes the list and closes the moved detail', async () => {
+  const request = await openWorkspace()
+  await userEvent.click(screen.getByText(items[0].subject))
+  const reader = within(screen.getByRole('article'))
+  const archive = await reader.findByRole('button', { name: '归档' })
+  request.mockClear().mockReturnValueOnce(Response.json({ code: 'index_refresh_pending', applied: true, error: '邮件已更新，索引正在同步' }, { status: 503 }))
+  await userEvent.click(archive)
+  expect(await screen.findByText('邮件已更新，索引正在同步')).toBeVisible()
+  expect(screen.queryByText('操作失败')).toBeNull()
+  expect(reader.queryByRole('heading', { name: items[0].subject })).toBeNull()
+  expect(request.mock.calls.some(([url]) => url.pathname.endsWith('/messages'))).toBe(true)
+})
+
+it.each([false, true])('preserves selections made during a bulk move (switch folder=%s)', async switchFolder => {
+  const request = await openWorkspace()
+  await userEvent.click(screen.getByLabelText('选择邮件 Project update'))
+  let finish!: (value: object) => void
+  request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await userEvent.click(screen.getByRole('button', { name: '移至回收站' }))
+  if (switchFolder) await userEvent.click(within(screen.getByRole('complementary')).getByText('归档'))
+  const next = items[switchFolder ? 0 : 1]
+  await userEvent.click(await screen.findByLabelText(`选择邮件 ${next.subject}`))
+  await userEvent.click(screen.getByText(next.subject))
+  await screen.findByRole('heading', { name: next.subject })
+  finish({ results: [{ ...identities[0], status: 'applied_refresh_pending' }], appliedCount: 1, refreshPendingCount: 1, failedCount: 0, unattemptedCount: 0 })
+  await screen.findByText(/已处理 1 封/)
+  expect(screen.getByLabelText(`选择邮件 ${next.subject}`)).toBeChecked()
+  expect(screen.getByRole('heading', { name: next.subject })).toBeVisible()
+  if (!switchFolder) expect(screen.getByLabelText('选择邮件 Project update')).not.toBeChecked()
+})
+
 it('coalesces overflow resync events without announcing new mail', async () => {
   const events = new EventTarget()
   vi.stubGlobal('EventSource', class { addEventListener = events.addEventListener.bind(events); close() {} })
@@ -109,6 +182,8 @@ it('refetches on pushes and visibility, and synchronizes on manual refresh', asy
     close = vi.fn()
   })
   const request = await openWorkspace()
+  await userEvent.click(screen.getByText(items[0].subject))
+  await screen.findByRole('heading', { name: items[0].subject })
   const count = (path: string) => request.mock.calls.filter(([url]) => url.pathname.endsWith(path)).length
   for (const trigger of [
     () => events.dispatchEvent(new MessageEvent('mail', { data: JSON.stringify({ createdCount: 1, folders: ['junk'] }) })),
@@ -116,11 +191,12 @@ it('refetches on pushes and visibility, and synchronizes on manual refresh', asy
     () => fireEvent.focus(window),
     () => userEvent.click(screen.getByLabelText('刷新邮件列表')),
   ]) {
-    const before = [count('/messages'), count('/mailboxes')]
+    const before = [count('/messages'), count('/mailboxes'), count('/messages/msg-1')]
     await trigger()
     await waitFor(() => {
       expect(count('/messages')).toBeGreaterThan(before[0])
       expect(count('/mailboxes')).toBeGreaterThan(before[1])
+      expect(count('/messages/msg-1')).toBeGreaterThan(before[2])
     })
   }
   expect(screen.getByText('收到新邮件（已归入垃圾箱）')).toBeVisible()
@@ -373,6 +449,25 @@ it('uses exact mailbox metadata in the pinned rail, folder counts, mobile option
   await userEvent.click(rail.getByRole('button', { name: '写邮件' }))
   expect(screen.getByLabelText('发件邮箱')).toHaveValue(offPageAddress)
   expect(within(screen.getByLabelText(/发件身份/)).getByRole('option', { name: mask })).toBeVisible()
+})
+
+it('refreshes an open reader on each deadline during continuous mail events', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('EventSource', class { addEventListener = events.addEventListener.bind(events); close() {} })
+  const request = await openWorkspace()
+  await userEvent.click(screen.getByText(items[0].subject))
+  await screen.findByRole('heading', { name: items[0].subject })
+  request.mockClear()
+  vi.useFakeTimers()
+  try {
+    for (let second = 1; second <= 2; second++) {
+      for (let i = 0; i < 10; i++) {
+        events.dispatchEvent(new MessageEvent('mail', { data: '{}' }))
+        await act(() => vi.advanceTimersByTimeAsync(100))
+      }
+      expect(request.mock.calls.filter(([url]) => url.pathname.endsWith('/messages/msg-1'))).toHaveLength(second)
+    }
+  } finally { vi.useRealTimers() }
 })
 
 it('resync refreshes a deep unread rail and the open message on deadline despite continuous mail', async () => {

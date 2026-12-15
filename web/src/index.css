@@ -132,7 +132,7 @@
 }
 
 .animate-mcms-fade-up {
-  animation: mcms-fade-up 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: mcms-fade-up 0.32s cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 .animate-mcms-scale-in {
