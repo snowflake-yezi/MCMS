@@ -195,11 +195,42 @@ test('webmail session, draft and send lifecycle', async t => {
     }
     const compose = (draft, close, sessionKey = '') => h(ComposeDrawer,{open:true,sessionKey,initialDraft:draft,isAdmin:true,username:'p:s',mailboxes:[{id:box,address:box,mailboxUid:'original-uid'}],onClose:close})
     const cap = available => Response.json({routes:{'example.org':{available}}})
+    await t.test('an unchanged draft sends its opening revision and pauses on a stale send', async t => {
+      let closed = false
+      const {calls} = await mount(t, ({path}) => path.endsWith('capabilities') ? cap(true)
+        : Response.json({code:'draft_conflict', error:'草稿已在其他窗口更新或删除，请先刷新确认后再发送'}, {status:409}),
+        compose(loaded, () => { closed = true }))
+      await click(button('发送'))
+      assert.deepEqual(calls.map(c => c.path).slice(1), ['/api/v1/messages/send'])
+      assert.equal(calls.at(-1).body.draftId, loaded.id)
+      assert.equal(calls.at(-1).body.draftRevision, loaded.revision)
+      assert.equal(button('发送').disabled, true)
+      assert.ok(button('重新载入最新草稿'))
+      assert.equal(button('作为新邮件重新发送'), undefined)
+      assert.equal(closed, false)
+    })
+    await t.test('replayed create never adopts another window’s revision for discard', async t => {
+      let attempts = 0, closed = false
+      const {calls} = await mount(t, ({path,method}) => {
+        if (path.endsWith('capabilities')) return cap(true)
+        if (method === 'DELETE') return Response.json({error:'草稿已在其他窗口更新'}, {status:409})
+        if (++attempts === 1) throw new Error('response lost')
+        return Response.json({id:'saved', revision:2})
+      }, compose({text:'pending'}, () => { closed = true }))
+      await click(button('关闭'))
+      await click(button('关闭'))
+      assert.equal(button('发送').disabled, true)
+      await click(button('丢弃草稿'))
+      assert.equal(calls.at(-1).path, '/api/v1/drafts/saved?revision=1')
+      assert.equal(closed, false)
+      await click(button('放弃本地修改'))
+      assert.equal(closed, true)
+    })
     await t.test('409 retains the edited draft until an explicit key rotation is saved and submitted',async t => {
       let closed=0
       const {calls} = await mount(t, ({path,method,body}) => {
         if(path.endsWith('capabilities')) return cap(true)
-        if(path.endsWith('/send')) return body.clientKey === 'used-key' ? Response.json({error:'conflict'},{status:409}) : Response.json({message:{status:'sent'}})
+        if(path.endsWith('/send')) return body.clientKey === 'used-key' ? Response.json({error:'该发信草稿已提交过，原记录已删除，请新建草稿后再发'},{status:409}) : Response.json({message:{status:'sent'}})
         if(method==='PUT') return Response.json({id:'row',revision:5})
         return Response.json({ok:true})
       },compose(loaded,()=>closed++))
@@ -249,10 +280,41 @@ test('webmail session, draft and send lifecycle', async t => {
         input.dispatchEvent(new window.Event('input',{bubbles:true}))
       })
     }
+    await t.test('a lost create followed by a disabled alias rejection reconciles the corrected sender and body', async t => {
+      let attempts = 0, closed = false
+      const alias = 'disabled@example.org'
+      const {calls} = await mount(t, ({path,method}) => {
+        if (path.endsWith('capabilities')) return cap(true)
+        if (method === 'PUT') return Response.json({id:'saved', revision:2})
+        if (++attempts === 1) throw new Error('response lost')
+        if (attempts === 2) return Response.json({error:'alias disabled'}, {status:403})
+        return Response.json({id:'saved', revision:1, fromAddress:alias, text:'original'})
+      }, compose({fromAddress:alias, text:'original'}, () => { closed = true }))
+      await click(button('关闭'))
+      await click(button('关闭'))
+      assert.equal(closed, false)
+      await act(async () => {
+        const sender = document.querySelector('select')
+        sender.value = box
+        sender.dispatchEvent(new window.Event('change', {bubbles:true}))
+      })
+      await editBody('corrected')
+      await click(button('关闭'))
+      const writes = calls.filter(c => c.method !== 'GET')
+      assert.deepEqual(writes.map(c => c.method), ['POST','POST','POST','PUT'])
+      assert.ok(writes[0].body.createKey)
+      assert.deepEqual(writes[0].body, writes[1].body)
+      assert.equal(writes[2].body.createKey, writes[0].body.createKey)
+      assert.equal(writes[3].path, '/api/v1/drafts/saved')
+      assert.equal(writes[3].body.revision, 1)
+      assert.equal(writes[3].body.fromAddress, box)
+      assert.equal(writes[3].body.text, 'corrected')
+      assert.equal(closed, true)
+    })
     await t.test('corrected body replaces a definitively rejected first create', async t => {
       let closed = false
       const {calls} = await mount(t, ({path,body}) => path.endsWith('capabilities') ? cap(true)
-        : body.text === 'short' ? Response.json({id:'saved',revision:1}) : Response.json({error:'too large'},{status:413}),
+        : body.text === 'short' ? Response.json({id:'saved',revision:1}) : Response.json({code:'payload_too_large', error:'too large'},{status:413}),
         compose({text:'oversized'}, () => { closed = true }))
       await click(button('关闭'))
       assert.equal(closed,false)

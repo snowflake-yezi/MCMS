@@ -1,4 +1,5 @@
-import { useEffect, type ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
+import { OverlayPortal } from './OverlayPortal'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import { Button } from './Button'
@@ -20,19 +21,11 @@ const sizes = {
 }
 
 export function Modal({ open, onClose, title, description, size = 'md', children, footer }: ModalProps) {
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose])
-
+  const titleId = useId()
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <OverlayPortal onClose={onClose} className="fixed inset-0 flex items-center justify-center p-4">
       <div
         className="fixed inset-0 bg-zinc-950/55 backdrop-blur-xs transition-opacity"
         onClick={onClose}
@@ -41,7 +34,7 @@ export function Modal({ open, onClose, title, description, size = 'md', children
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="mcms-modal-title"
+        aria-labelledby={titleId}
         className={cn(
           'animate-mcms-scale-in relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-200/90 bg-white shadow-[0_24px_70px_-15px_rgba(0,0,0,0.22)]',
           'dark:border-white/[0.1] dark:bg-[#101219] dark:shadow-[0_24px_80px_-15px_rgba(0,0,0,0.8),inset_0_1px_0_rgba(255,255,255,0.05)]',
@@ -50,7 +43,7 @@ export function Modal({ open, onClose, title, description, size = 'md', children
       >
         <div className="flex items-start justify-between gap-4 border-b border-zinc-100 px-5 py-4 dark:border-white/[0.07]">
           <div className="min-w-0">
-            <h3 id="mcms-modal-title" className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <h3 id={titleId} className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
               {title}
             </h3>
             {description && (
@@ -68,7 +61,7 @@ export function Modal({ open, onClose, title, description, size = 'md', children
           </div>
         )}
       </div>
-    </div>
+    </OverlayPortal>
   )
 }
 

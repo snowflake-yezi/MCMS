@@ -402,7 +402,7 @@ export function DashboardPage({ username, superAdmin }: { username: string; supe
                     type="button"
                     onClick={() =>
                       navigate(
-                        `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=all`,
+                        `/mail?mailbox=${encodeURIComponent(msg.mailboxId)}&message=${encodeURIComponent(msg.id)}&folder=all${msg.mailboxUid ? `&mailboxUid=${encodeURIComponent(msg.mailboxUid)}` : ''}`,
                       )
                     }
                     className="group flex w-full items-start gap-3.5 px-5 py-3.5 text-left transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.025] cursor-pointer"

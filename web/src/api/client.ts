@@ -3,6 +3,8 @@ import type { SentMessage } from './types'
 export class ApiError extends Error {
   status: number
   data?: { message?: SentMessage; [field: string]: unknown }
+  get code() { return typeof this.data?.code === 'string' ? this.data.code : undefined }
+  get body() { return this.data }
   constructor(message: string, status: number, data?: ApiError['data']) {
     super(message)
     this.name = 'ApiError'

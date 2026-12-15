@@ -120,3 +120,15 @@ it('uses sync checkpoints from the indexed feed and zero for live detail', () =>
   expect(endpoints.find(e => e.path === '/messages/{mailbox}/{id}')?.response).toMatchObject({ syncSeq: 0 })
   expect(endpoints.find(e => e.path === '/sync/messages')?.response).toMatchObject({ nextCursor: 37, items: [{ syncSeq: 37 }] })
 })
+
+it('shows a retryable API key error before the empty state', async () => {
+  let offline = true
+  mockApi(url => offline && url.pathname.endsWith('/api-keys')
+    ? Response.json({ error: '密钥读取失败' }, { status: 503 }) : { keys: [], domains: [], webhooks: [] })
+  renderConsole(<IntegrationsPage username="owner" />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('密钥读取失败')
+  expect(screen.queryByText('尚未签发第三方 API 密钥')).toBeNull()
+  offline = false
+  await userEvent.click(screen.getByText('重试'))
+  expect(await screen.findByText('尚未签发第三方 API 密钥')).toBeVisible()
+})

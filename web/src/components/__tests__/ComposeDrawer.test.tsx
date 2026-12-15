@@ -174,3 +174,92 @@ it.each([[409, '重新载入最新草稿'], [404, '保存为新草稿']] as cons
     expect(send).toBeDisabled()
   } finally { vi.useRealTimers() }
 })
+
+async function openWithFailure(status: number, response: object, draft: ComposeDraft = { to: loaded.to, text: loaded.text }) {
+  const close = vi.fn()
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/capabilities')) return { routes: { 'example.org': { available: true } } }
+    if (!draft.id && url.pathname.endsWith('/send')) return { message: { status: 'sent' } }
+    return Response.json(response, { status })
+  })
+  renderConsole(<ComposeDrawer open initialDraft={draft} sessionKey="" username="owner" isAdmin={false} mailboxes={[box]} onClose={close} />)
+  const send = screen.getByRole('button', { name: '发送' })
+  await waitFor(() => expect(send).toBeEnabled())
+  return { request, close, send }
+}
+
+it('sends the unchanged opening revision and pauses on draft_conflict without rotating keys', async () => {
+  const { request, close, send } = await openWithFailure(409, { code: 'draft_conflict', error: '草稿已在其他窗口更新或删除，请先刷新确认后再发送' }, loaded)
+  await userEvent.click(send)
+  expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/messages/send'), 'POST', expect.objectContaining({ draftId: loaded.id, draftRevision: 1, clientKey: loaded.clientKey }))
+  expect(request.mock.calls.some(([, method]) => method === 'PUT')).toBe(false)
+  expect(await screen.findByText('重新载入最新草稿')).toBeEnabled()
+  expect(screen.queryByText('作为新邮件重新发送')).toBeNull()
+  expect(send).toBeDisabled()
+  expect(close).not.toHaveBeenCalled()
+})
+
+it('offers key rotation for a duplicate submission whose original record was deleted', async () => {
+  const { send } = await openWithFailure(409, { error: '该发信草稿已提交过，原记录已删除，请新建草稿后再发' }, loaded)
+  await userEvent.click(send)
+  expect(await screen.findByText('作为新邮件重新发送')).toBeEnabled()
+  expect(screen.queryByText('重新载入最新草稿')).toBeNull()
+  expect(screen.queryByText(/自动保存已暂停/)).toBeNull()
+  expect(send).toBeDisabled()
+})
+
+const quota = { error: '最多可保存 50 封草稿' }
+it('sends directly with a client key when the draft quota is full', async () => {
+  const { request, close, send } = await openWithFailure(409, quota)
+  await userEvent.click(send)
+  await waitFor(() => expect(close).toHaveBeenCalledOnce())
+  const body = request.mock.calls.find(([url]) => url.pathname.endsWith('/send'))?.[2]
+  expect(body?.clientKey).toBeTruthy()
+  expect(body).not.toHaveProperty('draftId')
+  expect(body).not.toHaveProperty('draftRevision')
+  expect(screen.getByText(/无法自动保存，将直接发送/)).toBeVisible()
+})
+
+it.each([[409, quota], [413, { code: 'payload_too_large' }]] as const)('allows explicit dismissal when draft creation fails with %i', async (status, response) => {
+  const { request, close, send } = await openWithFailure(status, response)
+  if (status === 413) {
+    await userEvent.click(send)
+    expect(await screen.findByRole('alert')).toHaveTextContent('正文或附件过大，超过 16 MiB 限制')
+  }
+  await userEvent.click(screen.getByRole('button', { name: '关闭' }))
+  expect(close).not.toHaveBeenCalled()
+  await userEvent.click(await screen.findByText('放弃未保存内容并关闭'))
+  expect(close).toHaveBeenCalledOnce()
+  expect(request.mock.calls.some(([url]) => url.pathname.endsWith('/send'))).toBe(false)
+})
+
+it.each([
+  ['查看已发送', `/mail?folder=sent&mailbox=${encodeURIComponent(box.id)}&message=receipt`],
+  ['开始新草稿', '/mail?compose=1'],
+  ['router', '/logs'],
+])('continues %s after abandoning a quota-blocked close without saving again', async (action, destination) => {
+  const close = vi.fn()
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/capabilities')) return { routes: { 'example.org': { available: true } } }
+    if (url.pathname.endsWith('/send')) return { message: { status: 'unknown', id: 'receipt' } }
+    return Response.json(quota, { status: 409 })
+  })
+  const { router } = renderConsole(<ComposeDrawer open initialDraft={{ to: loaded.to, text: loaded.text }}
+    sessionKey="" username="owner" isAdmin={false} mailboxes={[box]} onClose={close} />)
+  if (action === 'router') {
+    await act(() => router.navigate(destination))
+  } else {
+    const send = screen.getByRole('button', { name: '发送' })
+    await waitFor(() => expect(send).toBeEnabled())
+    await userEvent.click(send)
+    await userEvent.click(await screen.findByText(action))
+  }
+  const abandon = await screen.findByText('放弃未保存内容并关闭')
+  expect(close).not.toHaveBeenCalled()
+  expect(router.state.location).toMatchObject({ pathname: '/mail', search: '' })
+  request.mockClear()
+  await userEvent.click(abandon)
+  await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe(destination))
+  expect(close).toHaveBeenCalledOnce()
+  expect(request).not.toHaveBeenCalled()
+})

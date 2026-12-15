@@ -1,5 +1,15 @@
 import type { ReactNode } from 'react'
 import { cn } from '../../lib/cn'
+import { Button } from './Button'
+
+export function QueryError({ query }: { query: { error: Error; refetch: () => Promise<unknown> } }) {
+  return (
+    <div role="alert" className="m-4 flex items-center justify-between gap-3 rounded-lg border border-rose-500/25 bg-rose-500/10 p-4 text-sm text-rose-800 dark:text-rose-300">
+      <span className="break-words">加载失败：{query.error.message}</span>
+      <Button size="sm" variant="outline" onClick={() => void query.refetch()}>重试</Button>
+    </div>
+  )
+}
 
 export function Skeleton({ className }: { className?: string }) {
   return (

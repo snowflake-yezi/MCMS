@@ -5,7 +5,7 @@ import { quotedDraft } from '../lib/quotedDraft'
 import { localDayBound, replyAllFields } from '../lib/mailDraft'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { useLocation, useSearchParams } from 'react-router-dom'
 import {
   Archive,
   ArrowLeft,
@@ -29,7 +29,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import { messagePath, sessionScope, useDrafts, useDraftCountQuery, useMailboxes, useMailboxSummary, useMailboxRail, useSentCount, useSentMessages } from '../api/queries'
 import type { FolderId, MailboxItem, MailboxesResponse, MessageDetail, MessageItem, MessagesResponse, SavedDraft, User } from '../api/types'
 import { ComposeDrawer, type ComposeDraft } from '../components/ComposeDrawer'
@@ -48,6 +48,7 @@ import {
   parseSender,
 } from '../lib/format'
 
+const emptyFilters = { sender: '', domain: '', after: '', before: '' }
 const PAGE_SIZE = 30
 const RESYNC_RAIL_PAGES = 3
 
@@ -73,10 +74,13 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const cache = useQueryClient()
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
+  const location = useLocation()
+  const globalSearch = searchParams.get('scope') === 'all'
 
   const [draft, setDraft] = useState<(ComposeDraft & { senderMailbox?: MailboxItem }) | null>(null)
   const [selectedBox, setSelectedBox] = useState(() => searchParams.get('mailbox') || '')
   const [folder, setFolder] = useState<FolderId>(() => {
+    if (globalSearch) return 'all'
     const f = searchParams.get('folder') as FolderId | null
     return f && folderDefs.some((d) => d.id === f) ? f : 'inbox'
   })
@@ -89,7 +93,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const [selectedRef, setSelectedRef] = useState<Pick<MessageItem, 'mailboxId' | 'mailboxUid' | 'id'> | null>(() => {
     const m = searchParams.get('mailbox')
     const id = searchParams.get('message')
-    return m && id ? { mailboxId: m, id } : null
+    return m && id ? { mailboxId: m, id, mailboxUid: searchParams.get('mailboxUid') || undefined } : null
   })
   const [richHtml, setRichHtml] = useState(true)
   const [working, setWorking] = useState(false)
@@ -105,6 +109,18 @@ export function MailWorkspacePage({ user }: { user: User }) {
     }
     const paramBox = searchParams.get('mailbox')
     const paramQ = searchParams.get('q')
+    if (globalSearch) {
+      setSelectedBox('')
+      setFolder('all')
+      setSearchInput(paramQ ?? '')
+      setQuery(paramQ ?? '')
+      setFilters(emptyFilters)
+      setUnreadOnly(false)
+      setAttachmentsOnly(false)
+      setOffset(0)
+      setSelectedRef(null)
+      return
+    }
     const paramMsg = searchParams.get('message')
     const paramFolder = searchParams.get('folder') as FolderId | null
     if (paramBox !== null && paramBox !== selectedBox) {
@@ -123,10 +139,10 @@ export function MailWorkspacePage({ user }: { user: User }) {
       setOffset(0)
     }
     if (paramBox && paramMsg) {
-      setSelectedRef({ mailboxId: paramBox, id: paramMsg })
+      setSelectedRef({ mailboxId: paramBox, id: paramMsg, mailboxUid: searchParams.get('mailboxUid') || undefined })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams])
+  }, [searchParams, location.key])
 
   const [railSearch, setRailSearch] = useState('')
   const [railTerm, setRailTerm] = useState('')
@@ -203,7 +219,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
   }, [selectedBox, mailboxes, summary])
 
   const [help, setHelp] = useState(false)
-  const [filters, setFilters] = useState({ sender: '', domain: '', after: '', before: '' })
+  const [filters, setFilters] = useState(emptyFilters)
   const [checked, setChecked] = useState<string[]>([])
   const isDrafts = folder === 'drafts'
   const draftsQuery = useDrafts(scope, selectedBox, isDrafts)
@@ -241,13 +257,14 @@ export function MailWorkspacePage({ user }: { user: User }) {
   const notify = toast.push
   useEffect(() => {
     const refetch = () => {
-      for (const key of ['messages', 'boxes']) void cache.refetchQueries({ queryKey: [key, scope], type: 'active' })
+      for (const key of ['messages', 'mail', 'boxes']) void cache.refetchQueries({ queryKey: [key, scope], type: 'active' })
     }
     const visible = () => { if (document.visibilityState === 'visible') refetch() }
     window.addEventListener('focus', refetch)
     document.addEventListener('visibilitychange', visible)
     const stream = typeof EventSource !== 'undefined' ? new EventSource('/api/v1/events') : null
     let refreshTimer: number | undefined
+    let refreshDeadline: number | undefined
     let resyncTimer: number | undefined
     let nextToast = 0
     const refreshMessagesAndCounts = () => {
@@ -257,17 +274,24 @@ export function MailWorkspacePage({ user }: { user: User }) {
     const rails = { queryKey: ['boxes', scope, 'rail'], type: 'active' } as const
     const scheduleRefresh = () => {
       if (resyncTimer !== undefined) return
+      // Debounce short bursts, but refresh the open reader at least once per second.
+      const now = Date.now()
+      refreshDeadline ??= now + 1000
+      if (now >= refreshDeadline) return
       window.clearTimeout(refreshTimer)
       refreshTimer = window.setTimeout(() => {
+        refreshDeadline = undefined
         refreshMessagesAndCounts()
+        void cache.invalidateQueries({ queryKey: ['mail', scope], type: 'active' })
         void cache.invalidateQueries({ ...rails,
           predicate: query => ((query.state.data as { pages: unknown[] } | undefined)?.pages.length ?? 0) <= 1 })
-      }, 250)
+      }, Math.min(250, refreshDeadline - now))
     }
     stream?.addEventListener('resync', () => {
       // Overflow supersedes a pending mail debounce and has a fixed deadline.
       if (resyncTimer !== undefined) return
       window.clearTimeout(refreshTimer)
+      refreshDeadline = undefined
       resyncTimer = window.setTimeout(() => {
         resyncTimer = undefined
         refreshMessagesAndCounts()
@@ -308,7 +332,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
     } catch (err) {
       toast.error('邮箱同步失败，列表可能不是最新', String(err))
     }
-    await Promise.all(['messages', 'boxes', 'draft-count', 'sent', 'drafts'].map(key =>
+    await Promise.all(['messages', 'mail', 'boxes', 'draft-count', 'sent', 'drafts'].map(key =>
       cache.refetchQueries({ queryKey: [key, scope], type: 'active' })))
   }
 
@@ -332,17 +356,25 @@ export function MailWorkspacePage({ user }: { user: User }) {
     setWorking(true)
     try {
       if (!mailboxUid) throw new Error('请刷新邮箱身份后重试')
-      await api(messagePath(mailboxId, id), 'PATCH', { ...payload, mailboxUid })
+      let refreshPending = false
+      try {
+        await api(messagePath(mailboxId, id), 'PATCH', { ...payload, mailboxUid })
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 503 &&
+          (err.code === 'index_refresh_pending' || err.message.includes('索引正在同步')))) throw err
+        refreshPending = true
+      }
       await Promise.all([
         cache.invalidateQueries({ queryKey: ['messages', scope] }),
         cache.invalidateQueries({ queryKey: ['mail', scope, mailboxId, id] }),
         cache.invalidateQueries({ queryKey: ['boxes', scope] }),
         cache.invalidateQueries({ queryKey: ['overview', scope] }),
       ])
-      if ('folder' in payload && selectedRef?.id === id && selectedRef?.mailboxId === mailboxId) {
-        setSelectedRef(null)
+      if ('folder' in payload) {
+        setSelectedRef(cur => cur?.id === id && cur.mailboxId === mailboxId && (!cur.mailboxUid || cur.mailboxUid === mailboxUid) ? null : cur)
       }
-      if (toastMsg) toast.success(toastMsg)
+      if (refreshPending) toast.info('邮件已更新，索引正在同步')
+      else if (toastMsg) toast.success(toastMsg)
     } catch (err) {
       toast.error('操作失败', err instanceof Error ? err.message : '请稍后重试')
     } finally {
@@ -422,7 +454,11 @@ export function MailWorkspacePage({ user }: { user: User }) {
   function togglePage() {
     setChecked(selectedItems.length === items.length ? [] : items.map(keyOf))
   }
-  useEffect(() => { setChecked([]) }, [folder, selectedBox, offset, query, filters, unreadOnly, attachmentsOnly])
+  const selectionVersion = useRef(0)
+  useEffect(() => {
+    selectionVersion.current++
+    setChecked([])
+  }, [scope, folder, selectedBox, offset, query, filters, unreadOnly, attachmentsOnly])
   async function openReply(message: MessageDetail, all = false) {
     let box = mailboxes.find(b => b.id === message.mailboxId)
     if (!box) {
@@ -442,10 +478,25 @@ export function MailWorkspacePage({ user }: { user: User }) {
     }) })
   }
   async function bulk(action: string) {
+    const version = selectionVersion.current
+    const batch = selectedItems.map(({ mailboxId, mailboxUid, id }) => ({ mailboxId, mailboxUid, id }))
+    const submitted = new Set(batch.map(keyOf))
     setWorking(true)
     try {
-      const result = await api<{appliedCount:number;refreshPendingCount:number;failedCount:number;unattemptedCount:number;results:{mailboxId:string;mailboxUid:string;id:string;status:string}[]}>('/api/v1/messages/bulk', 'POST', { action, items: selectedItems.map(({mailboxId,mailboxUid,id}) => ({mailboxId,mailboxUid,id})) })
-      setChecked(result.results.filter(r => r.status === 'failed' || r.status === 'unattempted').map(keyOf)); setSelectedRef(null)
+      const result = await api<{
+        appliedCount: number; refreshPendingCount: number; failedCount: number; unattemptedCount: number
+        results: { mailboxId: string; mailboxUid: string; id: string; status: string }[]
+      }>('/api/v1/messages/bulk', 'POST', { action, items: batch })
+      if (selectionVersion.current === version) {
+        const applied = result.results.filter(item => submitted.has(keyOf(item)) &&
+          (item.status === 'applied' || item.status === 'applied_refresh_pending'))
+        const keys = new Set(applied.map(keyOf))
+        setChecked(current => current.filter(key => !keys.has(key)))
+        if (['archive', 'junk', 'trash', 'delete'].includes(action)) {
+          setSelectedRef(cur => cur && applied.some(item => item.id === cur.id && item.mailboxId === cur.mailboxId &&
+            (!cur.mailboxUid || cur.mailboxUid === item.mailboxUid)) ? null : cur)
+        }
+      }
       toast.info(`已处理 ${result.appliedCount} 封，${result.refreshPendingCount} 封索引同步中，${result.failedCount} 封失败，${result.unattemptedCount} 封未尝试`)
     } catch (err) { toast.error('批量操作失败', String(err)) }
     finally {
@@ -808,6 +859,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                     tabIndex={0}
                     onClick={() => setSelectedRef({ mailboxId: item.mailboxId, mailboxUid: item.mailboxUid, id: item.id })}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
                         setSelectedRef({ mailboxId: item.mailboxId, mailboxUid: item.mailboxUid, id: item.id })
@@ -876,6 +928,7 @@ export function MailWorkspacePage({ user }: { user: User }) {
                           type="button"
                           title={item.starred ? '取消星标' : '加星标'}
                           aria-label={item.starred ? '取消星标' : '加星标'}
+                          onKeyDown={e => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation()
                             void mutateMessage(item, { starred: !item.starred })

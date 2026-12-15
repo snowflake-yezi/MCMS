@@ -1,4 +1,5 @@
-import { useEffect, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
+import { OverlayPortal } from './OverlayPortal'
 import { X } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import { Button } from './Button'
@@ -14,19 +15,10 @@ interface DrawerProps {
 }
 
 export function Drawer({ open, onClose, title, description, width = 'md', children, footer }: DrawerProps) {
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose])
-
   if (!open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    <OverlayPortal onClose={onClose} className="fixed inset-0 flex justify-end">
       <div
         className="fixed inset-0 bg-zinc-950/50 backdrop-blur-xs transition-opacity"
         onClick={onClose}
@@ -34,6 +26,7 @@ export function Drawer({ open, onClose, title, description, width = 'md', childr
       />
       <div
         role="dialog"
+        aria-label={title}
         aria-modal="true"
         className={cn(
           'relative z-10 flex h-full w-full flex-col border-l border-zinc-200/90 bg-white shadow-2xl',
@@ -59,6 +52,6 @@ export function Drawer({ open, onClose, title, description, width = 'md', childr
           </div>
         )}
       </div>
-    </div>
+    </OverlayPortal>
   )
 }

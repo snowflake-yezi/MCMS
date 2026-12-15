@@ -181,6 +181,8 @@ export interface SendAttachmentInput {
 }
 
 export interface SendMailPayload {
+  draftId?: string
+  draftRevision?: number
   clientKey?: string
   retryOf?: string
   fromMailbox: string

@@ -92,3 +92,10 @@ it('does not transfer a failed selection to a replacement mailbox', async () => 
   expect(await screen.findByRole('button', { name: '选择 mbx_new', pressed: false })).toBeVisible()
   expect(screen.queryByRole('button', { name: /批量释放/ })).toBeNull()
 })
+
+it('includes the selected mailbox identity when opening a quarantined message', async () => {
+  mockApi(url => url.pathname.endsWith('/quarantine') ? { items: [items[0]] } : {})
+  const { router } = renderConsole(<QuarantinePage username="admin" />, '/quarantine')
+  await userEvent.click(await screen.findByTitle('在收件箱阅读全文'))
+  expect(Object.fromEntries(new URLSearchParams(router.state.location.search))).toEqual({ mailbox: mailboxId, mailboxUid, message: '0', folder: 'junk' })
+})

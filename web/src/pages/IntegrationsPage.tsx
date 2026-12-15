@@ -22,7 +22,7 @@ import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card'
 import { CopyButton } from '../components/ui/CopyButton'
 import { Drawer } from '../components/ui/Drawer'
-import { EmptyState, Skeleton } from '../components/ui/EmptyState'
+import { EmptyState, QueryError, Skeleton } from '../components/ui/EmptyState'
 import { ConfirmDialog, Modal } from '../components/ui/Modal'
 import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
@@ -638,7 +638,7 @@ export function IntegrationsPage({ username }: { username: string }) {
               <Skeleton className="h-12 w-full" />
               <Skeleton className="h-12 w-full" />
             </div>
-          ) : keys.length === 0 ? (
+          ) : keysQuery.isError ? <QueryError query={keysQuery} /> : keys.length === 0 ? (
             <EmptyState
               icon={<KeyRound className="h-5 w-5" />}
               title="尚未签发第三方 API 密钥"
@@ -751,7 +751,7 @@ export function IntegrationsPage({ username }: { username: string }) {
               <div className="p-5">
                 <Skeleton className="h-16 w-full" />
               </div>
-            ) : webhooks.length === 0 ? (
+            ) : webhooksQuery.isError ? <QueryError query={webhooksQuery} /> : webhooks.length === 0 ? (
               <EmptyState
                 icon={<Webhook className="h-5 w-5" />}
                 title="尚未配置 Webhook 推送"
@@ -874,7 +874,7 @@ export function IntegrationsPage({ username }: { username: string }) {
                 刷新日志
               </Button>
             </CardHeader>
-            {deliveries.length === 0 ? (
+            {deliveriesQuery.isError ? <QueryError query={deliveriesQuery} /> : deliveries.length === 0 ? (
               <div className="p-8 text-center text-xs text-zinc-400">
                 暂无推送记录，点击上方订阅的「测试推送」即可立即验证连通性。
               </div>
