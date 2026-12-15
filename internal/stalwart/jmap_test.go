@@ -239,3 +239,60 @@ func TestThreadIDsRejectMalformedHeaders(t *testing.T) {
 		t.Fatal(ids)
 	}
 }
+
+func TestIDOnlyVerification(t *testing.T) {
+	ids := []string{"kept", "gone"}
+	for _, missing := range [][]string{{"gone"}, nil, {"other"}, {"gone", "kept"}} {
+		client := fixtureClient(t, func(args emailGet) (*http.Response, error) {
+			if !slices.Equal(args.Properties, []string{"id"}) || !slices.Equal(args.IDs, ids) {
+				t.Fatal(args)
+			}
+			return emailPage(t, []map[string]any{{"id": "kept"}}, missing), nil
+		})
+		got, err := client.MissingIDs(t.Context(), ids)
+		if slices.Equal(missing, []string{"gone"}) {
+			if err != nil || !slices.Equal(got, missing) {
+				t.Fatal(got, err)
+			}
+		} else if err == nil || len(got) > 0 {
+			t.Fatalf("accepted inconsistent notFound %v", missing)
+		}
+	}
+}
+
+func TestListIDsBoundWithoutTotal(t *testing.T) {
+	client := fixtureClient(t, nil)
+	calls := 0
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var envelope struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Fatal(err)
+		}
+		call := envelope.MethodCalls[0]
+		var args struct {
+			Position, Limit int
+			CalculateTotal  bool
+		}
+		if string(call[0]) != `"Email/query"` || json.Unmarshal(call[1], &args) != nil {
+			t.Fatal(call)
+		}
+		calls++
+		position := 0
+		if calls == 1 {
+			if !args.CalculateTotal || args.Position != 0 {
+				t.Fatal(args)
+			}
+		} else {
+			if args.Position != -1 || args.Limit != 1 {
+				t.Fatal(args)
+			}
+			position = 49
+		}
+		body := fmt.Sprintf(`{"methodResponses":[["Email/query",{"accountId":"mailbox","ids":["id%d"],"position":%d,"queryState":"q%d"},"mcms"]]}`, calls, position, calls)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	result, err := client.ListIDs(t.Context(), 0, 32)
+	if err != nil || result.Total == nil || *result.Total != 50 || !result.Unstable || !slices.Equal(result.IDs, []string{"id1"}) {
+		t.Fatal(result, err)
+	}
+}

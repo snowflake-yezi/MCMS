@@ -272,8 +272,8 @@ func (s *syncScheduler) Snapshot() SchedulerSnapshot {
 	return out
 }
 
-// Merge only the oldest candidates of each granted domain. A promotion moves
-// the selected entries to the tail, rotating even when the entire tier is hot.
+// Merge by enqueue order across tiers. Promotion moves the selected entries
+// behind every untouched mailbox, including cold ones.
 func (s *syncScheduler) priority(active session, limit int) ([]string, int) {
 	s.lockCurrent()
 	defer s.mu.Unlock()
@@ -281,9 +281,6 @@ func (s *syncScheduler) priority(active session, limit int) ([]string, int) {
 	best := make([]*scheduledMailbox, 0, limit+1)
 	consider := func(m *scheduledMailbox) bool {
 		i, _ := slices.BinarySearchFunc(best, m, func(a, b *scheduledMailbox) int {
-			if a.rank != b.rank {
-				return cmp.Compare(a.rank, b.rank)
-			}
 			return cmp.Compare(a.order, b.order)
 		})
 		if i >= limit {

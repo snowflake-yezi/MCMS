@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS mcms_managed_domain (
     health text NOT NULL DEFAULT 'unchecked',
     checked_at timestamptz
 );
+ALTER TABLE mcms_managed_domain ADD COLUMN IF NOT EXISTS delete_pending boolean NOT NULL DEFAULT false;
 ALTER TABLE mcms_managed_domain ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS mcms_managed_mailbox (
     address text PRIMARY KEY,

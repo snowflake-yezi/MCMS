@@ -176,7 +176,7 @@ func (api *API) accountPassword(w http.ResponseWriter, r *http.Request) {
 		userError(w, err)
 		return
 	}
-	api.cookie(w, token, 12*3600)
+	api.cookie(w, token, sessionCookieSeconds)
 	api.audit(r, s.Username, "user", "account.password.change", "user", s.UserID, "修改密码", "ok", nil)
 	s.TokenHash = auth.TokenHash(token)
 	answer(w, 200, map[string]any{"ok": true, "user": api.publicUser(sessionFromRecord(s))})
@@ -191,7 +191,7 @@ func (api *API) accountRevokeOthers(w http.ResponseWriter, r *http.Request) {
 		userError(w, err)
 		return
 	}
-	api.cookie(w, token, 12*3600)
+	api.cookie(w, token, sessionCookieSeconds)
 	api.audit(r, s.Username, "user", "user.sessions.revoke", "user", s.UserID, "撤销其他会话", "ok", nil)
 	s.TokenHash = auth.TokenHash(token)
 	answer(w, 200, map[string]any{"ok": true, "user": api.publicUser(sessionFromRecord(s))})

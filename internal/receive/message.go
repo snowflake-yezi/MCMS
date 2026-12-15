@@ -101,10 +101,10 @@ func (api *API) message(w http.ResponseWriter, r *http.Request) {
 		copyDownload(w, stream)
 		return
 	}
-	writeMessageDetail(w, r, client, box, uid, msg)
+	api.writeMessageDetail(w, r, client, box, uid, msg)
 }
 
-func writeMessageDetail(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, uid string, msg stalwart.Message) {
+func (api *API) writeMessageDetail(w http.ResponseWriter, r *http.Request, client *stalwart.Client, box, uid string, msg stalwart.Message) {
 	attachments := make([]map[string]any, 0, len(msg.Attachments))
 	for _, att := range msg.Attachments {
 		attachments = append(attachments, map[string]any{"id": att.BlobID, "name": att.Name, "type": att.Type, "size": att.Size})
@@ -124,6 +124,14 @@ func writeMessageDetail(w http.ResponseWriter, r *http.Request, client *stalwart
 	}
 	item := inbox.Summarize(box, msg)
 	item.MailboxUID = uid
+	if api.Store != nil {
+		seq, err := api.Store.MessageSeq(r.Context(), box, uid, msg.ID)
+		if err != nil {
+			mailboxReadError(w, err)
+			return
+		}
+		item.SyncSeq = seq
+	}
 	// Include current roles on direct links too (the message may be outside the list page).
 	if len(msg.FolderIDs) > 0 {
 		folderCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -188,7 +196,7 @@ func (api *API) updateMessage(w http.ResponseWriter, r *http.Request, client *st
 		return
 	}
 	if err := api.Store.Refresh(r.Context(), box, client, id); err != nil {
-		fail(w, 503, "邮件已更新，索引正在同步")
+		answer(w, 503, map[string]any{"code": "index_refresh_pending", "applied": true, "error": "邮件已更新，索引正在同步"})
 		return
 	}
 	answer(w, 200, map[string]bool{"ok": true})

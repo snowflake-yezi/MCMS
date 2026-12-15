@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS mcms_outbound_relay (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+UPDATE mcms_outbound_relay SET is_default=false WHERE id IN (
+    SELECT id FROM mcms_outbound_relay WHERE is_default ORDER BY updated_at DESC, id OFFSET 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS mcms_outbound_relay_single_default
+    ON mcms_outbound_relay ((true)) WHERE is_default = true;
+
 CREATE TABLE IF NOT EXISTS mcms_domain_relay_route (
     domain_name text PRIMARY KEY,
     relay_id text REFERENCES mcms_outbound_relay(id) ON DELETE SET NULL,

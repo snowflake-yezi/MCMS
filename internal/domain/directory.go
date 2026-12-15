@@ -112,6 +112,9 @@ type DNSView struct {
 }
 
 type Directory struct {
+	lifetime      context.Context
+	stopRecovery  context.CancelFunc
+	notifyPending bool // protected by write
 	pool          *pgxpool.Pool
 	core          *domaincore.Client
 	mx, addresses string
@@ -137,14 +140,22 @@ func NewDirectory(ctx context.Context, pool *pgxpool.Pool, core *domaincore.Clie
 	if err := Migrate(ctx, pool); err != nil {
 		return nil, err
 	}
-	directory := &Directory{pool: pool, core: core, IPDetector: DetectPublicIPs, mx: mx, addresses: addresses, excluded: map[string]bool{strings.ToLower(serviceUser): true}, changed: changed}
+	directory := &Directory{lifetime: ctx, pool: pool, core: core, IPDetector: DetectPublicIPs, mx: mx, addresses: addresses, excluded: map[string]bool{strings.ToLower(serviceUser): true}, changed: changed}
 	for _, mailbox := range excluded {
 		directory.excluded[strings.ToLower(mailbox)] = true
 	}
 	if _, err := directory.changeIngress(ctx, nil); err != nil {
 		return nil, err
 	}
-	return directory, directory.notify(ctx)
+	if err := directory.notify(ctx); err != nil {
+		return nil, err
+	}
+	directory.lifetime, directory.stopRecovery = context.WithCancel(ctx)
+	if err := directory.resumeDomainCleanup(ctx); err != nil {
+		directory.stopRecovery()
+		return nil, err
+	}
+	return directory, nil
 }
 
 func (directory *Directory) ExcludedAddresses() []string {
@@ -172,7 +183,7 @@ func (directory *Directory) persist(ctx context.Context, tx pgx.Tx, item domainc
 	checks=CASE WHEN old.records=excluded.records THEN old.checks ELSE '[]'::jsonb END,
 	health=CASE WHEN old.records=excluded.records THEN old.health ELSE 'unchecked' END,
 	checked_at=CASE WHEN old.records=excluded.records THEN old.checked_at END
- WHERE $7::timestamptz IS NULL OR old.updated_at < $7`, item.ID, item.Name, item.Enabled, item.CatchAll, len(keys), records, startedAt)
+ WHERE NOT old.delete_pending AND ($7::timestamptz IS NULL OR old.updated_at < $7)`, item.ID, item.Name, item.Enabled, item.CatchAll, len(keys), records, startedAt)
 	return err
 }
 
@@ -332,6 +343,19 @@ func (directory *Directory) notify(ctx context.Context) error {
 		directory.changed(addresses)
 	}
 	return err
+}
+
+// Called under write. Coalesce failed publications and reload the latest
+// committed directory under the same lock so a retry cannot revive a deletion.
+func (directory *Directory) notifyCreated(ctx context.Context, address string) {
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := directory.notify(notifyCtx); err == nil {
+		return
+	} else {
+		slog.Warn("directory notification failed, retrying", "mailbox", address, "error", err)
+	}
+	directory.scheduleNotify()
 }
 
 func (directory *Directory) MXHost() string {
@@ -499,6 +523,11 @@ func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, lo
 	if err != nil {
 		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
+	unlock, err := directory.lockMailboxDomains(ctx, address, id, aliases, nil)
+	if err != nil {
+		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
+	}
+	defer unlock()
 	encoded, err := json.Marshal(aliases)
 	if err != nil {
 		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
@@ -565,12 +594,11 @@ func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, lo
 			var state string
 			checkErr := directory.pool.QueryRow(cleanup, `SELECT pg_xact_status($1::xid8)`, xid).Scan(&state)
 			if checkErr != nil || state == "in progress" {
+				directory.scheduleNotify()
 				return MailboxRecord{}, errors.Join(ErrPartialMutation, err, checkErr)
 			}
 			if state == "committed" {
-				if notifyErr := directory.notify(cleanup); notifyErr != nil {
-					slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
-				}
+				directory.notifyCreated(ctx, address)
 				return rec, nil
 			}
 		}
@@ -579,9 +607,7 @@ func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, lo
 		}
 		return MailboxRecord{}, errors.Join(ErrCreateNotApplied, err)
 	}
-	if notifyErr := directory.notify(saveCtx); notifyErr != nil {
-		slog.Warn("directory notify after mailbox creation failed", "mailbox", address, "error", notifyErr)
-	}
+	directory.notifyCreated(ctx, address)
 	return rec, nil
 }
 
@@ -648,15 +674,15 @@ func (directory *Directory) UpdateMailboxSettings(ctx context.Context, address s
 	if err := directory.core.UpdateMailboxSettings(ctx, accountID, quotaBytes, cleanDesc); err != nil {
 		return MailboxRecord{}, err
 	}
-	if quotaBytes != nil {
-		if _, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET quota_bytes=$2 WHERE address=$1`, address, *quotaBytes); err != nil {
-			return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
+	err = directory.commitOwnership(ctx, nil, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE mcms_managed_mailbox SET quota_bytes=coalesce($2,quota_bytes), description=coalesce($3,description) WHERE address=$1 AND account_id=$4`, address, quotaBytes, cleanDesc, accountID)
+		if err == nil && tag.RowsAffected() != 1 {
+			return ErrChanged
 		}
-	}
-	if cleanDesc != nil {
-		if _, err := directory.pool.Exec(ctx, `UPDATE mcms_managed_mailbox SET description=$2 WHERE address=$1`, address, *cleanDesc); err != nil {
-			return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
-		}
+		return err
+	})
+	if err != nil {
+		return MailboxRecord{}, errors.Join(ErrPartialMutation, err)
 	}
 	records, err := directory.ListMailboxRecords(ctx)
 	if err != nil {
@@ -905,6 +931,18 @@ func (directory *Directory) UpdateMailboxAliasesScoped(ctx context.Context, addr
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := directory.lockMailboxDomains(ctx, address, domainID, saved, existing)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	var unchanged bool
+	if err := directory.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mcms_managed_mailbox WHERE address=$1 AND account_id=$2 AND aliases=$3::jsonb)`, address, accountID, existingRaw).Scan(&unchanged); err != nil {
+		return nil, err
+	}
+	if !unchanged {
+		return nil, ErrChanged
+	}
 	// Phase 2: apply alias list to Stalwart outside any DB transaction, guarded by
 	// observed Stalwart state for scoped edits so concurrent upstream alias additions fail safely.
 	if allow == nil {
@@ -921,12 +959,15 @@ func (directory *Directory) UpdateMailboxAliasesScoped(ctx context.Context, addr
 	if len(existingRaw) == 0 {
 		existingRaw = []byte("[]")
 	}
-	tag, err := directory.pool.Exec(saveCtx, `UPDATE mcms_managed_mailbox SET aliases = $2::jsonb WHERE address = $1 AND account_id = $3 AND aliases = $4::jsonb`, address, saved, accountID, existingRaw)
+	err = directory.commitOwnership(saveCtx, nil, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(saveCtx, `UPDATE mcms_managed_mailbox SET aliases = $2::jsonb WHERE address = $1 AND account_id = $3 AND aliases = $4::jsonb`, address, saved, accountID, existingRaw)
+		if err == nil && tag.RowsAffected() != 1 {
+			return ErrChanged
+		}
+		return err
+	})
 	if err != nil {
 		return nil, errors.Join(ErrPartialMutation, err)
-	}
-	if tag.RowsAffected() != 1 {
-		return nil, errors.Join(ErrPartialMutation, ErrChanged)
 	}
 	return saved, nil
 }
@@ -1173,26 +1214,59 @@ func (directory *Directory) DeleteDomain(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if item.MailboxCount != 0 {
-		return ErrDomainNotEmpty
-	}
-	accounts, err := directory.core.ListAccounts(ctx, id)
+	unlock, err := directory.lockDomains(ctx, item.Name)
 	if err != nil {
 		return err
 	}
-	if len(accounts) > 0 {
+	defer unlock()
+	current, err := directory.Entry(ctx, id)
+	if err != nil {
+		return err
+	}
+	if current.Name != item.Name {
+		return ErrChanged
+	}
+	if current.MailboxCount != 0 {
 		return ErrDomainNotEmpty
 	}
-	if err := directory.core.DeleteDomain(ctx, id); err != nil {
-		return err
-	}
-	return directory.commitOwnership(ctx, nil, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM mcms_managed_domain WHERE id=$1 AND NOT EXISTS (SELECT FROM mcms_managed_mailbox WHERE domain_id=$1)`, id)
-		if err == nil && tag.RowsAffected() != 1 {
-			return ErrChanged
+
+	// Persist invalidation and recovery work before the first destructive
+	// request. An outage after upstream success cannot strand cached keys.
+	var prepared bool
+	err = directory.core.DeleteDomainGuarded(ctx, id, func() error {
+		prepareErr := directory.commitOwnership(ctx, nil, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE mcms_managed_domain SET delete_pending=true,records='[]',dkim_count=0,checks='[]',checked_at=NULL,health='unchecked',updated_at=clock_timestamp()
+			 WHERE id=$1 AND name=$2 AND NOT EXISTS(SELECT FROM mcms_managed_mailbox WHERE domain_id=$1)`, id, item.Name)
+			if err == nil && tag.RowsAffected() != 1 {
+				return ErrChanged
+			}
+			return err
+		})
+		if prepareErr != nil {
+			// Even a lost acknowledgement of the marker must be recoverable.
+			directory.scheduleDomainCleanup(item, false)
+			return prepareErr
+		}
+		prepared = true
+		return nil
+	})
+	if !prepared {
+		if errors.Is(err, domaincore.ErrDomainInUse) {
+			return ErrDomainNotEmpty
 		}
 		return err
-	})
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	cleanupErr := directory.finishDomainCleanup(cleanup, item, err == nil)
+	if cleanupErr != nil {
+		directory.scheduleDomainCleanup(item, err == nil)
+		slog.Warn("domain cleanup pending", "domain", id, "error", cleanupErr)
+	}
+	if err != nil || cleanupErr != nil {
+		return errors.Join(ErrPartialMutation, err, cleanupErr)
+	}
+	return nil
 }
 
 func (d *Directory) DefaultQuotaBytes(ctx context.Context) (int64, error) {
@@ -1348,6 +1422,9 @@ func (d *Directory) UsageSnapshot() UsageSnapshot {
 func (d *Directory) Close(ctx context.Context) error {
 	d.usageMu.Lock()
 	d.usageClosed = true
+	if d.stopRecovery != nil {
+		d.stopRecovery()
+	}
 	if d.usageRetry != nil {
 		d.usageRetry.Stop()
 		d.usageRetry = nil

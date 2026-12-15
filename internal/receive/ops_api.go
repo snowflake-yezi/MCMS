@@ -457,6 +457,10 @@ func (api *API) adminListQuarantine(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := api.Store.Search(r.Context(), query)
 	if err != nil {
+		if errors.Is(err, inbox.ErrInvalidQuery) {
+			fail(w, 400, err.Error())
+			return
+		}
 		fail(w, 500, "无法查询隔离区邮件")
 		return
 	}
@@ -779,7 +783,7 @@ func (api *API) adminDiagnostics(w http.ResponseWriter, r *http.Request) {
 		}
 		mxHost, addresses = settings.EffectiveMXHost, settings.EffectiveAddresses
 	}
-	report := ops.RunDiagnostics(r.Context(), mxHost, addresses, api.StalwartHost, api.PGHost, pgSize, totalUsed, totalQuota, api.Ops.StartedAt())
+	report := ops.RunDiagnostics(r.Context(), mxHost, addresses, api.WebHost, api.StalwartHost, api.PGHost, pgSize, totalUsed, totalQuota, api.Ops.StartedAt())
 	if r.Method == http.MethodPost {
 		api.audit(r, "", "admin", "diagnostics.run", "server", mxHost, "执行邮局 DNSBL / TLS / 端口全面体检", "ok", nil)
 	}
@@ -853,6 +857,10 @@ func (api *API) adminListDeliveryLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := api.Store.Search(r.Context(), inbox.Query{Cursor: cursor, MailboxIDs: ids, Owners: owners, Text: q.Get("q"), Folder: "all", Limit: limit})
 		if err != nil {
+			if errors.Is(err, inbox.ErrInvalidQuery) {
+				fail(w, 400, err.Error())
+				return
+			}
 			fail(w, 503, "无法读取入站流水")
 			return
 		}

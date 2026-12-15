@@ -438,17 +438,70 @@ func (client *Client) ListMailboxes(ctx context.Context, domainID string) ([]str
 	return values, nil
 }
 
+var ErrDomainInUse = errors.New("domain referenced by an account or alias")
+var ErrDKIMMutation = errors.New("domain deletion incomplete after DKIM removal was attempted")
+
+// Include every account type and aliases on accounts in other domains. The
+// domainId query filter alone cannot find those cross-domain references.
+func (client *Client) checkDomainUnused(ctx context.Context, id string) error {
+	ids, err := client.query(ctx, "Account", nil)
+	if err != nil {
+		return err
+	}
+	type reference struct{ DomainID string }
+	type principal struct {
+		wireID
+		DomainID string
+		Aliases  map[string]reference
+	}
+	accounts, err := getMany[principal](ctx, client, "Account", ids, []string{"id", "domainId", "aliases"})
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		if a.DomainID == id {
+			return ErrDomainInUse
+		}
+		for _, alias := range a.Aliases {
+			if alias.DomainID == id {
+				return ErrDomainInUse
+			}
+		}
+	}
+	return nil
+}
+
 func (client *Client) DeleteDomain(ctx context.Context, id string) error {
+	return client.DeleteDomainGuarded(ctx, id, nil)
+}
+
+// DeleteDomainGuarded runs beforeDestroy after dependency checks and before
+// the first destructive request, while still excluding DKIM rotation.
+func (client *Client) DeleteDomainGuarded(ctx context.Context, id string, beforeDestroy func() error) error {
+	client.rotation.Lock()
+	defer client.rotation.Unlock()
+	if err := client.checkDomainUnused(ctx, id); err != nil {
+		return err
+	}
 	dkimIDs, err := client.query(ctx, "DkimSignature", map[string]string{"domainId": id})
 	if err != nil {
 		return err
 	}
-	if len(dkimIDs) > 0 {
-		if err := client.destroyMany(ctx, "DkimSignature", dkimIDs); err != nil {
+	if beforeDestroy != nil {
+		if err := beforeDestroy(); err != nil {
 			return err
 		}
 	}
-	return client.destroy(ctx, "Domain", id)
+	if len(dkimIDs) == 0 {
+		return client.destroy(ctx, "Domain", id)
+	}
+	if err := client.destroyMany(ctx, "DkimSignature", dkimIDs); err != nil {
+		return errors.Join(ErrDKIMMutation, err)
+	}
+	if err := client.destroy(ctx, "Domain", id); err != nil {
+		return errors.Join(ErrDKIMMutation, err)
+	}
+	return nil
 }
 
 func (client *Client) GetAccountUsage(ctx context.Context, accountID string) (int64, int64, error) {

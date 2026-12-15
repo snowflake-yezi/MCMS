@@ -347,6 +347,8 @@ func TestDeleteDomainDestroysLinkedDKIM(t *testing.T) {
 
 		var resp any
 		switch method {
+		case "x:Account/query":
+			resp = map[string]any{"ids": []string{}, "total": 0}
 		case "x:DkimSignature/query":
 			resp = map[string]any{"ids": []string{"dkim-1", "dkim-2"}, "position": 0, "total": 2}
 		case "x:DkimSignature/set":
@@ -360,7 +362,7 @@ func TestDeleteDomainDestroysLinkedDKIM(t *testing.T) {
 				Destroy []string `json:"destroy"`
 			}
 			_ = json.Unmarshal(req.MethodCalls[0][1], &args)
-			if len(calls) < 3 || calls[1] != "x:DkimSignature/set" {
+			if len(calls) < 4 || calls[2] != "x:DkimSignature/set" {
 				resp = map[string]any{"notDestroyed": map[string]any{args.Destroy[0]: map[string]string{"type": "objectIsLinked"}}}
 			} else {
 				resp = map[string]any{"destroyed": args.Destroy}
@@ -382,8 +384,36 @@ func TestDeleteDomainDestroysLinkedDKIM(t *testing.T) {
 	if err := client.DeleteDomain(context.Background(), "dom-1"); err != nil {
 		t.Fatalf("DeleteDomain failed: %v", err)
 	}
-	want := []string{"x:DkimSignature/query", "x:DkimSignature/set", "x:Domain/set"}
+	want := []string{"x:Account/query", "x:DkimSignature/query", "x:DkimSignature/set", "x:Domain/set"}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("expected JMAP call sequence %v, got %v", want, calls)
+	}
+}
+
+func TestDeleteDomainDependencies(t *testing.T) {
+	for _, account := range []string{`{"id":"a","@type":"Group","domainId":"d"}`, `{"id":"a","@type":"List","domainId":"d"}`, `{"id":"a","@type":"User","domainId":"other","aliases":{"0":{"domainId":"d"}}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var q struct{ MethodCalls [][3]json.RawMessage }
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Error(err)
+				return
+			}
+			switch string(q.MethodCalls[0][0]) {
+			case `"x:Account/query"`:
+				fmt.Fprint(w, `{"methodResponses":[["x:Account/query",{"ids":["a"],"total":1},"mcms"]]}`)
+			case `"x:Account/get"`:
+				fmt.Fprintf(w, `{"methodResponses":[["x:Account/get",{"list":[%s]},"mcms"]]}`, account)
+			default:
+				t.Errorf("attempted mutation with dependency %s", account)
+			}
+		}))
+		defer srv.Close()
+		c, err := New(srv.URL, "sync", "password")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = c.DeleteDomain(t.Context(), "d"); !errors.Is(err, ErrDomainInUse) {
+			t.Fatal(account, err)
+		}
 	}
 }

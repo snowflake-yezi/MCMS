@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"mcms/internal/domaincore"
 )
 
@@ -141,5 +143,315 @@ func TestRefreshMailboxUsage(t *testing.T) {
 	d.QueueMailboxUsage(t.Context(), "extra")
 	if snap := d.UsageSnapshot(); snap.Active != 0 || snap.Queued != 0 {
 		t.Fatal(snap)
+	}
+}
+
+func TestMailboxPublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	pool := ingressPool(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"methodResponses":[["x:Account/set",{"created":{"new":{"id":"acct"}}},"mcms"]]}`)
+	}))
+	defer srv.Close()
+	core, err := domaincore.New(srv.URL, "sync", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := make(chan MailboxRecord, 1)
+	dir, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, func(m map[string]MailboxRecord) {
+		if rec, ok := m["new@example.org"]; ok {
+			published <- rec
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `CREATE TABLE mcms_inbox_sync(mailbox_id text PRIMARY KEY);
+CREATE TABLE mcms_inbox_message(mailbox_id text);
+INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('d','example.org',true,'[]')`); err != nil {
+		t.Fatal(err)
+	}
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rec, err := dir.CreateMailboxWithOptions(request, "d", "new", "test-password", CreateMailboxOptions{}, nil, nil, func(save context.Context, tx pgx.Tx, _ string, _ []MailboxAlias) error {
+		cancel()
+		// Make only the post-commit directory read fail.
+		_, err := tx.Exec(save, `ALTER TABLE mcms_managed_mailbox RENAME COLUMN description TO offline`)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `ALTER TABLE mcms_managed_mailbox RENAME COLUMN offline TO description`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-published:
+		if got.MailboxUID != rec.MailboxUID || got.AccountID != "acct" {
+			t.Fatal(got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("committed mailbox never published")
+	}
+}
+
+func TestDeleteDomainPartialMutationInvalidatesKeys(t *testing.T) {
+	ctx := t.Context()
+	pool := ingressPool(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+			return
+		}
+		method := q.MethodCalls[0][0]
+		var data string
+		switch string(method) {
+		case `"x:Account/query"`:
+			data = `{"ids":[],"total":0}`
+		case `"x:DkimSignature/query"`:
+			data = `{"ids":["sig"],"total":1}`
+		case `"x:DkimSignature/set"`:
+			data = `{"destroyed":["sig"]}`
+		case `"x:Domain/set"`:
+			data = `{"notDestroyed":{"d":{"type":"objectIsLinked"}}}`
+		case `"x:Domain/get"`:
+			http.Error(w, "offline", 503)
+			return
+		default:
+			t.Errorf("unexpected %s", method)
+			return
+		}
+		fmt.Fprintf(w, `{"methodResponses":[[%s,%s,"mcms"]]}`, method, data)
+	}))
+	defer srv.Close()
+	core, err := domaincore.New(srv.URL, "sync", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dir.save(ctx, domaincore.Domain{ID: "d", Name: "example.org", Records: []domaincore.Record{{Type: "TXT", Name: "old._domainkey.example.org", Value: "gone"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = dir.DeleteDomain(ctx, "d"); !errors.Is(err, ErrPartialMutation) || !errors.Is(err, domaincore.ErrDKIMMutation) {
+		t.Fatal(err)
+	}
+	entry, err := dir.Entry(ctx, "d")
+	if err != nil || entry.DKIMCount != 0 {
+		t.Fatal(entry, err)
+	}
+	dns, err := dir.DNS(ctx, "d", false)
+	if err != nil || slices.ContainsFunc(dns.Records, func(r Record) bool { return r.Value == "gone" }) {
+		t.Fatal(dns, err)
+	}
+}
+
+func TestMailboxEditsAdvanceGeneration(t *testing.T) {
+	ctx := t.Context()
+	pool := ingressPool(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"methodResponses":[["x:Account/set",{"updated":{"a":null}},"mcms"]]}`)
+	}))
+	defer srv.Close()
+	core, err := domaincore.New(srv.URL, "sync", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','example.org',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('me@example.org','d','a')`); err != nil {
+		t.Fatal(err)
+	}
+	generation := func() int64 {
+		var n int64
+		if err := pool.QueryRow(ctx, `SELECT directory_generation FROM mcms_ingress_settings WHERE id=1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := generation()
+	desc := "changed"
+	if _, err = dir.UpdateMailboxSettings(ctx, "me@example.org", nil, &desc); err != nil || generation() != before+1 {
+		t.Fatal("settings", err)
+	}
+	if _, err = dir.UpdateMailboxAliases(ctx, "me@example.org", []AliasInput{{LocalPart: "sales"}}); err != nil || generation() != before+2 {
+		t.Fatal("aliases", err)
+	}
+}
+
+func TestAmbiguousCreatePublishesCommittedMailbox(t *testing.T) {
+	ctx := t.Context()
+	pool := ingressPool(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"methodResponses":[["x:Account/set",{"created":{"new":{"id":"acct"}}},"mcms"]]}`)
+	}))
+	defer srv.Close()
+	core, err := domaincore.New(srv.URL, "sync", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := make(chan MailboxRecord, 1)
+	dir, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, func(records map[string]MailboxRecord) {
+		if rec, ok := records["new@example.org"]; ok {
+			published <- rec
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close(ctx)
+	// Shadow only this schema's status probe, so the commit cannot be confirmed synchronously.
+	if _, err = pool.Exec(ctx, `CREATE TABLE mcms_inbox_sync(mailbox_id text PRIMARY KEY);
+ CREATE TABLE mcms_inbox_message(mailbox_id text);
+ INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('d','example.org',true,'[]');
+ CREATE FUNCTION pg_xact_status(xid8) RETURNS text LANGUAGE sql AS $$ SELECT 'in progress'::text $$;
+ SELECT set_config('search_path',current_schema()||',pg_catalog',false)`); err != nil {
+		t.Fatal(err)
+	}
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = dir.CreateMailboxWithOptions(request, "d", "new", "test-password", CreateMailboxOptions{}, nil, nil, func(save context.Context, tx pgx.Tx, _ string, _ []MailboxAlias) error {
+		// The server commits but the enclosing commit call sees a closed transaction.
+		return tx.Commit(save)
+	})
+	cancel()
+	if !errors.Is(err, ErrPartialMutation) || !errors.Is(err, pgx.ErrTxClosed) {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-published:
+		if got.AccountID != "acct" || got.MailboxUID == "" {
+			t.Fatal(got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lost commit acknowledgement stranded a committed mailbox")
+	}
+}
+
+func TestDeleteDomainSerializesWritesAndRecoversCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	pool := ingressPool(t)
+	checked, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ MethodCalls [][3]json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			t.Error(err)
+			return
+		}
+		method := q.MethodCalls[0][0]
+		var data string
+		switch string(method) {
+		case `"x:Account/query"`:
+			data = `{"ids":[],"total":0}`
+		case `"x:DkimSignature/query"`:
+			close(checked)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+			data = `{"ids":["sig"],"total":1}`
+		case `"x:DkimSignature/set"`:
+			data = `{"destroyed":["sig"]}`
+		case `"x:Domain/set"`:
+			data = `{"destroyed":["d"]}`
+		case `"x:Domain/get"`:
+			data = `{"list":[],"notFound":["d"]}`
+		default:
+			t.Errorf("unexpected concurrent mutation: %s", method)
+			return
+		}
+		fmt.Fprintf(w, `{"methodResponses":[[%s,%s,"mcms"]]}`, method, data)
+	}))
+	defer srv.Close()
+	defer cancel()
+	newInstance := func() *Directory {
+		core, err := domaincore.New(srv.URL, "sync", "password")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDirectory(ctx, pool, core, "mx.test", "", "", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close(context.Background()) })
+		return d
+	}
+	deleter, creator, editor := newInstance(), newInstance(), newInstance()
+	if _, err := deleter.save(ctx, domaincore.Domain{ID: "d", Name: "lock-target.example.org", Enabled: true, Records: []domaincore.Record{{Type: "TXT", Name: "old._domainkey.lock-target.example.org", Value: "stale"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES ('other','other.example.org',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES ('user@other.example.org','other','a');
+ CREATE FUNCTION fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'temporary outage'; END $$;
+ CREATE TRIGGER fail_delete BEFORE DELETE ON mcms_managed_domain FOR EACH ROW EXECUTE FUNCTION fail_delete()`); err != nil {
+		t.Fatal(err)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- deleter.DeleteDomain(ctx, "d") }()
+	select {
+	case <-checked:
+	case err := <-deleted:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	writes := make(chan error, 2)
+	go func() { _, err := creator.CreateMailbox(ctx, "d", "new", "test-password"); writes <- err }()
+	go func() {
+		_, err := editor.UpdateMailboxAliases(ctx, "user@other.example.org", []AliasInput{{LocalPart: "alias", DomainID: "d"}})
+		writes <- err
+	}()
+	// Both instances must wait at the same advisory lock before the first destroy.
+	for {
+		var waiters int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid::bigint=(hashtextextended('lock-target.example.org',3) & 4294967295)`).Scan(&waiters); err != nil {
+			t.Fatal(err)
+		}
+		if waiters == 2 {
+			break
+		}
+		select {
+		case err := <-writes:
+			t.Fatalf("mutation passed deletion: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	close(release)
+	if err := <-deleted; !errors.Is(err, ErrPartialMutation) {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-writes; !errors.Is(err, ErrChanged) {
+			t.Fatal(err)
+		}
+	}
+	if err := deleter.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var invalidated bool
+	if err := pool.QueryRow(ctx, `SELECT delete_pending AND dkim_count=0 AND records='[]' AND checked_at IS NULL FROM mcms_managed_domain WHERE id='d'`).Scan(&invalidated); err != nil || !invalidated {
+		t.Fatal(invalidated, err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TRIGGER fail_delete ON mcms_managed_domain`); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newInstance()
+	for {
+		_, err := restarted.Entry(ctx, "d")
+		if errors.Is(err, domaincore.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

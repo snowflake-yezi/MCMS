@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/smtp"
+	"runtime"
 	"slices"
-	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -40,17 +40,17 @@ type OutboundRelay struct {
 }
 
 type RelayInput struct {
-	Name        string `json:"name"`
-	Provider    string `json:"provider"`
-	Host        string `json:"host"`
-	Port        int    `json:"port"`
-	Security    string `json:"security"`
-	Username    string `json:"username"`
-	Password    string `json:"password"`
-	FromRewrite string `json:"fromRewrite"`
-	DailyLimit  int    `json:"dailyLimit"`
-	Enabled     *bool  `json:"enabled"`
-	IsDefault   bool   `json:"isDefault"`
+	Name        string  `json:"name"`
+	Provider    string  `json:"provider"`
+	Host        string  `json:"host"`
+	Port        int     `json:"port"`
+	Security    string  `json:"security"`
+	Username    string  `json:"username"`
+	Password    string  `json:"password"`
+	FromRewrite *string `json:"fromRewrite"`
+	DailyLimit  int     `json:"dailyLimit"`
+	Enabled     *bool   `json:"enabled"`
+	IsDefault   bool    `json:"isDefault"`
 }
 
 type DomainRelayRoute struct {
@@ -107,7 +107,10 @@ func validateRelayInput(in *RelayInput) error {
 		return errors.New("安全协议仅支持 starttls / tls / plain")
 	}
 	in.Username = strings.TrimSpace(in.Username)
-	in.FromRewrite = strings.TrimSpace(in.FromRewrite)
+	if in.FromRewrite != nil {
+		v := strings.TrimSpace(*in.FromRewrite)
+		in.FromRewrite = &v
+	}
 	if in.DailyLimit < 0 {
 		in.DailyLimit = 0
 	}
@@ -166,13 +169,16 @@ func (s *Store) CreateRelay(ctx context.Context, in RelayInput) (OutboundRelay, 
 	var out OutboundRelay
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if in.IsDefault {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(50478162703902)`); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE mcms_outbound_relay SET is_default = false WHERE is_default = true`); err != nil {
 				return err
 			}
 		}
 		row := tx.QueryRow(ctx, `
 			INSERT INTO mcms_outbound_relay (id, name, provider, host, port, security, username, password, from_rewrite, daily_limit, enabled, is_default)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9,''),$10,$11,$12)
 			RETURNING id, name, provider, host, port, security, username, password, from_rewrite, daily_limit,
 			          enabled, is_default, last_test_ok, last_test_message, last_test_at, created_at, updated_at`,
 			id, in.Name, in.Provider, in.Host, in.Port, in.Security, in.Username, in.Password, in.FromRewrite, in.DailyLimit, enabled, in.IsDefault)
@@ -199,6 +205,9 @@ func (s *Store) UpdateRelay(ctx context.Context, id string, in RelayInput) (Outb
 	var out OutboundRelay
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if in.IsDefault {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(50478162703902)`); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE mcms_outbound_relay SET is_default = false WHERE is_default = true AND id <> $1`, id); err != nil {
 				return err
 			}
@@ -207,7 +216,7 @@ func (s *Store) UpdateRelay(ctx context.Context, id string, in RelayInput) (Outb
 		if in.Password != "" {
 			row = tx.QueryRow(ctx, `
 				UPDATE mcms_outbound_relay
-				SET name=$2, provider=$3, host=$4, port=$5, security=$6, username=$7, password=$8, from_rewrite=$9, daily_limit=$10, enabled=$11, is_default=$12, updated_at=now()
+				SET name=$2, provider=$3, host=$4, port=$5, security=$6, username=$7, password=$8, from_rewrite=coalesce($9,from_rewrite), daily_limit=$10, enabled=$11, is_default=$12, updated_at=now()
 				WHERE id=$1
 				RETURNING id, name, provider, host, port, security, username, password, from_rewrite, daily_limit,
 				          enabled, is_default, last_test_ok, last_test_message, last_test_at, created_at, updated_at`,
@@ -215,7 +224,7 @@ func (s *Store) UpdateRelay(ctx context.Context, id string, in RelayInput) (Outb
 		} else {
 			row = tx.QueryRow(ctx, `
 				UPDATE mcms_outbound_relay
-				SET name=$2, provider=$3, host=$4, port=$5, security=$6, username=$7, from_rewrite=$8, daily_limit=$9, enabled=$10, is_default=$11, updated_at=now()
+				SET name=$2, provider=$3, host=$4, port=$5, security=$6, username=$7, from_rewrite=coalesce($8,from_rewrite), daily_limit=$9, enabled=$10, is_default=$11, updated_at=now()
 				WHERE id=$1
 				RETURNING id, name, provider, host, port, security, username, password, from_rewrite, daily_limit,
 				          enabled, is_default, last_test_ok, last_test_message, last_test_at, created_at, updated_at`,
@@ -267,89 +276,25 @@ func (s *Store) TestRelay(ctx context.Context, id string) (RelayTestResult, erro
 func probeSMTP(ctx context.Context, relay OutboundRelay, password string) RelayTestResult {
 	start := time.Now()
 	if relay.Provider == "direct" && relay.Host == "direct-mx" {
-		// Probe outbound TCP port 25 reachability to a well-known MX check or inform Beta status
-		d := net.Dialer{Timeout: 4 * time.Second}
-		conn, err := d.DialContext(ctx, "tcp", "gmail-smtp-in.l.google.com:25")
-		latency := time.Since(start).Milliseconds()
-		if err != nil {
-			return RelayTestResult{
-				OK:        false,
-				LatencyMs: latency,
-				TLS:       "N/A",
-				Auth:      "none",
-				Message:   "当前主机 25 端口出站受限（云服务器常见策略），待切换至开放 25 端口的主机后即可启用直连发信",
-			}
-		}
-		_ = conn.Close()
-		return RelayTestResult{
-			OK:        true,
-			LatencyMs: latency,
-			TLS:       "STARTTLS ready",
-			Auth:      "none",
-			Message:   "TCP 25 端口出站握手可达，具备直接投递能力",
-		}
+		return probeDirectMX(ctx, "gmail-smtp-in.l.google.com:25")
 	}
-
-	addr := net.JoinHostPort(relay.Host, strconv.Itoa(relay.Port))
-	dialer := &net.Dialer{Timeout: 6 * time.Second}
-	tlsCfg := &tls.Config{ServerName: relay.Host, MinVersion: tls.VersionTLS12}
-
-	var client *smtp.Client
-	var tlsInfo = "plain"
-
-	if relay.Security == "tls" {
-		rawConn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
-		if err != nil {
-			return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: "failed", Auth: "skipped", Message: "TLS 握手失败: " + err.Error()}
-		}
-		defer rawConn.Close()
-		_ = rawConn.SetDeadline(time.Now().Add(7 * time.Second))
-		tlsInfo = tlsVersionName(rawConn.ConnectionState().Version)
-		client, err = smtp.NewClient(rawConn, relay.Host)
-		if err != nil {
-			return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: tlsInfo, Auth: "skipped", Message: "SMTP 欢迎握手失败: " + err.Error()}
-		}
-	} else {
-		rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: "failed", Auth: "skipped", Message: "TCP 连接失败: " + err.Error()}
-		}
-		defer rawConn.Close()
-		_ = rawConn.SetDeadline(time.Now().Add(7 * time.Second))
-		client, err = smtp.NewClient(rawConn, relay.Host)
-		if err != nil {
-			return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: "none", Auth: "skipped", Message: "SMTP 欢迎握手失败: " + err.Error()}
-		}
-		if relay.Security == "starttls" {
-			if ok, _ := client.Extension("STARTTLS"); !ok {
-				_ = client.Close()
-				return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: "unsupported", Auth: "skipped", Message: "目标服务器不支持 STARTTLS 升级"}
-			}
-			if err := client.StartTLS(tlsCfg); err != nil {
-				_ = client.Close()
-				return RelayTestResult{OK: false, LatencyMs: time.Since(start).Milliseconds(), TLS: "failed", Auth: "skipped", Message: "STARTTLS 升级失败: " + err.Error()}
-			}
-			if st, ok := client.TLSConnectionState(); ok {
-				tlsInfo = "STARTTLS " + tlsVersionName(st.Version)
-			} else {
-				tlsInfo = "STARTTLS"
-			}
-		}
+	ctx, cancel := context.WithTimeout(ctx, 13*time.Second)
+	defer cancel()
+	client, closeConn, err := smtpSession(ctx, relay, password, false)
+	if err != nil {
+		return RelayTestResult{LatencyMs: time.Since(start).Milliseconds(), TLS: "unknown", Auth: "unverified", Message: "SMTP 连接或认证失败: " + err.Error()}
 	}
+	defer closeConn()
 	defer client.Quit()
-
+	tlsInfo := "plain"
+	if state, ok := client.TLSConnectionState(); ok {
+		tlsInfo = tlsVersionName(state.Version)
+		if relay.Security == "starttls" {
+			tlsInfo = "STARTTLS " + tlsInfo
+		}
+	}
 	authStatus := "none"
 	if relay.Username != "" {
-		auth := smtp.PlainAuth("", relay.Username, password, relay.Host)
-		if err := client.Auth(auth); err != nil {
-			return RelayTestResult{
-				OK:        false,
-				LatencyMs: time.Since(start).Milliseconds(),
-				TLS:       tlsInfo,
-				Auth:      "failed",
-				Message:   "SMTP 认证失败: " + err.Error(),
-			}
-		}
 		authStatus = "verified"
 	}
 	if err := client.Noop(); err != nil {
@@ -361,6 +306,50 @@ func probeSMTP(ctx context.Context, relay OutboundRelay, password string) RelayT
 		TLS:       tlsInfo,
 		Auth:      authStatus,
 		Message:   fmt.Sprintf("SMTP 握手成功（%s，认证：%s）", tlsInfo, authStatus),
+	}
+}
+
+func directMXError(addr string, err error) string {
+	var dns *net.DNSError
+	var network net.Error
+	// Winsock returns WSAECONNREFUSED, distinct from Go's Windows ECONNREFUSED.
+	const wsaConnRefused = syscall.Errno(10061)
+	const hint = "，可能存在 TCP 25 端口出站限制"
+	reason := "连接失败"
+	switch {
+	case errors.Is(err, context.Canceled):
+		reason = "连接已取消"
+	case errors.As(err, &dns):
+		reason = "DNS 解析失败"
+	case errors.Is(err, syscall.ECONNREFUSED), runtime.GOOS == "windows" && errors.Is(err, wsaConnRefused):
+		reason = "连接被拒绝" + hint
+	case errors.As(err, &network) && network.Timeout():
+		reason = "TCP 连接超时" + hint
+	}
+	return fmt.Sprintf("%s %s：%v", addr, reason, err)
+}
+
+func probeDirectMX(ctx context.Context, addr string) RelayTestResult {
+	start := time.Now()
+	d := net.Dialer{Timeout: 4 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return RelayTestResult{
+			OK:        false,
+			LatencyMs: latency,
+			TLS:       "N/A",
+			Auth:      "none",
+			Message:   directMXError(addr, err),
+		}
+	}
+	_ = conn.Close()
+	return RelayTestResult{
+		OK:        true,
+		LatencyMs: latency,
+		TLS:       "TCP 25 reachable (STARTTLS not probed)",
+		Auth:      "none",
+		Message:   addr + " TCP 出站可达，未测试 STARTTLS",
 	}
 }
 

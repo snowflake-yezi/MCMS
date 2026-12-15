@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -56,6 +57,7 @@ func checkEncoded(t *testing.T, r io.Reader, want string) {
 }
 func TestBuildRawMessage(t *testing.T) {
 	in := sampleMail()
+	in.FromName = `张三, "Sales" (Team)`
 	payload := strings.Repeat("\x00\xff", 90)
 	in.Attachments = []SendAttachmentInput{{Name: `C:\upload\报告 &.pdf`, Type: "application/pdf", ContentBase64: base64.StdEncoding.EncodeToString([]byte(payload))}}
 	raw, id, meta, err := BuildRawMessage(in, OutboundRelay{FromRewrite: "relay@example.net"})
@@ -302,5 +304,59 @@ func TestReceiptMigrations(t *testing.T) {
 		if !strings.Contains(opsSchema, "ALTER TABLE mcms_sent_message ADD COLUMN IF NOT EXISTS "+col) {
 			t.Fatal(col)
 		}
+	}
+}
+
+func TestRecipientIDNA(t *testing.T) {
+	in := SendMailInput{To: []string{"User@例子.测试"}}
+	if err := normalizeRecipients(&in); err != nil {
+		t.Fatal(err)
+	}
+	plan := planDelivery(OutboundRelay{Provider: "direct", Host: "direct-mx"}, in)
+	if len(plan) != 1 || plan[0].Target != "xn--fsqu00a.xn--0zwm56d" || in.To[0] != "User@"+plan[0].Target {
+		t.Fatal(plan)
+	}
+}
+func TestDirectMXError(t *testing.T) {
+	const addr = "mx.example.test:25"
+	for _, tc := range []struct {
+		err    error
+		reason string
+		hint   bool
+	}{
+		{&net.DNSError{IsTimeout: true, Err: "lookup timeout"}, "DNS", false},
+		{context.Canceled, "取消", false},
+		{syscall.ECONNREFUSED, "拒绝", true},
+		{context.DeadlineExceeded, "超时", true},
+		{errors.New("unknown"), "失败", false},
+	} {
+		msg := directMXError(addr, &net.OpError{Op: "dial", Net: "tcp", Err: tc.err})
+		if !strings.Contains(msg, addr) || !strings.Contains(msg, tc.reason) || strings.Contains(msg, "出站限制") != tc.hint {
+			t.Fatal(msg)
+		}
+	}
+}
+
+func TestSMTPProbes(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	done := make(chan error, 1)
+	go func() {
+		c, e := ln.Accept()
+		if e == nil {
+			e = smtpScript(c, "LOGIN", []smtpStep{{"AUTH LOGIN", "334 VXNlcm5hbWU6"}, {"dQ==", "334 UGFzc3dvcmQ6"}, {"cA==", "235 ok"}, {"NOOP", "250 ok"}, {"QUIT", "221 bye"}}, nil)
+		}
+		done <- e
+	}()
+	r := probeSMTP(t.Context(), OutboundRelay{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, Security: "plain", Username: "u"}, "p")
+	if e := <-done; e != nil || !r.OK || r.Auth != "verified" {
+		t.Fatal(r, e)
+	}
+	r = probeDirectMX(t.Context(), ln.Addr().String())
+	if !r.OK || !strings.Contains(r.TLS, "not probed") {
+		t.Fatal(r)
 	}
 }

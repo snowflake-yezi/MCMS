@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 type DNSBLResult struct {
@@ -96,7 +97,7 @@ func reverseIPv4(ip string) (string, bool) {
 	return fmt.Sprintf("%d.%d.%d.%d", v4[3], v4[2], v4[1], v4[0]), true
 }
 
-func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHost string, pgSizeBytes, totalUsedBytes, totalQuotaBytes int64, startedAt time.Time) DiagnosticsReport {
+func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, webHost, stalwartHost, pgHost string, pgSizeBytes, totalUsedBytes, totalQuotaBytes int64, startedAt time.Time) DiagnosticsReport {
 	report := DiagnosticsReport{
 		CheckedAt:     time.Now().UTC(),
 		MXHost:        mxHost,
@@ -121,9 +122,11 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 	}
 
 	resolver := &net.Resolver{}
+	configuredIP := false
 	seenIP := map[string]bool{}
-	for _, token := range strings.FieldsFunc(mxAddresses, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+	for _, token := range strings.FieldsFunc(mxAddresses, func(r rune) bool { return r == ',' || unicode.IsSpace(r) || r == ';' }) {
 		if parsed := net.ParseIP(strings.TrimSpace(token)); parsed != nil {
+			configuredIP = true
 			if v4 := parsed.To4(); v4 != nil {
 				s := v4.String()
 				if !seenIP[s] {
@@ -133,7 +136,7 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 			}
 		}
 	}
-	if len(report.IPv4Addresses) == 0 && mxHost != "" {
+	if !configuredIP && mxHost != "" {
 		lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		addrs, err := resolver.LookupIP(lookupCtx, "ip4", mxHost)
 		cancel()
@@ -212,9 +215,14 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 		starttls bool
 	}
 	tlsTargets := []tlsTarget{}
+	if webHost == "" {
+		webHost = mxHost
+	}
+	if webHost != "" {
+		tlsTargets = append(tlsTargets, tlsTarget{service: "HTTPS / Webmail (443)", host: webHost, port: 443, sni: webHost})
+	}
 	if mxHost != "" {
 		tlsTargets = append(tlsTargets,
-			tlsTarget{service: "HTTPS / Webmail (443)", host: mxHost, port: 443, sni: mxHost},
 			tlsTarget{service: "SMTPS 加密发信 (465)", host: mxHost, port: 465, sni: mxHost},
 			tlsTarget{service: "IMAPS 加密收信 (993)", host: mxHost, port: 993, sni: mxHost},
 			tlsTarget{service: "SMTP STARTTLS (587)", host: mxHost, port: 587, sni: mxHost, starttls: true},
@@ -237,6 +245,9 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 		scope string
 	}
 	portTargets := []portTarget{}
+	if webHost != "" {
+		portTargets = append(portTargets, portTarget{"Webmail HTTPS (443)", webHost, 443, "external"})
+	}
 	if stalwartHost != "" {
 		portTargets = append(portTargets,
 			portTarget{"Stalwart SMTP 入站", stalwartHost, 25, "internal"},
@@ -253,8 +264,8 @@ func RunDiagnostics(ctx context.Context, mxHost, mxAddresses, stalwartHost, pgHo
 	}
 	if mxHost != "" {
 		portTargets = append(portTargets,
-			portTarget{"公网 MX SMTP (25)", mxHost, 25, "external"},
-			portTarget{"公网 IMAPS (993)", mxHost, 993, "external"},
+			portTarget{"MX SMTP (25)", mxHost, 25, "external"},
+			portTarget{"MX IMAPS (993)", mxHost, 993, "external"},
 		)
 	}
 	report.PortChecks = make([]PortProbeResult, len(portTargets))

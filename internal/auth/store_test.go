@@ -82,6 +82,30 @@ func TestSessionStore(t *testing.T) {
 	}
 	session := SessionRecord{TokenHash: TokenHash("raw"), Role: Member, AuthSource: DBUser, UserID: u.ID, TokenVersion: u.TokenVersion, Username: u.Username, ExpiresAt: time.Now().Add(time.Hour)}
 	must(s.CreateSession(ctx, session))
+	t.Run("rotation while renewing", func(t *testing.T) {
+		old := session
+		old.TokenHash = TokenHash("old")
+		must(s.CreateSession(ctx, old))
+		defer pool.Exec(ctx, `DELETE FROM mcms_session WHERE token_hash=$1`, old.TokenHash)
+		_, err := pool.Exec(ctx, `UPDATE mcms_session SET last_seen_at=now()-interval '1 hour' WHERE token_hash=$1`, old.TokenHash)
+		must(err)
+		tx, err := pool.Begin(ctx)
+		must(err)
+		defer tx.Rollback(ctx)
+		_, err = tx.Exec(ctx, `UPDATE mcms_session SET revoked_at=now() WHERE token_hash=$1`, old.TokenHash)
+		must(err)
+		result := make(chan SessionRecord, 1)
+		go func() { r, _ := s.LoadSession(ctx, "old"); result <- r }()
+		select {
+		case <-result:
+			t.Fatal("renewal did not wait for rotation")
+		case <-time.After(50 * time.Millisecond):
+		}
+		must(tx.Commit(ctx))
+		if r := <-result; r.Refreshed {
+			t.Fatal("revoked token refreshed")
+		}
+	})
 	list, err = s.ListUsers(ctx)
 	must(err)
 	b, err := json.Marshal(list)

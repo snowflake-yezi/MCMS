@@ -372,6 +372,14 @@ func (api *API) openListMailboxes(w http.ResponseWriter, r *http.Request) {
 		excluded = api.Directory.ExcludedAddresses()
 	}
 	allowsAlias := func(addr string) bool { return key.AllowsAddress(addr) && !slices.Contains(excluded, addr) }
+	if records == nil {
+		records = make(map[string]domain.MailboxRecord, len(ids))
+	}
+	for _, addr := range ids {
+		if _, found := records[addr]; !found {
+			records[addr] = domain.MailboxRecord{Address: addr, MailboxUID: owners[addr]}
+		}
+	}
 	api.writeMailboxPage(w, r, page, ids, records, stats, allowsAlias, api.openConnectionInfo())
 }
 
@@ -775,7 +783,7 @@ func (api *API) openFetchMessage(w http.ResponseWriter, r *http.Request, mode st
 		copyDownload(w, stream)
 		return
 	}
-	writeMessageDetail(w, r, client, box, owners[box], msg)
+	api.writeMessageDetail(w, r, client, box, owners[box], msg)
 }
 
 func (api *API) openMessageDetail(w http.ResponseWriter, r *http.Request) {
@@ -790,21 +798,35 @@ func (api *API) openMessageAttachment(w http.ResponseWriter, r *http.Request) {
 	api.openFetchMessage(w, r, "attachment")
 }
 
+// Static templates remain configured while an unsuccessful probe isolates
+// their clients. Read the startup set independently of the admitted registry.
+func (api *API) configuredOpenStatics(key integration.APIKey, dom string, excluded []string) []string {
+	api.boxesMutex.RLock()
+	defer api.boxesMutex.RUnlock()
+	configured := api.staticAddresses
+	if configured == nil {
+		for addr, entry := range api.Clients {
+			if entry.static {
+				configured = append(configured, addr)
+			}
+		}
+	}
+	var allowed []string
+	for _, addr := range configured {
+		if openAddressAllowed(key, addr, dom, "", excluded) {
+			allowed = append(allowed, addr)
+		}
+	}
+	return allowed
+}
+
 func (api *API) openSyncMessages(w http.ResponseWriter, r *http.Request) {
 	if api.Store == nil {
 		fail(w, 503, "索引尚未就绪")
 		return
 	}
 	params := r.URL.Query()
-	ids, owners, _, ok, err := api.resolveOpenScope(r.Context(), api.openKey(r), params.Get("domain"), params.Get("mailbox"))
-	if err != nil {
-		directoryError(w, err)
-		return
-	}
-	if !ok {
-		fail(w, 404, "找不到指定邮箱或无权限")
-		return
-	}
+	var err error
 	var cursor int64
 	limit := 50
 	if v := params.Get("cursor"); v != "" {
@@ -819,7 +841,44 @@ func (api *API) openSyncMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := api.Store.SyncAfterVerified(r.Context(), ids, owners, cursor, limit)
+	key := api.openKey(r)
+	dom, box := strings.ToLower(strings.TrimSpace(params.Get("domain"))), strings.ToLower(strings.TrimSpace(params.Get("mailbox")))
+	scope := api.openMailboxScope(key)
+	var page inbox.SyncPage
+	if box == "" && (api.persisted(scope) || api.Auth != nil) {
+		if dom != "" {
+			if !scope.AllManaged && !slices.Contains(scope.Domains, dom) {
+				answer(w, 200, inbox.SyncPage{Items: []inbox.Item{}, NextCursor: cursor})
+				return
+			}
+			scope.AllManaged = false
+			scope.Domains = []string{dom}
+		}
+		configured := api.configuredOpenStatics(key, dom, scope.ExcludedAddresses)
+		if api.Directory == nil {
+			// Static-only installations must never admit leftover managed rows.
+			scope.AllManaged = false
+			scope.Domains = nil
+			scope.ExplicitOwners = make(map[string]string, len(configured))
+			for _, addr := range configured {
+				if uid := scope.StaticOwners[addr]; uid != "" {
+					scope.ExplicitOwners[addr] = uid
+				}
+			}
+		}
+		page, err = api.Store.SyncAfterScoped(r.Context(), scope, configured, cursor, limit)
+	} else {
+		ids, owners, _, ok, e := api.resolveOpenScope(r.Context(), key, dom, box)
+		if e != nil {
+			directoryError(w, e)
+			return
+		}
+		if !ok {
+			fail(w, 404, "找不到指定邮箱或无权限")
+			return
+		}
+		page, err = api.Store.SyncAfterVerified(r.Context(), ids, owners, cursor, limit)
+	}
 	if errors.Is(err, inbox.ErrMailboxChanged) {
 		fail(w, 409, "邮箱身份已变更")
 		return

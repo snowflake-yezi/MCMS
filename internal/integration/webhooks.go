@@ -41,6 +41,13 @@ type WebhookSubscription struct {
 	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
+func webhookFilter(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(*v)
+}
+
 type WebhookInput struct {
 	Name            string   `json:"name"`
 	TargetURL       string   `json:"targetUrl"`
@@ -48,8 +55,8 @@ type WebhookInput struct {
 	Events          []string `json:"events,omitempty"`
 	FilterDomains   []string `json:"filterDomains,omitempty"`
 	FilterMailboxes []string `json:"filterMailboxes,omitempty"`
-	FilterSender    string   `json:"filterSender,omitempty"`
-	FilterSubject   string   `json:"filterSubject,omitempty"`
+	FilterSender    *string  `json:"filterSender,omitempty"`
+	FilterSubject   *string  `json:"filterSubject,omitempty"`
 	IncludeBody     *bool    `json:"includeBody,omitempty"`
 	AllowPrivate    *bool    `json:"allowPrivate,omitempty"`
 	Enabled         *bool    `json:"enabled,omitempty"`
@@ -258,8 +265,8 @@ func (store *Store) CreateWebhook(ctx context.Context, input WebhookInput) (Webh
 		id, name, target, sealedSecret, events,
 		normalizeStringList(input.FilterDomains, true),
 		normalizeStringList(input.FilterMailboxes, true),
-		strings.TrimSpace(input.FilterSender),
-		strings.TrimSpace(input.FilterSubject),
+		webhookFilter(input.FilterSender),
+		webhookFilter(input.FilterSubject),
 		includeBody, allowPrivate, enabled,
 	).Scan(
 		&sub.ID, &sub.Name, &sub.TargetURL, &storedSecret, &sub.Events,
@@ -343,11 +350,11 @@ func (store *Store) UpdateWebhook(ctx context.Context, id string, input WebhookI
 		if input.FilterMailboxes != nil {
 			current.FilterMailboxes = normalizeStringList(input.FilterMailboxes, true)
 		}
-		if input.FilterSender != "" || input.Name != "" {
-			current.FilterSender = strings.TrimSpace(input.FilterSender)
+		if input.FilterSender != nil {
+			current.FilterSender = webhookFilter(input.FilterSender)
 		}
-		if input.FilterSubject != "" || input.Name != "" {
-			current.FilterSubject = strings.TrimSpace(input.FilterSubject)
+		if input.FilterSubject != nil {
+			current.FilterSubject = webhookFilter(input.FilterSubject)
 		}
 		if input.IncludeBody != nil {
 			current.IncludeBody = *input.IncludeBody
@@ -710,17 +717,21 @@ func (store *Store) releaseLease(deliveryID, leaseToken, reason string) {
 	defer cancel()
 	_, _ = store.pool.Exec(ctx, `
 		UPDATE mcms_webhook_delivery
-		SET status = CASE WHEN event_type = 'mcms.test' THEN 'failed' ELSE 'retrying' END,
+		SET status = CASE WHEN event_type = 'mcms.test' AND $3<>'' THEN 'failed' ELSE 'retrying' END,
 		    lease_until = NULL,
 		    lease_token = '',
 		    next_retry_at = now() + interval '5 seconds',
 		    last_response = CASE WHEN $3 <> '' THEN $3 ELSE last_response END,
-		    completed_at = CASE WHEN event_type = 'mcms.test' THEN now() ELSE NULL END
+		    completed_at = CASE WHEN event_type = 'mcms.test' AND $3<>'' THEN now() ELSE NULL END
 		WHERE id = $1 AND status = 'delivering' AND lease_token = $2`,
 		deliveryID, leaseToken, sanitizeUTF8(reason, 500))
 }
 
 func (store *Store) deliverLeased(ctx context.Context, deliveryID, leaseToken string) (WebhookDelivery, error) {
+	return store.deliverAttempt(ctx, deliveryID, leaseToken, false)
+}
+
+func (store *Store) deliverAttempt(ctx context.Context, deliveryID, leaseToken string, dispatcher bool) (WebhookDelivery, error) {
 	var d WebhookDelivery
 	var storedSecret string
 	var allowPrivate bool
@@ -793,6 +804,13 @@ func (store *Store) deliverLeased(ctx context.Context, deliveryID, leaseToken st
 				client = store.privateHTTPClient
 			}
 			resp, doErr := client.Do(req)
+			// Only dispatcher shutdown preserves the attempt budget. An
+			// interactive test consumes its single attempt even on disconnect.
+			if dispatcher && doErr != nil && ctx.Err() != nil {
+				cancel()
+				store.releaseLease(deliveryID, leaseToken, "")
+				return d, ctx.Err()
+			}
 			if doErr != nil {
 				respSnippet = doErr.Error()
 			} else {
@@ -1033,7 +1051,7 @@ func (store *Store) dispatchDue(ctx context.Context) {
 		wg.Add(1)
 		go func(ld leasedDelivery) {
 			defer wg.Done()
-			if _, err := store.deliverLeased(ctx, ld.ID, ld.Token); err != nil {
+			if _, err := store.deliverAttempt(ctx, ld.ID, ld.Token, true); err != nil {
 				slog.Warn("webhook delivery update failed", "delivery", ld.ID, "error", err)
 			}
 		}(item)

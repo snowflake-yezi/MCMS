@@ -2,6 +2,7 @@ package ops
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -264,5 +265,49 @@ func TestRelayPasswordEncryptionAndLegacyMigration(t *testing.T) {
 	_, decCreated, err := store.ResolveRelay(ctx, "example.org", created.ID)
 	if err != nil || decCreated != "brand-new-secret" {
 		t.Fatalf("expected decrypted created password, got %q (%v)", decCreated, err)
+	}
+}
+
+func TestRelayRewriteAndDefault(t *testing.T) {
+	s := outboundDB(t)
+	ctx := t.Context()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	from := "out@example.test"
+	in := RelayInput{Name: "test", Host: "smtp.test", FromRewrite: &from, IsDefault: true}
+	relay, err := s.CreateRelay(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.FromRewrite = nil
+	if got, err := s.UpdateRelay(ctx, relay.ID, in); err != nil || got.FromRewrite != from {
+		t.Fatal(got, err)
+	}
+	in.FromRewrite = new(string)
+	in.Password = "updated"
+	if got, err := s.UpdateRelay(ctx, relay.ID, in); err != nil || got.FromRewrite != "" {
+		t.Fatal(got, err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := s.CreateRelay(ctx, in); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_outbound_relay WHERE is_default`).Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+func TestIPv6Diagnostics(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	report := RunDiagnostics(ctx, "127.0.0.1", "2001:db8::1", "web.test", "", "", 0, 0, 0, time.Now())
+	if len(report.IPv4Addresses)+len(report.PTRRecords)+len(report.DNSBL) != 0 || len(report.TLSChecks) == 0 || report.TLSChecks[0].Target != "web.test:443" {
+		t.Fatal(report)
 	}
 }

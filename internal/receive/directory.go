@@ -6,14 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"mcms/internal/auth"
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/semaphore"
+	"mcms/internal/auth"
 	"mcms/internal/domain"
 	"mcms/internal/domaincore"
 	"mcms/internal/inbox"
@@ -124,7 +124,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		}
 	}
 	// Serialize probe and reconciliation work. Readers only need boxesMutex.
-	var staticProbeMu sync.Mutex
+	staticProbeMu := semaphore.NewWeighted(1)
 	managed := map[string]domain.MailboxRecord{}
 	refreshOne := func(probeCtx context.Context, addr string, template clientEntry) (bool, error) {
 		if _, ok := managed[addr]; ok {
@@ -186,8 +186,10 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		if !ok {
 			return nil
 		}
-		staticProbeMu.Lock()
-		defer staticProbeMu.Unlock()
+		if err := staticProbeMu.Acquire(probeCtx, 1); err != nil {
+			return err
+		}
+		defer staticProbeMu.Release(1)
 		if err := probeCtx.Err(); err != nil {
 			return err
 		}
@@ -201,8 +203,10 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 		return err
 	}
 	api.refreshStatic = func(ctx context.Context) error {
-		staticProbeMu.Lock()
-		defer staticProbeMu.Unlock()
+		if err := staticProbeMu.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer staticProbeMu.Release(1)
 		if refresh(ctx) {
 			updateScheduler()
 		}
@@ -224,9 +228,19 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			}
 		})
 	}
+	initialized := false
 	return func(records map[string]domain.MailboxRecord) {
-		staticProbeMu.Lock()
-		defer staticProbeMu.Unlock()
+		_ = staticProbeMu.Acquire(context.Background(), 1)
+		defer staticProbeMu.Release(1)
+		var added []string
+		if initialized {
+			for addr, rec := range records {
+				if managed[addr].MailboxUID != rec.MailboxUID {
+					added = append(added, addr)
+				}
+			}
+		}
+		initialized = true
 		managed = maps.Clone(records)
 		refresh(ctx)
 		api.mutex.Lock()
@@ -296,6 +310,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			api.Clients[addr] = clientEntry{work: work, client: client, uid: uid, accountID: records[addr].AccountID}
 		}
 		updateScheduler()
+		api.scheduler.PromoteNow(added...)
 	}
 }
 
@@ -1107,6 +1122,10 @@ func (s session) domainScope() func(string) bool {
 func (api *API) deleteDomain(w http.ResponseWriter, r *http.Request) {
 	id := routeParam(r, "id")
 	if err := api.Directory.DeleteDomain(r.Context(), id); err != nil {
+		if errors.Is(err, domaincore.ErrDKIMMutation) {
+			fail(w, 502, "域名删除未完成，DKIM 签名可能已移除，请同步并检查 DNS 记录")
+			return
+		}
 		directoryError(w, err)
 		return
 	}

@@ -94,6 +94,9 @@ func TestWebmailScopeAndFilters(t *testing.T) {
 			}
 		}
 	}
+	for _, path := range []string{"admin/quarantine?q=", "admin/logs/deliveries?direction=inbound&q="} {
+		req("GET", path+strings.Repeat("x", 257), "", 400)
+	}
 	t.Run("keyset across tied timestamps and literal sent search", func(t *testing.T) {
 		if _, err := pool.Exec(ctx, `UPDATE mcms_sent_message SET sent_at='2026-01-03T22:00:00Z'; INSERT INTO mcms_sent_message(id,mailbox_id,mailbox_uid,from_address,subject,sent_at) SELECT 'A',mailbox_id,mailbox_uid,from_address,'!_%',sent_at FROM mcms_sent_message WHERE id='out'`); err != nil {
 			t.Fatal(err)
@@ -152,7 +155,10 @@ func TestWebmailScopeAndFilters(t *testing.T) {
 			t.Fatal(got)
 		}
 		req("POST", "drafts", `{"mailboxId":"me@allowed.test","fromAddress":"outside@other.test"}`, 403)
-		req("POST", "drafts", `{"mailboxId":"me@allowed.test","text":"`+strings.Repeat("x", 512<<10)+`"}`, 400)
+		req("POST", "drafts", `{"mailboxId":"me@allowed.test","text":"`+strings.Repeat("x", 512<<10)+`"}`, 200)
+		if res := req("POST", "drafts", `{"mailboxId":"me@allowed.test","text":"`+strings.Repeat("x", 16<<20)+`"}`, 413); !strings.Contains(string(res), `"code":"payload_too_large"`) {
+			t.Fatal(string(res))
+		}
 		for _, stale := range []string{"previous-session", ""} {
 			got := req("DELETE", "drafts/"+d.ID, "", 409, stale)
 			if !strings.Contains(string(got), `"code":"session_changed"`) {

@@ -2,9 +2,12 @@ package ops
 
 import (
 	"errors"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"regexp"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"mcms/internal/inbox"
 )
 
 func TestDraftLifecycle(t *testing.T) {
@@ -129,5 +132,46 @@ func TestMigrationWithPrivateTrigramSchema(t *testing.T) {
 	var schema string
 	if err := pool.QueryRow(ctx, `SELECT n.nspname FROM pg_index i JOIN pg_opclass c ON c.oid=i.indclass[0] JOIN pg_namespace n ON n.oid=c.opcnamespace WHERE i.indexrelid='mcms_sent_search_idx'::regclass AND c.opcname='gin_trgm_ops'`).Scan(&schema); err != nil || schema != "ext-test" {
 		t.Fatal(schema, err)
+	}
+}
+
+func TestCancelConcurrentDraft(t *testing.T) {
+	s := outboundDB(t)
+	ctx := t.Context()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if err = lockDraftOwner(ctx, tx, "author"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO mcms_managed_domain(id,name,enabled,records) VALUES('d','test',true,'[]');
+ INSERT INTO mcms_managed_mailbox(address,domain_id,account_id) VALUES('me@test','d','account');
+ INSERT INTO mcms_draft(id,owner_key,mailbox_id,mailbox_uid,from_address,create_key) SELECT 'd','author',address,mailbox_uid,address,'key' FROM mcms_managed_mailbox;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- s.DeleteDraftByCreateKey(ctx, DraftScope{Owner: "author", Directory: &inbox.MailboxScope{AllManaged: true, StaticOwners: map[string]string{}}}, "key")
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait for create: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM mcms_draft`).Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
 	}
 }

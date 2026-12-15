@@ -459,6 +459,63 @@ func (store *Store) SyncAfterVerified(ctx context.Context, mailboxIDs []string, 
 	if err != nil {
 		return page, err
 	}
+	return scanSyncPage(rows, page, limit)
+}
+
+// SyncAfterScoped reads both membership and messages from one published snapshot.
+func (store *Store) SyncAfterScoped(ctx context.Context, scope MailboxScope, configured []string, afterSeq int64, limit int) (SyncPage, error) {
+	page := SyncPage{Items: []Item{}, NextCursor: afterSeq}
+	if limit < 1 || limit > 200 || afterSeq < 0 {
+		return page, ErrInvalidQuery
+	}
+	tx, err := store.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return page, err
+	}
+	defer tx.Rollback(ctx)
+	owners, args, err := scope.OwnerRelation(ctx, tx)
+	if err != nil {
+		return page, err
+	}
+	// Removed static clients are absent from configured. A temporary outage or
+	// identity change must not let later rows advance past their indexed mail.
+	if len(configured) > 0 {
+		var gap bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM unnest($1::text[]) a(address)
+ WHERE NOT EXISTS(SELECT FROM mcms_managed_mailbox m WHERE m.address=a.address)
+ AND NOT EXISTS(SELECT FROM mcms_static_mailbox s WHERE s.address=a.address AND s.account_id<>'' AND s.mailbox_uid=($2::jsonb ->> a.address))
+ AND EXISTS(SELECT FROM mcms_inbox_message WHERE mailbox_id=a.address AND sync_seq>$3))`, configured, scope.StaticOwners, afterSeq).Scan(&gap)
+		if err != nil {
+			return page, err
+		}
+		if gap {
+			return page, errors.New("static mailbox temporarily unavailable")
+		}
+	}
+	args["after"], args["limit"] = afterSeq, limit+1
+	rows, err := tx.Query(ctx, `SELECT email_id,message_id,sync_seq,mailbox_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles
+ FROM mcms_inbox_message JOIN (`+owners+`) b ON b.address=mailbox_id WHERE sync_seq>@after ORDER BY sync_seq LIMIT @limit`, args)
+	if err != nil {
+		return page, err
+	}
+	return scanSyncPage(rows, page, limit)
+}
+
+func (store *Store) MessageSeq(ctx context.Context, box, uid, id string) (int64, error) {
+	tx, err := store.ownerSnapshot(ctx, []string{box}, map[string]string{box: uid})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var seq int64
+	err = tx.QueryRow(ctx, `SELECT sync_seq FROM mcms_inbox_message WHERE mailbox_id=$1 AND email_id=$2`, box, id).Scan(&seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return seq, err
+}
+
+func scanSyncPage(rows pgx.Rows, page SyncPage, limit int) (SyncPage, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var item Item

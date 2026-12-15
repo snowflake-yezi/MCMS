@@ -50,7 +50,7 @@ func TestSendAPI(t *testing.T) {
 		{"invalid recipient", "POST", send, `{"fromAddress":"Owner <OWNER@example.org>","subject":"ok","to":["bad"]}`, true, false, 400},
 		{"injected header", "POST", send, `{"subject":"ok\r\nBcc: other@example.org","to":["to@example.org"]}`, true, false, 400},
 		{"large send reader", "POST", send, `{"text":"` + strings.Repeat("a", 17<<10) + `","relayId":"admin-relay"}`, true, false, 403},
-		{"ordinary reader limit", "POST", "/api/v1/login", `{"username":"` + strings.Repeat("a", 17<<10) + `"}`, false, false, 400},
+		{"ordinary reader limit", "POST", "/api/v1/login", `{"username":"` + strings.Repeat("a", 17<<10) + `"}`, false, false, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))

@@ -21,6 +21,10 @@ func (api *API) draftScope(w http.ResponseWriter, r *http.Request, active sessio
 	if s.MailboxSessionCheck != nil {
 		ds.CredVersion = &s.MailboxSessionCheck.CredVersion
 	}
+	if r.Method == http.MethodDelete && id == "" {
+		ds.Directory = &s
+		return ds, true
+	}
 	var ids []string
 	var err error
 	// Include the old sender when updating a draft or replaying a create key.
@@ -77,7 +81,7 @@ func (api *API) serveDrafts(w http.ResponseWriter, r *http.Request, countOnly bo
 			key = r.URL.Query().Get("createKey")
 		}
 	default:
-		if !readLimitedJSON(w, r, &form, 512<<10) {
+		if !readLimitedJSON(w, r, &form, 16<<20) {
 			return
 		}
 		box = form.MailboxID

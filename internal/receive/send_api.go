@@ -126,6 +126,12 @@ func (items *boundedAddresses) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type sendPayload struct {
+	sendForm
+	DraftID       string `json:"draftId"`
+	DraftRevision int64  `json:"draftRevision"`
+}
+
 type sendForm struct {
 	ClientKey   string             `json:"clientKey"`
 	RetryOf     string             `json:"retryOf"`
@@ -303,11 +309,11 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 	defer api.sends.release(slot)
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(30 * time.Second))
-	var f sendForm
+	var f sendPayload
 	var hash string
 	var decoded bool
 	if open {
-		hash, decoded = readOpenJSON(w, r, &f, 16<<20)
+		hash, decoded = readOpenJSON(w, r, &f.sendForm, 16<<20)
 	} else {
 		decoded = readLimitedJSON(w, r, &f, 16<<20)
 	}
@@ -418,6 +424,10 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !open && f.DraftID != "" {
+		input.DraftID, input.DraftRevision = f.DraftID, f.DraftRevision
+		input.DraftOwner = api.principal(active)
+	}
 	m, err := api.Ops.SendMail(r.Context(), input)
 	id = m.ID
 	if !open {
@@ -426,8 +436,12 @@ func (api *API) sendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	code, body := sendResult(m, err)
 	audit.id = m.ID
-	if m.Status == "pending" {
-		audit.partial = err != nil
+	if m.Status == "pending" && err != nil && !errors.Is(err, integration.ErrIdempotencyInProgress) {
+		audit.partial = true
+		answer(w, code, body)
+		return
+	}
+	if m.Status == "pending" || errors.Is(err, integration.ErrIdempotencyInProgress) {
 		w.Header().Set("Retry-After", "2")
 		fail(w, 409, integration.ErrIdempotencyInProgress.Error())
 		return
@@ -483,6 +497,8 @@ func sendResponse(w http.ResponseWriter, m ops.SentMessage, err error) string {
 }
 func sendResult(m ops.SentMessage, err error) (int, any) {
 	switch {
+	case errors.Is(err, ops.ErrDraftConflict):
+		return 409, map[string]string{"code": "draft_conflict", "error": "草稿已在其他窗口更新或删除，请先刷新确认后再发送"}
 	case errors.Is(err, ops.ErrUnauthorizedSender):
 		return 403, map[string]string{"error": err.Error()}
 	case errors.Is(err, ops.ErrRetryConflict), errors.Is(err, ops.ErrDuplicateClientKey), errors.Is(err, ops.ErrIdempotencyMismatch):
