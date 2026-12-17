@@ -12,3 +12,10 @@ it.each([['snowye.fun', 'test'], ['test.snowye.fun', '@']])('copies records rela
   ])
   expect(formatZoneRecords([mx], [], 'fqdn', zone)).toBe('test.snowye.fun\tMX\t10 mx.snowye.fun.')
 })
+
+it('keeps the DKIM selector and only strips the selected zone from the host', () => {
+  const selector = 'v1-ed25519-20261128._domainkey'
+  const name = `${selector}.test.snowye.fun.`
+  expect(toRelativeHost(name, 'snowye.fun')).toEqual({ host: `${selector}.test`, external: false })
+  expect(toRelativeHost(name, 'test.snowye.fun')).toEqual({ host: selector, external: false })
+})

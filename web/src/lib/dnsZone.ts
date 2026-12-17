@@ -43,10 +43,6 @@ export function candidateZones(domain: string) {
   return labels.map((_, i) => labels.slice(i).join('.')).filter(zone => zone === root || zone.endsWith('.' + root))
 }
 
-export function needsZoneConfirmation(domain: string, mode: DNSHostMode) {
-  return mode === 'relative' && domain.split('.').filter(Boolean).length >= 3
-}
-
 export function toRelativeHost(recordName: string, zoneRoot: string): { host: string; external: boolean } {
   const fqdn = recordName.trim().toLowerCase().replace(/\.$/, '')
   const zone = zoneRoot.trim().toLowerCase().replace(/\.$/, '')

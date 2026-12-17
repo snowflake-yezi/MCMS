@@ -1,4 +1,4 @@
-import { candidateZones, needsZoneConfirmation, guessRootZone, toRelativeHost, parseMXValue, formatZoneRecords, type DNSHostMode } from '../lib/dnsZone'
+import { candidateZones, toRelativeHost, parseMXValue, formatZoneRecords, type DNSHostMode } from '../lib/dnsZone'
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { MailboxPicker } from '../components/ui/MailboxPicker'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -338,13 +338,17 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
   const dns = useDomainDNS(username, domain.id)
   const [rotateConfirm, setRotateConfirm] = useState(false)
   const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
-  const guessedZone = useMemo(() => guessRootZone(domain.name), [domain.name])
+  const candidates = useMemo(() => [...candidateZones(domain.name)].reverse(), [domain.name])
+  const guessedZone = candidates[0]
   const [zoneRoot, setZoneRoot] = useState(guessedZone)
-  const effectiveZone = zoneRoot.trim().toLowerCase().replace(/\.$/, '') || guessedZone
-  const candidates = candidateZones(domain.name)
-  const [confirmedZone, setConfirmedZone] = useState('')
-  const needsConfirmation = needsZoneConfirmation(domain.name, hostMode)
-  const copyBlocked = needsConfirmation && effectiveZone !== confirmedZone
+  const [customZone, setCustomZone] = useState<string | null>(null)
+  const [hintExpanded, setHintExpanded] = useState(false)
+  const effectiveZone = customZone?.trim().toLowerCase().replace(/\.$/, '') || zoneRoot
+
+  function selectZone(zone: string) {
+    setZoneRoot(zone)
+    setCustomZone(null)
+  }
 
   const check = useMutation({
     mutationFn: () => api<DNSView>(`${domainPath(domain.id)}/dns/check`, 'POST', {}),
@@ -380,15 +384,16 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
 
   const records = dns.data?.records ?? []
   const checks = dns.data?.checks ?? []
+  const matchesRecord = (c: DNSRecord, r: DNSRecord) => c.type === r.type && c.name === r.name && c.value === r.value
+  const allVerified = records.length > 0 && records.every(r => checks.some(c => matchesRecord(c, r) && c.status === 'ok'))
 
   const inside = records.filter(r => !toRelativeHost(r.name, effectiveZone).external)
   const outside = records.filter(r => toRelativeHost(r.name, effectiveZone).external)
 
   async function copyAll() {
-    if (copyBlocked) return
     const text = formatZoneRecords(inside, outside, hostMode, effectiveZone)
     const ok = await copyToClipboard(text)
-    if (ok) toast.success(hostMode === 'relative' ? '已复制主机记录格式（适配阿里云/腾讯云/CF）' : '已复制完整 FQDN 记录')
+    if (ok) toast.success(hostMode === 'relative' ? `已复制主机记录（按 ${effectiveZone} 解析页生成）` : '已复制完整 FQDN 记录')
     else toast.error('复制失败')
   }
 
@@ -432,7 +437,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
             </button>
           </div>
           {records.length > 0 && (
-            <Button variant="outline" size="xs" disabled={copyBlocked} onClick={() => void copyAll()}>
+            <Button variant="outline" size="xs" onClick={() => void copyAll()}>
               <Copy className="h-3.5 w-3.5" />
               复制全部
             </Button>
@@ -451,30 +456,68 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
 
       {/* DNS Provider Hint Bar */}
       {records.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2.5 text-[11.5px] text-indigo-900 dark:border-indigo-400/20 dark:bg-indigo-500/[0.1] dark:text-indigo-200">
-          {hostMode === 'relative' && <p className="leading-relaxed">
-            已按根域 <code className="rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono font-semibold">{effectiveZone}</code> 自动去除末尾后缀，直接点击复制粘贴到阿里云 / 腾讯云 / Cloudflare 的「主机记录」即可（避免重复拼接域名）。
-          </p>}
-          {needsConfirmation && <label><input type="checkbox" checked={!copyBlocked} onChange={e => setConfirmedZone(e.target.checked ? effectiveZone : '')} /> 已确认 DNS 控制台托管根域为 {effectiveZone}</label>}
-          <label>权威 DNS 区域 <input value={zoneRoot} onChange={e => setZoneRoot(e.target.value)} className="rounded border px-2 py-1" /></label>
-          {candidates.length > 1 && (
-            <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
-              <span className="opacity-75">托管根域：</span>
-              {candidates.map((z) => (
+        <div className="rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2.5 text-xs text-indigo-900 dark:border-indigo-400/20 dark:bg-indigo-500/[0.1] dark:text-indigo-200">
+          {hostMode === 'fqdn' ? (
+            <p>当前显示完整域名（含根域后缀），适用于要求填写完整 FQDN 的 DNS 服务商。</p>
+          ) : (
+            <div className="flex items-start justify-between gap-3">
+              {allVerified && !hintExpanded ? (
+                <p className="truncate" title={effectiveZone}>按 {effectiveZone} 生成主机记录 · 全部记录已生效</p>
+              ) : (
+                <div className="min-w-0 space-y-2">
+                  <div role="group" aria-label="解析页" className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">你在服务商打开的解析页：</span>
+                    {candidates.map(zone => (
+                      <button
+                        key={zone}
+                        type="button"
+                        aria-pressed={customZone === null && zoneRoot === zone}
+                        onClick={() => selectZone(zone)}
+                        className="cursor-pointer rounded-md border border-indigo-500/25 bg-white/70 px-2 py-1 font-mono text-[11.5px] font-medium break-all text-indigo-700 transition-colors hover:border-indigo-500 aria-pressed:border-indigo-600 aria-pressed:bg-indigo-600 aria-pressed:text-white dark:bg-white/[0.06] dark:text-indigo-200 dark:aria-pressed:border-indigo-500 dark:aria-pressed:bg-indigo-500 dark:aria-pressed:text-white"
+                      >
+                        {zone}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      aria-expanded={customZone !== null}
+                      onClick={() => setCustomZone(customZone === null ? '' : null)}
+                      className="cursor-pointer rounded-md px-2 py-1 hover:bg-indigo-500/10 aria-expanded:bg-indigo-500/15"
+                    >
+                      其他
+                    </button>
+                    {customZone !== null && (
+                      <div className="flex min-w-0 items-center gap-2">
+                        <input
+                          autoFocus
+                          aria-label="自定义解析页"
+                          placeholder={zoneRoot}
+                          spellCheck={false}
+                          value={customZone}
+                          onChange={e => setCustomZone(e.target.value)}
+                          className="h-7 w-44 min-w-0 rounded-md border border-indigo-200 bg-white px-2 font-mono text-zinc-950 placeholder:text-zinc-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-white/15 dark:bg-zinc-900 dark:text-white dark:placeholder:text-zinc-500 dark:focus:border-indigo-400"
+                        />
+                        <button type="button" onClick={() => selectZone(guessedZone)} className="shrink-0 cursor-pointer hover:underline">
+                          重置
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed wrap-anywhere text-indigo-800 dark:text-indigo-200">
+                    服务商保存时会自动补回末尾的 .{effectiveZone}，复制时只填前面的粗体部分即可。
+                  </p>
+                </div>
+              )}
+              {allVerified && (
                 <button
-                  key={z}
                   type="button"
-                  onClick={() => setZoneRoot(z)}
-                  className={cn(
-                    'rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors cursor-pointer',
-                    effectiveZone === z
-                      ? 'border-indigo-500/60 bg-indigo-600 text-white dark:bg-indigo-500'
-                      : 'border-indigo-500/25 bg-white/70 text-indigo-700 hover:bg-white dark:bg-white/[0.06] dark:text-indigo-200',
-                  )}
+                  aria-expanded={hintExpanded}
+                  onClick={() => setHintExpanded(expanded => !expanded)}
+                  className="shrink-0 cursor-pointer font-medium text-indigo-700 hover:underline dark:text-indigo-300"
                 >
-                  {z}
+                  {hintExpanded ? '收起' : '切换解析页'}
                 </button>
-              ))}
+              )}
             </div>
           )}
         </div>
@@ -504,7 +547,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
               <tr>
                 <th className="w-20 px-3.5 py-2.5">用途</th>
                 <th className="w-16 px-3 py-2.5">类型</th>
-                <th className="w-60 px-3 py-2.5">
+                <th className="w-72 min-w-[260px] px-3 py-2.5">
                   {hostMode === 'relative' ? '主机记录 (RR)' : '完整主机名 (FQDN)'}
                 </th>
                 <th className="px-3 py-2.5">推荐记录值 (Value)</th>
@@ -514,9 +557,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
             <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.06]">
               {[...inside, ...outside].map((row) => {
                 const purpose = recordPurpose(row)
-                const result = checks.find(
-                  (c) => c.type === row.type && c.name === row.name && c.value === row.value,
-                )
+                const result = checks.find(c => matchesRecord(c, row))
                 const actual = Array.isArray(result?.actual)
                   ? result.actual.join('；')
                   : result?.actual
@@ -525,6 +566,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
                 const rel = toRelativeHost(row.name, effectiveZone)
                 const shared = rel.external && (row.type === 'A' || row.type === 'AAAA')
                 const displayHost = hostMode === 'relative' ? rel.host : row.name
+                const showSuffix = hostMode === 'relative' && !rel.external
                 const mx = hostMode === 'relative' && row.type === 'MX' ? parseMXValue(row.value) : null
                 const copyValue = mx ? mx.target : row.value
 
@@ -541,21 +583,27 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
                       {row.type}
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex items-start gap-1">
-                        <code className="break-all rounded bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[11.5px] font-semibold text-zinc-950 dark:bg-white/[0.06] dark:text-zinc-100">
-                          {displayHost}
+                      <div className="flex items-start gap-1.5">
+                        <code className="min-w-0 rounded-md border border-zinc-200/80 bg-zinc-50 px-2 py-1 font-mono text-[11.5px] leading-relaxed break-all dark:border-white/10 dark:bg-white/[0.04]">
+                          <span className="font-semibold text-zinc-950 dark:text-white">{displayHost}</span>
+                          {showSuffix && (
+                            <span className={cn('font-normal text-zinc-400 select-none dark:text-zinc-500', displayHost === '@' && 'ml-1.5')}>
+                              {displayHost === '@' ? `(${effectiveZone})` : `.${effectiveZone}`}
+                            </span>
+                          )}
                         </code>
                         <CopyButton
+                          key={displayHost}
                           value={displayHost}
-                          disabledReason={copyBlocked ? '请先确认上方托管根域' : undefined}
-                          toastLabel={hostMode === 'relative' ? '主机记录' : '完整主机名'}
+                          label={`复制${showSuffix ? '主机记录' : '完整主机名'} ${displayHost}`}
+                          toastLabel={showSuffix ? `主机记录（填在 ${effectiveZone} 下）` : '完整主机名'}
                           iconOnly
-                          className="h-5 w-5 shrink-0"
+                          className="mt-0.5 h-6 w-6 shrink-0"
                         />
                       </div>
-                      {hostMode === 'relative' && (
+                      {hostMode === 'relative' && rel.external && (
                         <p className="mt-1 break-all font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
-                          {rel.external ? `外部域名：${row.name}` : `生效域名：${row.name}`}
+                          外部域名：{row.name}
                         </p>
                       )}
                     </td>
@@ -566,6 +614,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
                         </code>
                         <CopyButton
                           value={copyValue}
+                          label={mx ? '复制 MX 记录值' : '复制记录值'}
                           toastLabel={mx ? 'MX 记录值' : '记录值'}
                           iconOnly
                           className="mt-0.5 h-6 w-6 shrink-0"
@@ -1139,7 +1188,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
               </div>
 
               <CardContent>
-                {tab === 'dns' && <DomainDNSTab openTLS={() => setIngressTab('tls')} superAdmin={superAdmin} key={active.id} domain={active} username={username} />}
+                {tab === 'dns' && <DomainDNSTab key={`${active.id}:${active.name}`} openTLS={() => setIngressTab('tls')} superAdmin={superAdmin} domain={active} username={username} />}
                 {tab === 'mailboxes' && <DomainMailboxesTab key={active.id} domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab

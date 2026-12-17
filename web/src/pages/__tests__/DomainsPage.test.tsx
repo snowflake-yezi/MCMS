@@ -4,6 +4,108 @@ import { expect, it } from 'vitest'
 import { mockApi, renderConsole } from '../../test/renderConsole'
 import { DomainsPage } from '../DomainsPage'
 
+const mx = { name: 'test.snowye.fun', type: 'MX', value: '10 mx.snowye.fun.' }
+const dkim = { name: `v1-ed25519-20261128._domainkey.${mx.name}`, type: 'TXT', value: 'v=DKIM1; p=abc' }
+const verified = [mx, dkim].map(record => ({ ...record, status: 'ok' }))
+
+function renderDNS(checks: typeof verified = []) {
+  const user = userEvent.setup()
+  const domains = [{ id: 'first', name: mx.name, enabled: true }, { id: 'second', name: 'mail.example.org', enabled: true }]
+  mockApi(url => {
+    if (url.pathname.endsWith('/domains')) return { domains }
+    if (url.pathname.endsWith('/second/dns')) return { records: [{ ...mx, name: domains[1].name }], checks: [] }
+    if (url.pathname.endsWith('/dns')) return { records: [mx, dkim], checks }
+    return {}
+  })
+  renderConsole(<DomainsPage username="scoped" superAdmin={false} />, '/domains?selected=first')
+  return user
+}
+
+it('offers root-first DNS pages and shows the custom page field only on demand', async () => {
+  const user = renderDNS()
+  const zones = within(await screen.findByRole('group', { name: '解析页' }))
+  expect(zones.getAllByRole('button').map(button => button.textContent)).toEqual(['snowye.fun', mx.name, '其他'])
+  expect(zones.getByRole('button', { pressed: true })).toHaveTextContent(/^snowye\.fun$/)
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  expect(screen.queryByRole('textbox')).toBeNull()
+  await user.click(zones.getByRole('button', { name: '其他' }))
+  const input = zones.getByRole('textbox', { name: '自定义解析页' })
+  expect(input).toHaveFocus()
+  await user.type(input, 'TEST.SNOWYE.FUN.')
+  expect(screen.getByText(/服务商保存时/)).toHaveTextContent('末尾的 .test.snowye.fun，')
+  await user.click(zones.getByRole('button', { name: '重置' }))
+  expect(input).not.toBeInTheDocument()
+  expect(zones.getByRole('button', { name: 'snowye.fun', pressed: true })).toBeVisible()
+})
+
+it('previews joined host names but copies only the bold host for each DNS page', async () => {
+  const user = renderDNS()
+  const row = within(await screen.findByRole('row', { name: /mx\.snowye\.fun/ }))
+  const host = within(row.getByRole('cell', { name: /test\s*\.snowye\.fun/ }))
+  await user.click(row.getByRole('button', { name: '复制 MX 记录值' }))
+  expect(await navigator.clipboard.readText()).toBe('mx.snowye.fun')
+  expect(host.getByText('test')).toHaveClass('font-semibold')
+  expect(host.getByText('.snowye.fun')).toHaveClass('select-none', 'text-zinc-400')
+  expect(host.getByRole('code').textContent).toBe(mx.name)
+  expect(screen.queryByText(/生效域名：/)).toBeNull()
+  await user.click(host.getByRole('button'))
+  expect(await navigator.clipboard.readText()).toBe('test')
+  expect(screen.getByText('已复制主机记录（填在 snowye.fun 下）')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '复制全部' }))
+  expect((await navigator.clipboard.readText()).split('\n')[1]).toBe('test\tMX\tmx.snowye.fun\t优先级 10')
+  expect(screen.getByText('已复制主机记录（按 snowye.fun 解析页生成）')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: mx.name }))
+  expect(host.getByText('@')).toHaveClass('font-semibold')
+  expect(host.getByText(`(${mx.name})`)).toHaveClass('select-none')
+  await user.click(host.getByRole('button'))
+  expect(await navigator.clipboard.readText()).toBe('@')
+})
+
+it('hides DNS page controls and copies the full host in FQDN mode', async () => {
+  const user = renderDNS()
+  await user.click(await screen.findByRole('button', { name: '其他' }))
+  await user.click(screen.getByRole('button', { name: '完整域名 (FQDN)' }))
+  expect(screen.queryByRole('group', { name: '解析页' })).toBeNull()
+  expect(screen.queryByRole('textbox')).toBeNull()
+  expect(screen.getByText(/当前显示完整域名/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: `复制完整主机名 ${mx.name}` }))
+  expect(await navigator.clipboard.readText()).toBe(mx.name)
+})
+
+it('collapses verified DNS hints until the user switches pages and can collapse again', async () => {
+  const user = renderDNS(verified)
+  expect(await screen.findByText('按 snowye.fun 生成主机记录 · 全部记录已生效')).toBeVisible()
+  expect(screen.queryByRole('group', { name: '解析页' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '切换解析页', expanded: false }))
+  await user.click(screen.getByRole('button', { name: mx.name }))
+  await user.click(screen.getByRole('button', { name: '收起', expanded: true }))
+  expect(screen.getByText(`按 ${mx.name} 生成主机记录 · 全部记录已生效`)).toBeVisible()
+})
+
+it.each([
+  { reason: 'missing', checks: [verified[0]] },
+  { reason: 'stale', checks: [verified[0], { ...verified[1], value: 'old key' }] },
+  { reason: 'failed', checks: [verified[0], { ...verified[1], status: 'error' }] },
+])('keeps the DNS hint expanded for a $reason check', async ({ checks }) => {
+  renderDNS(checks)
+  expect(await screen.findByText('你在服务商打开的解析页：')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '切换解析页' })).toBeNull()
+})
+
+it('resets the selected DNS page, custom input and hint expansion when changing domains', async () => {
+  const user = renderDNS(verified)
+  await user.click(await screen.findByRole('button', { name: '切换解析页' }))
+  await user.click(screen.getByRole('button', { name: mx.name }))
+  await user.click(screen.getByRole('button', { name: '其他' }))
+  await user.type(screen.getByRole('textbox'), 'other.test')
+  await user.click(screen.getByRole('button', { name: /mail\.example\.org.*邮箱/ }))
+  expect(await screen.findByRole('button', { name: 'example.org', pressed: true })).toBeVisible()
+  expect(screen.queryByRole('textbox')).toBeNull()
+  expect(screen.getByRole('button', { name: '复制主机记录 mail' })).toBeEnabled()
+  await user.click(screen.getByRole('button', { name: /test\.snowye\.fun.*邮箱/ }))
+  expect(await screen.findByText('按 snowye.fun 生成主机记录 · 全部记录已生效')).toBeVisible()
+})
+
 it('refreshes detection, then applies a manual shared entry to the DNS table', async () => {
   const base = '/api/v1/admin/ingress'
   const settings = { updatedAt: '2025-03-01T12:00:00Z', mxHost: '', envMxHost: 'mx.other.test', effectiveMxHost: 'mx.other.test', ipMode: 'auto',

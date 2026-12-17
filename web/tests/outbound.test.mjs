@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { api, ApiError } from '../src/api/client.ts'
 import { localDayBound, hasRemoteImages, replyAllFields, createDraftSubmission, composeBody, replyFields, retryRecipients } from '../src/lib/mailDraft.ts'
-import { candidateZones, needsZoneConfirmation, formatZoneRecords, guessRootZone, toRelativeHost } from '../src/lib/dnsZone.ts'
+import { candidateZones, formatZoneRecords, guessRootZone, toRelativeHost } from '../src/lib/dnsZone.ts'
 
 test('only failed destinations populate retry fields, including a Bcc-only retry', () => {
   const message = {
@@ -51,17 +51,17 @@ test('bulk copy respects zone boundaries in both display modes', () => {
   }
 })
 
-test('relative bulk copy confirms the selected zone for delegated subdomains', () => {
+test('candidate zones run from the delegated subdomain to the root zone', () => {
+  assert.deepEqual(candidateZones('example.org'), ['example.org'])
+  assert.deepEqual(candidateZones('mail.example.org'), ['mail.example.org', 'example.org'])
   for (const suffix of ['co.za', 'org.hk', 'com.mx', 'net.au', 'edu.tw', 'com.my']) {
     const domain = `a.mail.example.${suffix}`
     assert.deepEqual(candidateZones(domain), [domain, `mail.example.${suffix}`, `example.${suffix}`])
-    assert.equal(needsZoneConfirmation(domain, 'relative'), true)
-    assert.equal(needsZoneConfirmation(domain, 'fqdn'), false)
   }
-  assert.equal(needsZoneConfirmation('example.org', 'relative'), false)
 })
 
-test('DNS row gates the relative host copy but leaves the MX target copy enabled', async () => {
+test('DNS allows immediate relative host, MX target and bulk copy under example.org', async () => {
+  const { JSDOM } = await import('jsdom')
   const { createServer } = await import('vite')
   const { createElement: h } = await import('react')
   const { renderToStaticMarkup } = await import('react-dom/server')
@@ -74,16 +74,19 @@ test('DNS row gates the relative host copy but leaves the MX target copy enabled
     const { DomainsPage } = await server.ssrLoadModule('/src/pages/DomainsPage.tsx')
     const { ToastProvider } = await server.ssrLoadModule('/src/components/ui/Toast.tsx')
     const client = new QueryClient()
-    for (const [name, blocked] of [['mail.example.org', true], ['example.org', false]]) {
+    for (const [name, host] of [['mail.example.org', 'mail'], ['example.org', '@']]) {
       client.setQueryData(['domains', 'tester', 'list'], { domains: [{ id: 'd', name, enabled: true }] })
       client.setQueryData(['domains', 'tester', 'd', 'dns'], { records: [{ name, type: 'MX', value: '10 mx.example.org.' }] })
       const html = renderToStaticMarkup(h(QueryClientProvider, { client }, h(MemoryRouter, null, h(ToastProvider, null, h(DomainsPage, { username: 'tester' })))))
-      const row = html.match(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*?mx\.example\.org(?:(?!<\/tr>)[\s\S])*?<\/tr>/)?.[0]
-      assert.ok(row)
-      const [host, target] = row.match(/<button\b[^>]*>/g)
-      assert.equal(host.includes('disabled=""'), blocked)
-      assert.equal(host.includes('title="请先确认上方托管根域"'), blocked)
-      assert.ok(target && !target.includes('disabled=""'))
+      const page = JSDOM.fragment(html)
+      assert.equal(page.querySelector('input[type="checkbox"]'), null)
+      assert.equal(page.querySelector('button[aria-pressed="true"]').textContent, 'example.org')
+      const row = page.querySelector('tbody tr')
+      assert.equal(row.querySelector('code span').textContent, host)
+      assert.equal(row.querySelector(`button[aria-label="复制主机记录 ${host}"]`).disabled, false)
+      assert.equal(row.querySelector('button[aria-label="复制 MX 记录值"]').disabled, false)
+      assert.equal(row.cells[3].querySelector('code').textContent, 'mx.example.org')
+      assert.equal([...page.querySelectorAll('button')].find(button => button.textContent === '复制全部').disabled, false)
     }
     client.clear()
   } finally { await server.close() }
