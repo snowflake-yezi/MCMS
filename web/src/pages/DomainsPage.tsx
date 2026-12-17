@@ -1,10 +1,11 @@
 import { candidateZones, toRelativeHost, parseMXValue, formatZoneRecords, type DNSHostMode } from '../lib/dnsZone'
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { MailboxPicker } from '../components/ui/MailboxPicker'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -45,6 +46,8 @@ import { PageHeader } from '../components/ui/PageHeader'
 import { useToast } from '../components/ui/Toast'
 import { cn } from '../lib/cn'
 import { copyToClipboard, formatFullDateTime } from '../lib/format'
+
+const DomainDnsGuideDrawer = lazy(() => import('../components/DomainDnsGuideDrawer'))
 
 type DomainTab = 'dns' | 'mailboxes' | 'settings'
 function recordPurpose(record: DNSRecord): { label: string; variant: 'info' | 'violet' | 'success' | 'neutral' } {
@@ -330,29 +333,12 @@ function DomainRegistrationModal({
   )
 }
 
-function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () => void; domain: Domain; username: string; superAdmin: boolean }) {
+function useCheckDNS(username: string) {
   const client = useQueryClient()
   const toast = useToast()
-  const ingress = useIngressSettings(username).data
-  const tls = useIngressTLS(username, ingress?.effectiveMxHost, !!ingress)
-  const dns = useDomainDNS(username, domain.id)
-  const [rotateConfirm, setRotateConfirm] = useState(false)
-  const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
-  const candidates = useMemo(() => [...candidateZones(domain.name)].reverse(), [domain.name])
-  const guessedZone = candidates[0]
-  const [zoneRoot, setZoneRoot] = useState(guessedZone)
-  const [customZone, setCustomZone] = useState<string | null>(null)
-  const [hintExpanded, setHintExpanded] = useState(false)
-  const effectiveZone = customZone?.trim().toLowerCase().replace(/\.$/, '') || zoneRoot
-
-  function selectZone(zone: string) {
-    setZoneRoot(zone)
-    setCustomZone(null)
-  }
-
-  const check = useMutation({
-    mutationFn: () => api<DNSView>(`${domainPath(domain.id)}/dns/check`, 'POST', {}),
-    onSuccess: (data) => {
+  return useMutation({
+    mutationFn: (domain: Domain) => api<DNSView>(`${domainPath(domain.id)}/dns/check`, 'POST', {}),
+    onSuccess: (data, domain) => {
       client.setQueryData(['domains', username, domain.id, 'dns'], data)
       void client.invalidateQueries({ queryKey: ['domains', username, 'list'] })
       void client.invalidateQueries({ queryKey: ['overview', username] })
@@ -365,6 +351,40 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
     },
     onError: (err) => toast.error('DNS 检查失败', err instanceof Error ? err.message : '请稍后重试'),
   })
+}
+
+function DomainDNSTab({ domain, username, superAdmin, openTLS, openGuide, dns, check }: {
+  domain: Domain
+  username: string
+  superAdmin: boolean
+  openTLS: () => void
+  openGuide: (zone: string) => void
+  dns: ReturnType<typeof useDomainDNS>
+  check: ReturnType<typeof useCheckDNS>
+}) {
+  const client = useQueryClient()
+  const toast = useToast()
+  const ingress = useIngressSettings(username).data
+  const tls = useIngressTLS(username, ingress?.effectiveMxHost, !!ingress)
+  const checking = check.isPending && check.variables.id === domain.id
+  const [rotateConfirm, setRotateConfirm] = useState(false)
+  const [hostMode, setHostMode] = useState<DNSHostMode>('relative')
+  const candidates = useMemo(() => [...candidateZones(domain.name)].reverse(), [domain.name])
+  const guessedZone = candidates[0]
+  const [zoneRoot, setZoneRoot] = useState(guessedZone)
+  const [customZone, setCustomZone] = useState<string | null>(null)
+  const [hintExpanded, setHintExpanded] = useState(false)
+  const effectiveZone = customZone?.trim().toLowerCase().replace(/\.$/, '') || zoneRoot
+  const guideLink = (
+    <button type="button" onClick={() => openGuide(effectiveZone)} className="shrink-0 cursor-pointer font-medium whitespace-nowrap text-indigo-700 hover:underline dark:text-indigo-300">
+      新手教程
+    </button>
+  )
+
+  function selectZone(zone: string) {
+    setZoneRoot(zone)
+    setCustomZone(null)
+  }
 
   const rotate = useMutation({
     mutationFn: () => api(`${domainPath(domain.id)}/dkim/rotate`, 'POST', {}),
@@ -444,12 +464,12 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
           )}
           <Button
             size="xs"
-            loading={check.isPending}
+            loading={checking}
             disabled={rotate.isPending}
-            onClick={() => check.mutate()}
+            onClick={() => check.mutate(domain)}
           >
             <ShieldCheck className="h-3.5 w-3.5" />
-            {check.isPending ? '正在查询 DoH…' : '检查公网 DNS'}
+            {checking ? '正在查询 DoH…' : '检查公网 DNS'}
           </Button>
         </div>
       </div>
@@ -458,7 +478,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
       {records.length > 0 && (
         <div className="rounded-xl border border-indigo-500/20 bg-indigo-500/[0.06] px-3.5 py-2.5 text-xs text-indigo-900 dark:border-indigo-400/20 dark:bg-indigo-500/[0.1] dark:text-indigo-200">
           {hostMode === 'fqdn' ? (
-            <p>当前显示完整域名（含根域后缀），适用于要求填写完整 FQDN 的 DNS 服务商。</p>
+            <p>当前显示完整域名（含根域后缀），适用于要求填写完整 FQDN 的 DNS 服务商。 {guideLink}</p>
           ) : (
             <div className="flex items-start justify-between gap-3">
               {allVerified && !hintExpanded ? (
@@ -504,7 +524,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
                     )}
                   </div>
                   <p className="text-[11.5px] leading-relaxed wrap-anywhere text-indigo-800 dark:text-indigo-200">
-                    服务商保存时会自动补回末尾的 .{effectiveZone}，复制时只填前面的粗体部分即可。
+                    服务商保存时会自动补回末尾的 .{effectiveZone}，复制时只填前面的粗体部分即可。 {guideLink}
                   </p>
                 </div>
               )}
@@ -518,6 +538,7 @@ function DomainDNSTab({ domain, username, superAdmin, openTLS }: { openTLS: () =
                   {hintExpanded ? '收起' : '切换解析页'}
                 </button>
               )}
+              {allVerified && !hintExpanded && guideLink}
             </div>
           )}
         </div>
@@ -947,6 +968,15 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
   })
   const selectedId = searchParams.get('selected') || ''
   const active = list.find((d) => d.id === selectedId) || list[0]
+  const [guide, setGuide] = useState<{ initialZone?: string } | null>(null)
+  const guideOpen = guide !== null
+  const dns = useDomainDNS(username, tab === 'dns' || guideOpen ? active?.id ?? '' : '')
+  const check = useCheckDNS(username)
+
+  function connectDomain() {
+    setPrefillDomain('')
+    setConnectOpen(true)
+  }
 
   const filteredList = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -984,43 +1014,41 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
           </Badge>
         }
         description="1 步接入托管域名，统一检查 MX / SPF / DKIM / DMARC 生效状态与泛收件路由。"
-        actions={superAdmin &&
+        actions={
           <>
-            {active && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={(active.mailboxCount ?? 0) > 0}
-                title={(active.mailboxCount ?? 0) > 0 ? '请先删除该域名下的全部邮箱后再删除域名' : '删除此空域名'}
-                onClick={() => setDeleteTarget(active)}
-              >
-                删除域名
-              </Button>
+            <Button variant="outline" size="sm" onClick={() => setGuide({})}>
+              <BookOpen className="h-3.5 w-3.5" />新手教程
+            </Button>
+            {superAdmin && (
+              <>
+                {active && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={(active.mailboxCount ?? 0) > 0}
+                    title={(active.mailboxCount ?? 0) > 0 ? '请先删除该域名下的全部邮箱后再删除域名' : '删除此空域名'}
+                    onClick={() => setDeleteTarget(active)}
+                  >
+                    删除域名
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => setIngressTab('ingress')}>
+                  <Settings className="h-3.5 w-3.5" />MX 与证书配置
+                  {(tlsStatus === 'mismatch' || tlsStatus === 'expired' || tlsStatus === 'untrusted') && (
+                    <span aria-hidden className={cn('h-2 w-2 rounded-full', tlsStatus === 'mismatch' ? 'bg-amber-500' : 'bg-rose-500')} />
+                  )}
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
+                  <Search className="h-3.5 w-3.5" />查域名注册
+                </Button>
+                <Button variant="outline" size="sm" loading={reconcile.isPending} onClick={() => reconcile.mutate()}>
+                  <RefreshCw className="h-3.5 w-3.5" />同步内核
+                </Button>
+                <Button size="sm" onClick={connectDomain}>
+                  <Plus className="h-3.5 w-3.5" />接入域名
+                </Button>
+              </>
             )}
-            <Button variant="outline" size="sm" onClick={() => setIngressTab('ingress')}><Settings className="h-3.5 w-3.5" />MX 与证书配置{(tlsStatus === 'mismatch' || tlsStatus === 'expired' || tlsStatus === 'untrusted') && <span aria-hidden className={cn('h-2 w-2 rounded-full', tlsStatus === 'mismatch' ? 'bg-amber-500' : 'bg-rose-500')} />}</Button>
-            <Button variant="outline" size="sm" onClick={() => setRegModalOpen(true)}>
-              <Search className="h-3.5 w-3.5" />
-              查域名注册
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              loading={reconcile.isPending}
-              onClick={() => reconcile.mutate()}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              同步内核
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => {
-                setPrefillDomain('')
-                setConnectOpen(true)
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              接入域名
-            </Button>
           </>
         }
       />
@@ -1047,12 +1075,16 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
           <EmptyState
             icon={<Globe className="h-5 w-5" />}
             title="尚未接入任何邮件域名"
-            description="点击下方按钮输入你持有的域名，系统将自动生成 DKIM 密钥并给出完整的 DNS 配置指引。"
-            action={superAdmin &&
-              <Button size="sm" onClick={() => setConnectOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                接入第一个域名
-              </Button>
+            description={superAdmin ? '点击下方按钮输入你持有的域名，系统将自动生成 DKIM 密钥并给出完整的 DNS 配置指引。' : '请联系超级管理员接入域名。你可以先了解如何配置 DNS。'}
+            action={
+              <div className="flex flex-wrap justify-center gap-2">
+                {superAdmin && (
+                  <Button size="sm" onClick={connectDomain}>
+                    <Plus className="h-3.5 w-3.5" />接入第一个域名
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" onClick={() => setGuide({})}>看新手教程</Button>
+              </div>
             }
           />
         </Card>
@@ -1188,7 +1220,18 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
               </div>
 
               <CardContent>
-                {tab === 'dns' && <DomainDNSTab key={`${active.id}:${active.name}`} openTLS={() => setIngressTab('tls')} superAdmin={superAdmin} domain={active} username={username} />}
+                {tab === 'dns' && (
+                  <DomainDNSTab
+                    key={`${active.id}:${active.name}`}
+                    openTLS={() => setIngressTab('tls')}
+                    openGuide={initialZone => setGuide({ initialZone })}
+                    superAdmin={superAdmin}
+                    domain={active}
+                    username={username}
+                    dns={dns}
+                    check={check}
+                  />
+                )}
                 {tab === 'mailboxes' && <DomainMailboxesTab key={active.id} domain={active} username={username} />}
                 {tab === 'settings' && (
                   <DomainSettingsTab
@@ -1205,6 +1248,29 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
 
       <ConfirmDialog open={!!deleteTarget && superAdmin} title="删除域名" description={`确认删除空域名 ${deleteTarget?.name ?? ''}？`} onClose={() => setDeleteTarget(null)} onConfirm={() => deleteTarget && removeDomain.mutate(deleteTarget.id)} danger loading={removeDomain.isPending} />
       {/* Modals */}
+      {guideOpen && (
+        <Suspense fallback={null}>
+          <DomainDnsGuideDrawer
+            open={guideOpen}
+            onClose={() => setGuide(null)}
+            domainName={active?.name}
+            initialZone={guide.initialZone}
+            records={dns.data?.records}
+            checks={dns.data?.checks}
+            domainHealth={active?.health}
+            mxHost={ingress?.effectiveMxHost}
+            mxAddresses={ingress?.effectiveAddresses}
+            tlsStatus={tls.isError ? 'error' : tlsStatus}
+            superAdmin={superAdmin}
+            onOpenIngress={setIngressTab}
+            onConnectDomain={connectDomain}
+            onCheckDns={active && !check.isPending ? () => {
+              setTab('dns')
+              check.mutate(active)
+            } : undefined}
+          />
+        </Suspense>
+      )}
       {ingressTab && <IngressModal initialTab={ingressTab} readOnly={!superAdmin} username={username} onClose={() => setIngressTab(null)} />}
       <ConnectDomainModal
         key={`${connectOpen}-${prefillDomain}`}

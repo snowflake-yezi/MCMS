@@ -8,7 +8,7 @@ const mx = { name: 'test.snowye.fun', type: 'MX', value: '10 mx.snowye.fun.' }
 const dkim = { name: `v1-ed25519-20261128._domainkey.${mx.name}`, type: 'TXT', value: 'v=DKIM1; p=abc' }
 const verified = [mx, dkim].map(record => ({ ...record, status: 'ok' }))
 
-function renderDNS(checks: typeof verified = []) {
+function renderDNS(checks: typeof verified = [], superAdmin = false) {
   const user = userEvent.setup()
   const domains = [{ id: 'first', name: mx.name, enabled: true }, { id: 'second', name: 'mail.example.org', enabled: true }]
   mockApi(url => {
@@ -17,9 +17,76 @@ function renderDNS(checks: typeof verified = []) {
     if (url.pathname.endsWith('/dns')) return { records: [mx, dkim], checks }
     return {}
   })
-  renderConsole(<DomainsPage username="scoped" superAdmin={false} />, '/domains?selected=first')
+  renderConsole(<DomainsPage username="scoped" superAdmin={superAdmin} />, '/domains?selected=first')
   return user
 }
+
+const guideTitle = '域名与 DNS 新手教程'
+
+it.each([true, false])('opens the active domain guide from the header and closes with Escape (superAdmin=%s)', async superAdmin => {
+  const user = renderDNS([], superAdmin)
+  await screen.findByRole('group', { name: '解析页' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  for (const name of ['删除域名', 'MX 与证书配置', '查域名注册', '同步内核', '接入域名']) {
+    expect(Boolean(screen.queryByRole('button', { name }))).toBe(superAdmin)
+  }
+  const [header] = screen.getAllByRole('button', { name: '新手教程' })
+  await user.click(header)
+  const drawer = await screen.findByRole('dialog', { name: guideTitle })
+  expect(within(drawer).getByText(`示例已自动代入：${mx.name}`)).toBeVisible()
+  await user.keyboard('{Escape}')
+  expect(drawer).not.toBeInTheDocument()
+})
+
+it.each([true, false])('opens the example guide from the empty state (superAdmin=%s)', async superAdmin => {
+  const user = userEvent.setup()
+  mockApi(url => url.pathname.endsWith('/domains') ? { domains: [] } : {})
+  renderConsole(<DomainsPage username="new" superAdmin={superAdmin} />)
+  await user.click(await screen.findByRole('button', { name: '看新手教程' }))
+  const drawer = within(await screen.findByRole('dialog', { name: guideTitle }))
+  expect(drawer.getByText(/当前为演示示例/)).toBeVisible()
+  expect(drawer.getByRole('button', { name: 'mail.example.com' })).toBeVisible()
+  expect(Boolean(screen.queryByRole('button', { name: '接入第一个域名' }))).toBe(superAdmin)
+  if (superAdmin) {
+    await user.click(drawer.getByRole('button', { name: '立即接入域名' }))
+    expect(screen.queryByRole('dialog', { name: guideTitle })).toBeNull()
+    expect(screen.getByLabelText('域名（无需前缀）')).toBeVisible()
+  }
+})
+
+it('passes the selected zone to the guide from expanded, collapsed and FQDN hints', async () => {
+  const user = renderDNS(verified)
+  await user.click(await screen.findByRole('button', { name: '切换解析页' }))
+  await user.click(screen.getByRole('button', { name: mx.name }))
+  for (const mode of ['expanded', 'collapsed', 'fqdn']) {
+    if (mode === 'collapsed') await user.click(screen.getByRole('button', { name: '收起' }))
+    if (mode === 'fqdn') await user.click(screen.getByRole('button', { name: '完整域名 (FQDN)' }))
+    const [, hint] = screen.getAllByRole('button', { name: '新手教程' })
+    await user.click(hint)
+    const drawer = within(await screen.findByRole('dialog', { name: guideTitle }))
+    expect(drawer.getByRole('button', { name: mx.name, pressed: true })).toBeVisible()
+    expect(drawer.getByRole('button', { name: '复制主机记录 @' })).toBeVisible()
+    await user.click(drawer.getByRole('button', { name: 'snowye.fun' }))
+    await user.click(drawer.getByRole('button', { name: '我知道了' }))
+  }
+})
+
+it('checks the active domain from another tab and shows the updated DNS table', async () => {
+  const user = userEvent.setup()
+  const request = mockApi(url => {
+    if (url.pathname.endsWith('/domains')) return { domains: [{ id: 'd', name: mx.name, enabled: true }] }
+    if (url.pathname.endsWith('/dns/check')) return { records: [mx], checks: [verified[0]] }
+    if (url.pathname.endsWith('/dns')) return { records: [mx], checks: [] }
+    return {}
+  })
+  renderConsole(<DomainsPage username="scoped" superAdmin={false} />)
+  await user.click(await screen.findByRole('button', { name: '路由与域名状态' }))
+  await user.click(screen.getByRole('button', { name: '新手教程' }))
+  await user.click(await screen.findByRole('button', { name: '立即检查公网 DNS' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(await screen.findByText('按 snowye.fun 生成主机记录 · 全部记录已生效')).toBeVisible()
+  expect(request).toHaveBeenCalledWith(new URL('http://localhost/api/v1/admin/domains/d/dns/check'), 'POST', {})
+})
 
 it('offers root-first DNS pages and shows the custom page field only on demand', async () => {
   const user = renderDNS()
