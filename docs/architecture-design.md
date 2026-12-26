@@ -19,7 +19,7 @@
 | 全局中文检索 | `internal/inbox` 用相邻汉字二元组（Han bigram）、PostgreSQL 全文索引和 `pg_trgm` 搜索。当前无需 `gse`。 |
 | 发信引擎与草稿 | `internal/ops` 按发件域选择通道，先预留投递记录和额度，再执行 SMTP 并记录逐收件人结果。支持中继与 Direct MX、失败收件人重试和 PostgreSQL 版本化草稿自动保存。 |
 | 静态凭据保护 | `internal/secretbox` 用 AES-256-GCM 加密中继密码与 Webhook 签名密钥，启动时迁移旧明文或用新主密钥重加密。 |
-| 第三方集成 | `internal/integration` 在索引事务中写入 Webhook Outbox，调度器投递、重试，拨号时执行 SSRF 检查。开放 API 共 20 个方法与路径组合，包含发信、提交序增量同步和 NDJSON 导出。[OpenAPI 3.1](openapi-open-v1.yaml) |
+| 第三方集成 | `internal/integration` 在索引事务中写入 Webhook Outbox，调度器投递、重试，拨号时执行 SSRF 检查。开放 API 共 21 个方法与路径组合，包含随机开箱、发信、提交序增量同步和 NDJSON 导出。[OpenAPI 3.1](openapi-open-v1.yaml) |
 | 目录完整性与发现 | 邮箱 UID 隔离同址重建前后的授权、草稿、回执和同步任务。PostgreSQL 按授权范围做筛选、分面、排序与分页，触发器维护 `mcms_mailbox_stats`。`MailboxPicker` 按需搜索和精确回填地址。 |
 | 后台同步与通知 | Hot/Warm/Cold 调度器默认最多 8 个同步 worker；JMAP 网络往返不持有数据库锁。用量刷新和规则执行限制并发。SSE 对每个订阅做 O(1) 范围匹配，广播仍需遍历订阅者；慢客户端缓冲溢出后收到 `resync`，须重新拉取状态。 |
 | 停机与观测 | 收到 `SIGTERM` 后按 20 秒预算排空，Compose 为 MCMS 留出 25 秒。仅超级管理员可通过 `GET /api/v1/admin/runtime` 查看同步调度、用量刷新、规则、Webhook、数据库与 SSE 运行指标。 |

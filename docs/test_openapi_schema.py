@@ -31,6 +31,37 @@ class MailboxSchemaTest(unittest.TestCase):
                               ({'domainId': 'd', 'password': 'a' * 12}, True)]:
             self.assertEqual(valid, create.is_valid(dict(localPart='user', **fields)))
 
+    def test_direct_mailbox_only_accepts_optional_domain(self):
+        direct = self.validator('/mailboxes/direct', 'post')
+        create = self.validator('/mailboxes', 'post')
+        for body in ({}, {'domain': 'example.org'}):
+            self.assertTrue(direct.is_valid(body))
+            self.assertFalse(create.is_valid(body))
+        for body in (None, [], {'domain': None}, {'domain': 42}, {'domain': ''}, {'domain': '  '},
+                     {'domainId': 'd'}, {'localPart': 'fixed'}, {'password': 'a' * 12},
+                     {'domain': 'example.org', 'autoGeneratePassword': True}):
+            with self.subTest(body=body):
+                self.assertFalse(direct.is_valid(body))
+        endpoint = self.paths['/mailboxes/direct']['post']
+        self.assertTrue(endpoint['requestBody']['required'])
+        self.assertIn({'$ref': '#/components/parameters/IdempotencyKey'}, endpoint['parameters'])
+        success = endpoint['responses']['201']
+        self.assertIn('X-Idempotency-Replayed', success['headers'])
+        self.assertEqual(success['content']['application/json']['schema']['$ref'],
+                         '#/components/schemas/CreatedMailbox')
+        entry = self.schemas['Entry']
+        self.assertIn('allocationEnabled', entry['required'])
+        self.assertEqual(entry['properties']['allocationEnabled']['type'], 'boolean')
+
+    def test_batch_mailboxes(self):
+        batch = self.validator('/mailboxes/batch', 'post')
+        base = dict(domain='example.org', count=1)
+        for body in (base, dict(base, count=50, prefix='a1'), dict(base, count=51), dict(base, count=5000)):
+            self.assertTrue(batch.is_valid(body))
+        for body in ({}, dict(base, count=0), dict(base, count=5001), dict(base, prefix='a-b'),
+                     dict(base, domain='  '), dict(base, password='invalid')):
+            self.assertFalse(batch.is_valid(body))
+
     def test_reset_requires_password_or_generation(self):
         reset = self.validator('/mailboxes/{address}/password', 'patch')
         self.assertFalse(reset.is_valid({}))

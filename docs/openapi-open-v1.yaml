@@ -341,6 +341,158 @@ paths:
           $ref: '#/components/responses/502'
         '503':
           $ref: '#/components/responses/503'
+  /mailboxes/batch:
+    post:
+      summary: Create mailboxes in one authorized domain
+      description: >-
+        Requires mailboxes:write. The domain must be enabled and accepting allocations.
+        Request 1 to 5000 mailboxes in up to 100 sequential pages of 50.
+        Send at most 4 KiB. Use identical JSON bytes and the same UUID for every page.
+        Only continue when nextOffset is present. Retry the same offset within 24 hours.
+        A receipt may include failures. Passwords are returned only once and never on replay.
+      parameters:
+      - in: query
+        name: offset
+        description: Omit initially, then use nextOffset from the preceding response.
+        schema: {type: integer, minimum: 0, maximum: 4950, multipleOf: 50}
+      - in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [domain, count]
+              properties:
+                domain: {type: string, pattern: '\S'}
+                count: {type: integer, minimum: 1, maximum: 5000}
+                prefix: {type: string, pattern: '^[a-z0-9]{0,16}$'}
+      responses:
+        '200':
+          description: Inspect each result. An interrupted batch can require manual verification.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [created, failed, results]
+                properties:
+                  total: {type: integer, minimum: 51, maximum: 5000}
+                  offset: {type: integer, minimum: 0, maximum: 4950, multipleOf: 50}
+                  nextOffset: {type: integer, minimum: 50, maximum: 4950, multipleOf: 50}
+                  created: {type: integer, minimum: 0, maximum: 50}
+                  failed: {type: integer, minimum: 0, maximum: 50}
+                  imapHost: {type: string, description: Export default. May be internal only.}
+                  imapPort: {type: integer, minimum: 1, maximum: 65535}
+                  results:
+                    type: array
+                    minItems: 1
+                    maxItems: 50
+                    items:
+                      type: object
+                      required: [address]
+                      properties:
+                        address: {type: string}
+                        password: {type: string}
+                        error: {type: string}
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '413':
+          description: JSON exceeds 4 KiB.
+        '415':
+          description: Expected application/json.
+        '429':
+          description: Retry later with the same key and payload.
+        default:
+          description: Check the receipt with the same key before retrying failed entries.
+  /mailboxes/direct:
+    post:
+      summary: Create a random mailbox without an order
+      description: >-
+        Requires mailboxes:write. Send {} to choose the authorized domain with the fewest
+        mailboxes, breaking ties by domain name. A supplied domain restricts selection to
+        that name. Both modes require enabled and allocationEnabled to be true. No eligible
+        domain returns 409. An unauthorized domain returns 403. The server generates the
+        local part and password and applies the domain's effective default quota.
+        Idempotent retries check the key's current access to the original domain and
+        replay the receipt without a password or another allocation.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain:
+                  type: string
+                  pattern: '\S'
+                  description: A nonblank domain name. Omit for automatic selection.
+              additionalProperties: false
+            examples:
+              automatic:
+                value: {}
+              specified:
+                value: {domain: example.org}
+      responses:
+        '201':
+          description: Mailbox created. Only the initial response includes the generated password.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-Idempotency-Replayed:
+              $ref: '#/components/headers/X-Idempotency-Replayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedMailbox'
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '413':
+          description: JSON request exceeds 16 KiB.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          $ref: '#/components/responses/415'
+        '429':
+          $ref: '#/components/responses/429'
+        '500':
+          $ref: '#/components/responses/500'
+        '502':
+          $ref: '#/components/responses/502'
+        '503':
+          $ref: '#/components/responses/503'
   /mailboxes/{address}/settings:
     patch:
       summary: Update quota or description
@@ -599,9 +751,17 @@ paths:
           default: all
       - name: q
         in: query
+        description: Case-insensitive substring fragments separated by whitespace, all must match.
         schema:
           type: string
           maxLength: 256
+      - name: searchIn
+        in: query
+        description: Body-only matching requires q and uses the indexed body (up to 128 KiB).
+        schema:
+          type: string
+          enum: [all, body]
+          default: all
       - name: unread
         in: query
         schema:
@@ -1304,6 +1464,9 @@ components:
           type: string
         enabled:
           type: boolean
+        allocationEnabled:
+          type: boolean
+          description: Whether the domain accepts new mailbox allocations. The domain must also be enabled.
         catchAll:
           type: string
         dkimCount:
@@ -1321,6 +1484,7 @@ components:
       - id
       - name
       - enabled
+      - allocationEnabled
       - catchAll
       - defaultQuotaBytes
       - effectiveDefaultQuotaBytes
@@ -1660,6 +1824,10 @@ components:
     Result:
       type: object
       properties:
+        searchIn:
+          type: string
+          enum: [all, body]
+          description: Always body for body-only searches, even when there are no matches.
         items:
           type: array
           items:

@@ -2,6 +2,20 @@
 
 外部系统可以把目录查询、中文检索和授权判断交给 MCMS，再根据搜索结果下载邮件。服务地址形如 `https://mail.example.org/open/v1`。调用前用 `GET /health` 核对密钥权限、可见域名和服务器公布的连接地址。本文路径均相对于 `/open/v1`。
 
+## MailHub 无订单兼容入口（可选）
+
+以下五个路径为完整路径，仅在 `MCMS_MAILHUB_COMPAT=true` 时启用，不属于 `/open/v1`。必须重新签发 MCMS Bearer 密钥，建议只授权测试域名；原 MailHub Token、后台 Cookie 不互通。与 Open API 共享鉴权、限流和授权域检查。注意 `mailboxes:write` 还授权原生接口重置密码和永久删箱，不能把新密钥直接交给只有开箱权限的客户端；需要隔离原生写入口时在受控后端代调。
+
+|方法及路径|要求及行为|
+|---|---|
+|`POST /api/v1/mailboxes/direct`|需 `mailboxes:write`。接受空请求体、`{}` 或 `{"domain":"example.org"}`。非空 JSON 需声明类型。201 返回 `data.email_address`、`local_part`、`domain`、`sync_status` 和首次密码。支持 `Idempotency-Key`，重试不要改路径。|
+|`GET /api/v1/mailboxes/{address}/messages`|以下读取均需 `messages:read`。实时查 JMAP 收件箱，不等后台索引。页码从 1 开始，默认每页 20，最多 100，可选 `q`；不接受快照游标。|
+|`GET /api/v1/emails/{id}/body?mailbox={address}`|正文为 `text_body` 和 `html_body`，`truncated` 为真时请下载原文。|
+|`GET /api/v1/emails/{id}/raw?mailbox={address}`|原始 EML 字节流。|
+|`GET /api/v1/emails/{id}/attachments/{index}?mailbox={address}`|附件按本次列表或详情的零基索引下载，非 JMAP blob ID。|
+
+JSON 包含 `code`、`message`、`request_id` 和可选 `data`。地址、ID 分别 URL 编码。后续读取务必使用新列表的 `message_id`（MCMS 邮箱内的 JMAP ID）；`rfc_message_id` 仅供关联。旧 ID、服务器与账号数字编号、订单、过滤规则发布和删除/回收协议不在兼容范围。HTTP 409 表示无可分配域、身份冲突或幂等操作进行中；按响应区分，勿自动换键重试。
+
 ## 凭据与最小权限
 
 每个 HTTP 请求发送 `Authorization: Bearer <API Key>`。写入 JSON 时使用 `Content-Type: application/json`。密钥由管理员签发，只存于服务端的密钥管理系统。使用 HTTPS，并校验服务器证书。邮箱密码用于 IMAPS 登录，独立于 HTTP 密钥。
@@ -34,6 +48,7 @@
 |403|核对 scope、目标域名及别名授权|
 |404|检查邮箱、域名、邮件、附件或回执是否仍可见|
 |409|检查资源冲突、身份变更、幂等键冲突或处理中状态|
+|413|缩小请求体，开箱请求的 JSON 上限为 16 KiB|
 |415|将请求体编码为 JSON 并声明媒体类型|
 |429|降低并发，遵守退避时间，同时检查发送配额|
 |500|存储或回执持久化失败，先核对提交结果|
@@ -154,7 +169,7 @@ mv "$tmp" message.eml
 
 ## 接口参考
 
-下表给出全部 20 个方法与路径组合。GET 和 DELETE 均无需请求体。表中 JSON 是请求示例及响应字段节选，完整类型、必需字段和各状态码可从当前实例的 `/open/v1/openapi.yaml` 获取。[OpenAPI 3.1 规范](openapi-open-v1.yaml)
+下表给出全部 21 个方法与路径组合。GET 和 DELETE 均无需请求体。表中 JSON 是请求示例及响应字段节选，完整类型、必需字段和各状态码可从当前实例的 `/open/v1/openapi.yaml` 获取。[OpenAPI 3.1 规范](openapi-open-v1.yaml)
 
 ### 服务与域名
 
@@ -162,7 +177,7 @@ mv "$tmp" message.eml
 |---|---|---|
 |`GET /openapi.yaml`|有效密钥。`download=1` 设置附件文件名|200 `application/yaml`，首行为 `openapi: 3.1.0`|
 |`GET /health`|有效密钥。无参数；发现当前密钥权限与已配置的公网连接|200 `{"ok":true,"keyId":"key_1","keyName":"archive","scopes":["messages:read"],"allowedDomains":["example.org"],"mxHost":"mx.example.org","connection":{"imap":{"host":"imap.example.org","port":993,"security":"TLS"}}}`|
-|`GET /domains`|`domains:read`。仅列可见域名。`defaultQuotaBytes:null` 表示继承|200 `{"domains":[{"id":"d1","name":"example.org","defaultQuotaBytes":null,"effectiveDefaultQuotaBytes":1073741824}]}`|
+|`GET /domains`|`domains:read`。仅列可见域名。`defaultQuotaBytes:null` 表示继承|200 `{"domains":[{"id":"d1","name":"example.org","enabled":true,"allocationEnabled":true,"mailboxCount":3,"defaultQuotaBytes":null,"effectiveDefaultQuotaBytes":1073741824}]}`|
 |`POST /domains`|`domains:write`。请求 `{"name":"example.org"}`，可带幂等键|201 `{"domain":{"id":"d1","name":"example.org","enabled":true}}`|
 |`GET /domains/{id}/dns`|`domains:read`。路径接受 ID 或域名；可选 `check=true` 触发检查|200 `{"records":[{"type":"MX","name":"example.org","value":"10 mx.example.org."}],"checks":[]}`|
 
@@ -174,10 +189,37 @@ mv "$tmp" message.eml
 |---|---|---|
 |`GET /mailboxes`|`mailboxes:read`。见下表|200 `{"mailboxes":[{"address":"ops@example.org","mailboxUid":"mb_42","aliases":[],"messageCount":12,"unreadCount":2}],"total":1,"totalAll":1,"hasMore":false,"domains":[{"name":"example.org","count":1,"unreadCount":2}],"defaultQuotaBytes":0,"mxHost":"mx.example.org","summary":{"total":12,"unread":2,"mailboxCount":1,"aliasCount":0}}`|
 |`POST /mailboxes`|`mailboxes:write`。`{"domain":"example.org","localPart":"ops","autoGeneratePassword":true,"description":"工单","quotaBytes":1073741824,"aliases":[]}`。`domainId` 优先于 `domain`；也可传 `password`|201 `{"mailbox":{"id":"ops@example.org","address":"ops@example.org","domain":"example.org","quotaBytes":1073741824,"description":"工单","aliases":[]},"passwordOnlyReturnedOnce":true,"password":"示例占位"}`。可带幂等键，配置后附 `connection`|
+|`POST /mailboxes/direct`|`mailboxes:write`。无需订单。发送 `{}` 自动选域，或发送 `{"domain":"example.org"}` 指定域名|201，响应结构同 `POST /mailboxes`。系统生成随机前缀和密码，沿用域名的有效默认配额|
 |`PATCH /mailboxes/{address}/settings`|`mailboxes:write`。路径为完整地址；`{"description":"值班","quotaBytes":0}`，可单独更新一个字段|200 `{"mailbox":{"address":"ops@example.org","description":"值班","quotaBytes":0}}`。配额以字节计，0 表示不限|
 |`PATCH /mailboxes/{address}/password`|`mailboxes:write`。`{"autoGeneratePassword":true}` 或 `{"password":"replace-this-password"}`|200 `{"ok":true,"address":"ops@example.org","password":"示例占位"}`。仅自动生成时返回密码|
 |`PUT /mailboxes/{address}/aliases`|`mailboxes:write`。`{"aliases":[{"localPart":"help","domain":"example.org","enabled":true}]}`。传入完整目标列表|200 `{"address":"ops@example.org","aliases":[{"address":"help@example.org","enabled":true}]}`。空列表清除别名；替换要求具有相关域的权限|
 |`DELETE /mailboxes/{address}`|`mailboxes:write`。路径为目标完整地址，删除前确认账号及别名范围|200 `{"deleted":true,"address":"ops@example.org"}`|
+
+#### 批量创建与导出
+
+管理员在邮箱管理页选择「批量创建」，也可以通过带有 `mailboxes:write` 权限的密钥调用 `POST /open/v1/mailboxes/batch`。接口仅接受授权范围内已启用、允许分配的域名。请求类型为 `application/json`，最大 4 KiB。每次提交都要用新的 UUID 作为 `Idempotency-Key`。下面的请求创建三个邮箱。
+
+```json
+{"domain":"example.org","count":3,"prefix":"team"}
+```
+
+- `count` 为 1 到 5000 的整数。`prefix` 可省略，最多 16 位小写英文字母或数字。系统追加随机后缀并独立生成每个密码。
+- 一次 HTTP 请求最多执行 50 个。超过 50 时响应包含 `total` 和本组起点 `offset`。首次不传 offset，后续仅当返回 `nextOffset` 时继续。用同一个身份、同一 UUID 和字节完全相同的 JSON 提交 `POST /open/v1/mailboxes/batch?offset=50`（示例中上一组的 nextOffset 为 50）。每次按实际返回值推进，不能跳组。5000 个需要 100 组。
+- HTTP 200 的 `created` 和 `failed` 仅计本组。逐项核对 `results`，成功项含 `address`，首次成功响应还包含 `password`。失败项含 `address` 和 `error`。每组先妥善保存密码，再继续请求。若未返回 nextOffset 且累计处理数小于总数，后续组未提交，请核对目录。重试必须保留当前 offset。
+- 管理页面自动逐组提交，可以在组间暂停并导出。请保持当前标签页及会话有效，关闭页面后不会继续提交，也无法恢复未导出的初始密码。整个批次应在首组创建后的 24 小时内完成。
+- 超时或 429 后应保留同一调用身份、UUID、路径和原始 JSON 字节重试。24 小时内重放已有回执会省略密码。不要用新 UUID 重试整个批次。丢失密码应按实际创建的地址由管理员重置。
+- 管理页面使用 `POST /api/v1/admin/mailboxes/batch`，需管理员会话和 `X-MCMS-Session-Key`。CSV 和 JSON 仅导出本次成功且收到初始密码的条目，字段为 `email,password,imap_host,imap_port`。文件含明文凭据，导入后请安全删除。
+- 可用 `MCMS_EXPORT_IMAP_HOST` 和 `MCMS_EXPORT_IMAP_PORT` 指定导出用的服务器和端口，端口默认 993。未指定时沿用公开 IMAP 配置。响应中对应字段为 `imapHost` 和 `imapPort`。请确认目标系统能够访问该地址并验证 TLS 证书。修改导出字段不会开放 IMAP 端口。
+
+#### 随机开箱
+
+调用 `POST /open/v1/mailboxes/direct` 时必须发送 JSON 对象。唯一可选字段是 `domain`。请求体为空、域名无效或传入 `null` 均返回 400。传入 `domainId`、`localPart`、`password` 等额外字段也会返回 400。需要自定义前缀、密码或别名时，使用 `POST /open/v1/mailboxes`。
+
+- 发送 `{}` 时，系统只在密钥授权且 `enabled` 和 `allocationEnabled` 均为 `true` 的域名中选择。优先选择 `mailboxCount` 最小的域名，数量相同按域名升序选择。
+- 指定 `domain` 时只尝试该域名。越权返回 403。指定域名不可分配或自动选择时没有符合条件的域名，返回 409。
+- 建议每次开箱使用独立的 `Idempotency-Key`。首次成功后立即保存 `mailbox.address` 和 `password`。在幂等记录的 24 小时有效期内，用相同密钥、路径、幂等键和请求体重试时，即使原域名已停止分配，也只返回原回执，省略 `password`。如果密钥已失去原域名权限，返回 403。未提供幂等键或记录已过期时，重复请求可能创建多个邮箱。
+
+#### 邮箱列表
 
 |`GET /mailboxes` 查询参数|含义|
 |---|---|
@@ -208,7 +250,8 @@ mv "$tmp" message.eml
 
 |`GET /messages` 查询参数|语义|
 |---|---|
-|`q`|最多 256 字符；支持搜索文本中的中文、主题、地址和已索引的 Message-ID|
+|`q`|最多 256 字符。按不区分大小写的片段匹配，空白分隔的词必须全部命中，顺序不限。%、_ 和 ! 按字面匹配|
+|`searchIn`|默认 `all` 搜索综合索引。传 `body` 时 `q` 必填，只在正文索引中匹配，不包含主题、地址或附件名。成功响应含 `"searchIn":"body"`，空结果同样返回。仅检索 Stalwart 提供的已索引正文，最多 128 KiB，历史邮件将在后台同步时分批补齐。|
 |`mailbox`、`domain`|精确地址及域。未授权域查询返回空页；无权访问指定邮箱通常返回 404|
 |`sender`|发件人展示字符串的子串，忽略大小写，最多 320 字符|
 |`after`、`before`|日期 `YYYY-MM-DD` 包含指定 UTC 当天。RFC 3339 时间戳的下界包含、上界排除|
