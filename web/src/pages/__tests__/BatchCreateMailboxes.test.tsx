@@ -1,0 +1,348 @@
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, expect, it, vi } from 'vitest'
+import { setActiveSessionKey } from '../../api/client'
+import { mockApi, renderConsole } from '../../test/renderConsole'
+import { MailboxesPage } from '../MailboxesPage'
+
+const domain = { id: 'd1', name: 'example.org', enabled: true, allocationEnabled: true }
+const domains = [
+  { ...domain, id: 'd2', name: 'other.test' },
+  { ...domain, id: 'd3', name: 'closed.test', allocationEnabled: false },
+  { ...domain, id: 'd4', name: 'paused.test', enabled: false },
+  domain,
+]
+const batchPath = '/api/v1/admin/mailboxes/batch'
+const button = (name: string) => screen.getByRole('button', { name })
+const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
+const account = { address: 'team123@example.org', password: 'sample-credential-01' }
+const success = { results: [account], created: 1, failed: 0 }
+const managed = ['closed.test', 'paused.test', 'example.org']
+
+afterEach(() => {
+  setActiveSessionKey('')
+  vi.restoreAllMocks()
+})
+
+function openPage(respond: () => unknown, allowedDomains: string[] | undefined = managed) {
+  setActiveSessionKey('test-session')
+  const requests = mockApi((url, method) => {
+    if (url.pathname.endsWith('/domains')) return { domains }
+    if (method === 'POST') return respond()
+    return { mailboxes: [] }
+  })
+  const fetchSpy = vi.fn(fetch)
+  vi.stubGlobal('fetch', fetchSpy)
+  const view = renderConsole(<MailboxesPage username="scoped" allowedDomains={allowedDomains} />, '/mailboxes')
+  const posts = () => fetchSpy.mock.calls.filter(([, options]) => options?.method === 'POST')
+  return { ...view, user: userEvent.setup(), posts, requests }
+}
+
+async function openForm(user: ReturnType<typeof userEvent.setup>, count = '1') {
+  await screen.findByRole('option', { name: /example.org/ })
+  await user.click(button('批量创建'))
+  const dialog = within(screen.getByRole('dialog', { name: '批量创建邮箱' }))
+  change(dialog.getByLabelText('创建数量'), count)
+  return dialog
+}
+
+it('limits selection to authorized active allocation domains, and validates count and prefix', async () => {
+  const { user, posts } = openPage(() => success)
+  const dialog = await openForm(user)
+  const select = dialog.getByLabelText('所属域名')
+  expect(select).toHaveFocus()
+  expect(within(select).getAllByRole('option').map(option => option.textContent)).toEqual(['example.org'])
+  expect(dialog.queryByLabelText(/密码/)).toBeNull()
+  const count = dialog.getByLabelText('创建数量')
+  const prefix = dialog.getByLabelText(/邮箱前缀/)
+  const submit = button('确认批量创建')
+  for (const value of ['', '0', '5001', '1.5', '-1', '1e1']) {
+    change(count, value)
+    expect(submit).toBeDisabled()
+  }
+  change(count, '5000')
+  for (const value of ['TEST', '测试', 'abc-', 'a b', 'x'.repeat(17)]) {
+    change(prefix, value)
+    expect(submit).toBeDisabled()
+  }
+  change(prefix, 'abc1234567890123')
+  expect(submit).toBeEnabled()
+  submit.focus()
+  await user.tab()
+  expect(button('关闭弹窗')).toHaveFocus()
+  await user.tab({ shift: true })
+  expect(submit).toHaveFocus()
+  await user.keyboard('{Escape}')
+  expect(button('批量创建')).toHaveFocus()
+  expect(posts()).toHaveLength(0)
+})
+
+function page(total: number, offset: number) {
+  const created = Math.min(50, total - offset)
+  return {
+    offset, total, created, failed: 0, nextOffset: offset + created < total ? offset + created : undefined,
+    results: Array.from({ length: created }, (_, n) => ({ address: `team${offset + n}@example.org`, password: `credential-${offset + n}` })),
+  }
+}
+
+it('automatically submits 5000 in sequence, paginates the table and exports every credential', async () => {
+  const created = vi.fn((_blob: Blob) => 'blob:export')
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = created
+    static revokeObjectURL = vi.fn()
+  })
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  let offset = 0
+  const { user, posts } = openPage(() => {
+    const result = page(5000, offset)
+    offset += 50
+    return result
+  })
+  await openForm(user, '5000')
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByText('成功 5000', {}, { timeout: 8000 })).toBeVisible()
+  const sent = posts()
+  expect(sent).toHaveLength(100)
+  for (const [i, [url, init]] of sent.entries()) {
+    expect(url).toBe(batchPath + (i ? '?offset=' + (i * 50) : ''))
+    expect(init?.body).toEqual(sent[0][1]?.body)
+    expect(init?.headers).toEqual(sent[0][1]?.headers)
+  }
+  expect(screen.getAllByRole('row')).toHaveLength(51)
+  await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: '下一页' }))
+  expect(screen.getByText('team50@example.org')).toBeVisible()
+  await user.click(button('导出 JSON'))
+  const raw = await new Promise<string>(resolve => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.readAsText(created.mock.calls[0][0])
+  })
+  const rows = JSON.parse(raw)
+  expect(rows).toHaveLength(5000)
+  expect(rows[4999]).toMatchObject({ email: 'team4999@example.org', password: 'credential-4999' })
+  expect(JSON.stringify([localStorage, sessionStorage])).not.toContain('credential-4999')
+}, 12000)
+
+it('pauses between groups and only retries the failed offset with the same key', async () => {
+  let finish!: (value: unknown) => void
+  const wait = new Promise(resolve => { finish = resolve })
+  const respond = vi.fn().mockReturnValueOnce(wait).mockRejectedValueOnce(new TypeError('lost'))
+    .mockReturnValueOnce(page(51, 50))
+  const { user, posts } = openPage(respond)
+  await openForm(user, '51')
+  await user.click(button('确认批量创建'))
+  await user.click(button('本组完成后暂停'))
+  finish(page(51, 0))
+  expect(await screen.findByText('成功 50')).toBeVisible()
+  expect(posts()).toHaveLength(1)
+  await user.click(button('继续创建'))
+  expect(await screen.findByText(/已完成的结果已保留/)).toBeVisible()
+  expect(button('导出 CSV')).toBeEnabled()
+  await user.click(button('重试当前组'))
+  expect(await screen.findByText('成功 51')).toBeVisible()
+  const sent = posts()
+  expect(sent.map(([url]) => url)).toEqual([batchPath, batchPath + '?offset=50', batchPath + '?offset=50'])
+  expect(sent[2][1]?.headers).toEqual(sent[1][1]?.headers)
+  expect(screen.getByText(/仅导出本次返回密码的 51 个账号/)).toBeVisible()
+})
+
+it('does not submit the rest after the server stops or returns an unsafe continuation', async () => {
+  const { user, posts } = openPage(vi.fn()
+    .mockReturnValueOnce({ ...page(150, 0), nextOffset: 100 })
+    .mockReturnValueOnce({ ...page(150, 0), nextOffset: undefined }))
+  await openForm(user, '150')
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('结果不完整')
+  await user.click(button('重试原批次'))
+  expect(await screen.findByText(/剩余 100 个未提交/)).toBeVisible()
+  expect(posts()).toHaveLength(2)
+  expect(screen.queryByRole('button', { name: '继续创建' })).toBeNull()
+})
+
+it('never silently switches the filtered domain when it is unavailable', async () => {
+  const { user, posts } = openPage(() => success)
+  await screen.findByRole('option', { name: /closed.test/ })
+  await user.selectOptions(screen.getByLabelText('按域名筛选'), 'closed.test')
+  const dialog = await openForm(user)
+  expect(dialog.getByLabelText('所属域名')).toHaveValue('')
+  expect(dialog.getByRole('alert')).toHaveTextContent('指定域名不可用')
+  expect(button('确认批量创建')).toBeDisabled()
+  await user.selectOptions(dialog.getByLabelText('所属域名'), 'example.org')
+  expect(button('确认批量创建')).toBeEnabled()
+  expect(posts()).toHaveLength(0)
+})
+
+it('disables batch creation with no authorized domains', () => {
+  openPage(() => success, [])
+  expect(button('批量创建')).toBeDisabled()
+})
+
+it('submits one session-bound batch, displays partial errors, exports once-only credentials and clears on close', async () => {
+  const created = vi.fn((_blob: Blob) => 'blob:download')
+  const revoked = vi.fn()
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = created
+    static revokeObjectURL = revoked
+  })
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  let resolve!: (value: unknown) => void
+  const waiting = new Promise(done => { resolve = done })
+  const { user, posts, requests } = openPage(() => waiting)
+  const dialog = await openForm(user, '2')
+  await user.type(dialog.getByLabelText(/邮箱前缀/), 'team')
+  await user.dblClick(button('确认批量创建'))
+  await user.keyboard('{Escape}')
+  expect(button('正在创建…')).toBeDisabled()
+  expect(posts()).toHaveLength(1)
+  const [url, options] = posts()[0]
+  expect(url).toBe(batchPath)
+  expect(options).toMatchObject({
+    method: 'POST', credentials: 'same-origin', cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json', 'X-MCMS-Session-Key': 'test-session',
+      'Idempotency-Key': expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
+    },
+  })
+  expect(JSON.parse(String(options?.body))).toEqual({ domain: 'example.org', count: 2, prefix: 'team' })
+  resolve({
+    created: 1, failed: 1, imapHost: 'mx.example.internal', imapPort: 1993,
+    results: [account, { address: 'team456@example.org', error: '地址冲突' }],
+  })
+  expect(await screen.findByText('成功 1')).toBeVisible()
+  expect(screen.getByText('失败 1')).toBeVisible()
+  expect(screen.getByText(/地址冲突/)).toBeVisible()
+  expect(screen.queryByText(account.password)).toBeNull()
+  expect(requests.mock.calls.filter(([url]) => url.pathname.endsWith('/domains'))).toHaveLength(2)
+  expect(requests.mock.calls.filter(([url]) => url.pathname === '/api/v1/mailboxes')).toHaveLength(2)
+  await user.click(button('显示密码'))
+  expect(screen.getByText(account.password)).toBeVisible()
+  const host = screen.getByLabelText('IMAP 服务器')
+  const port = screen.getByLabelText('IMAP 端口')
+  expect(host).toHaveValue('mx.example.internal')
+  expect(port).toHaveValue('1993')
+  expect(screen.getByText(/仅限内网/)).toBeVisible()
+  change(host, '=danger')
+  expect(button('导出 CSV')).toBeDisabled()
+  expect(button('导出 JSON')).toBeDisabled()
+  change(host, 'imap.example.org')
+  change(port, '65536')
+  expect(button('导出 CSV')).toBeDisabled()
+  expect(button('导出 JSON')).toBeDisabled()
+  change(port, '993')
+  expect(created).not.toHaveBeenCalled()
+  await user.click(button('导出 JSON'))
+  await user.click(button('导出 CSV'))
+  expect(click).toHaveBeenCalledTimes(2)
+  const files = await Promise.all(created.mock.calls.map(([blob]) => new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })))
+  expect(JSON.parse(files[0])).toEqual([{ email: account.address, password: account.password, imap_host: 'imap.example.org', imap_port: 993 }])
+  expect(files[1]).toBe('email,password,imap_host,imap_port\r\n"team123@example.org","sample-credential-01","imap.example.org",993\r\n')
+  await waitFor(() => expect(revoked).toHaveBeenCalledTimes(2))
+  expect(posts()).toHaveLength(1)
+  expect(JSON.stringify([localStorage, sessionStorage])).not.toContain(account.password)
+  await user.keyboard('{Escape}')
+  expect(screen.getByRole('alert')).toHaveTextContent('无法再次导出')
+  await user.click(button('返回'))
+  expect(host).toHaveValue('imap.example.org')
+  await user.click(button('完成'))
+  await user.click(button('确认关闭'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await openForm(user)
+  expect(screen.queryByText(account.password)).toBeNull()
+  expect(screen.queryByLabelText('IMAP 服务器')).toBeNull()
+})
+
+it('reuses the same key and body after network failure, handles masked replay, and rotates for a new batch', async () => {
+  const respond = vi.fn().mockRejectedValueOnce(new TypeError('network failure'))
+    .mockReturnValueOnce({ ...success, results: [{ address: account.address }] })
+    .mockReturnValueOnce(success)
+  const { user, posts } = openPage(respond)
+  const dialog = await openForm(user)
+  await user.click(button('确认批量创建'))
+  expect(await dialog.findByRole('alert')).toHaveTextContent('原批次')
+  expect(dialog.getByLabelText('创建数量')).toBeDisabled()
+  await user.click(button('重试原批次'))
+  expect(await screen.findByText(/重试不会再次返回密码/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: /导出|显示密码/ })).toBeNull()
+  await user.click(button('完成'))
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByText(/未配置 IMAP/)).toHaveTextContent('外部同步前必须填写')
+  expect(screen.getByLabelText('IMAP 服务器')).toHaveValue('')
+  expect(screen.getByLabelText('IMAP 端口')).toHaveValue('993')
+  expect(button('导出 CSV')).toBeEnabled()
+  expect(button('导出 JSON')).toBeEnabled()
+  const [first, retry, next] = posts().map(([, options]) => options!)
+  expect(JSON.parse(String(first.body))).toEqual({ domain: domain.name, count: 1 })
+  expect(retry.body).toBe(first.body)
+  expect(retry.headers).toEqual(first.headers)
+  expect(new Headers(next.headers).get('Idempotency-Key')).not.toBe(new Headers(first.headers).get('Idempotency-Key'))
+})
+
+it('shows project errors, refuses incomplete results and keeps unsafe passwords out of CSV', async () => {
+  const respond = vi.fn().mockReturnValueOnce(Response.json({ error: '域名未授权' }, { status: 403 }))
+    .mockReturnValueOnce({ ...success, results: [] })
+    .mockReturnValueOnce({ ...success, results: [{ ...account, password: '=unsafe' }] })
+  const { user } = openPage(respond)
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('域名未授权')
+  await user.click(button('确认批量创建'))
+  expect(screen.getByRole('alert')).toHaveTextContent('结果不完整')
+  await user.click(button('重试原批次'))
+  expect(await screen.findByText(/识别为公式/)).toBeVisible()
+  expect(button('导出 CSV')).toBeDisabled()
+  expect(button('导出 JSON')).toBeEnabled()
+})
+
+it('discards an in-flight result after the active account changes', async () => {
+  let resolve!: (value: unknown) => void
+  const pending = new Promise(done => { resolve = done })
+  const { user, posts } = openPage(() => pending)
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  setActiveSessionKey('another-session')
+  resolve(success)
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(screen.queryByText(account.address)).toBeNull()
+  expect(posts()).toHaveLength(1)
+})
+
+it('suppresses credentials on an explicitly flagged replay and presents all-failed batches without export', async () => {
+  const respond = vi.fn()
+    .mockReturnValueOnce(Response.json(success, { headers: { 'X-Idempotency-Replayed': 'true' } }))
+    .mockReturnValueOnce({ created: 0, failed: 1, results: [{ address: '', error: '无法分配地址' }] })
+  const { user } = openPage(respond)
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByText(/重试不会再次返回密码/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: /导出|显示密码/ })).toBeNull()
+  await user.click(button('完成'))
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  expect(await screen.findByText(/无法分配地址/)).toBeVisible()
+  expect(screen.getByText('成功 0')).toBeVisible()
+  expect(screen.queryByRole('button', { name: /导出|显示密码/ })).toBeNull()
+  await user.click(button('完成'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('lets the user cancel navigation to finish saving one-time credentials', async () => {
+  const { router, user } = openPage(() => success)
+  await openForm(user)
+  await user.click(button('确认批量创建'))
+  await screen.findByText('成功 1')
+  await act(() => router.navigate('/domains'))
+  expect(router.state.location.pathname).toBe('/mailboxes')
+  expect(screen.getByRole('alert')).toHaveTextContent('无法再次导出')
+  await user.click(button('返回'))
+  expect(button('导出 JSON')).toBeEnabled()
+  await act(() => router.navigate('/domains'))
+  await user.click(button('确认关闭'))
+  expect(router.state.location.pathname).toBe('/domains')
+  expect(screen.queryByRole('dialog')).toBeNull()
+})

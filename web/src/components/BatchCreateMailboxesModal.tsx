@@ -1,0 +1,343 @@
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { useBlocker } from 'react-router-dom'
+import { Download, Eye, EyeOff, ShieldCheck } from 'lucide-react'
+import { ApiError, getActiveSessionKey } from '../api/client'
+import { batchKey, createMailboxBatch, MAILBOX_BATCH_PAGE, MAX_MAILBOX_BATCH, type BatchResult, type MailboxBatch } from '../api/mailboxBatch'
+import type { Domain } from '../api/types'
+import {
+  batchCredentials, downloadAccounts, safeForCsv, validImapHost, validImapPort, type ExportFormat,
+} from '../lib/mailboxBatchExport'
+import { Badge } from './ui/Badge'
+import { Button } from './ui/Button'
+import { Modal } from './ui/Modal'
+
+const field = 'mt-1.5 h-9 w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-3 font-mono text-xs font-normal outline-none placeholder:font-sans focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 aria-invalid:border-rose-500 dark:border-white/10 dark:bg-[#101219]'
+const hint = 'text-xs leading-5 text-zinc-500 dark:text-zinc-400'
+const warning = 'text-xs leading-5 text-amber-800 dark:text-amber-300'
+const invalid = 'text-xs leading-5 text-rose-700 dark:text-rose-400'
+
+function ExportSettings({ result, accounts }: { result: BatchResult; accounts: ReturnType<typeof batchCredentials> }) {
+  const [host, setHost] = useState(result.imapHost ?? '')
+  const [port, setPort] = useState(String(result.imapPort ?? 993))
+  const [error, setError] = useState('')
+  const hostValid = typeof host === 'string' && validImapHost(host)
+  const internal = hostValid && /\.internal$/i.test(host)
+  const portValid = validImapPort(port)
+  const csvSafe = safeForCsv(accounts)
+
+  function download(format: ExportFormat) {
+    setError('')
+    try {
+      downloadAccounts(accounts, host, port, format)
+    } catch {
+      setError('无法下载文件，请检查浏览器的下载权限后重试。')
+    }
+  }
+
+  return (
+    <section aria-label="导出设置" className="space-y-3 rounded-xl border border-zinc-200 p-3.5 dark:border-white/10">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <h4 className="font-semibold">导出设置</h4>
+        <span className={hint}>仅写入文件，不会修改服务器配置。</span>
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_5.75rem] gap-3 font-semibold">
+        <label>IMAP 服务器
+          <input className={field} value={host} onChange={e => setHost(e.target.value)}
+            placeholder="imap.example.com" autoComplete="off" autoCapitalize="none" spellCheck={false}
+            aria-invalid={!hostValid} aria-describedby="batch-host-hint" />
+        </label>
+        <label>IMAP 端口
+          <input className={field} inputMode="numeric" autoComplete="off" value={port}
+            onChange={e => setPort(e.target.value)} aria-invalid={!portValid} aria-describedby={!portValid ? 'batch-port-error' : undefined} />
+        </label>
+      </div>
+      <div aria-live="polite">
+        <p id="batch-host-hint" className={!hostValid ? invalid : !host || internal ? warning : hint}>
+          {!hostValid ? '请输入有效的服务器域名或 IPv4 地址，不含协议、端口或路径。'
+            : !host ? '未配置 IMAP，可留空导出。外部同步前必须填写可访问的 IMAP 服务器。'
+            : internal ? '仅限内网访问。外部同步前请改用外部可访问的 IMAP 服务器。'
+            : '请确认第三方可以访问该服务器。'}
+        </p>
+        {!portValid && <p id="batch-port-error" className={invalid}>端口须为 1–65535 的整数。</p>}
+        {!csvSafe && <p className={warning}>部分字段可能被表格软件识别为公式或含控制字符，请改用 JSON 导出。</p>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {(['csv', 'json'] as const).map(format => (
+          <Button key={format} size="sm" variant={format === 'csv' && csvSafe ? 'primary' : 'outline'}
+            disabled={!hostValid || !portValid || (format === 'csv' && !csvSafe)} onClick={() => download(format)}>
+            <Download size={14} aria-hidden />导出 {format.toUpperCase()}
+          </Button>
+        ))}
+        <span className={hint}>仅导出本次返回密码的 {accounts.length} 个账号</span>
+      </div>
+      {error && <p role="alert" className={invalid}>{error}</p>}
+    </section>
+  )
+}
+
+function BatchResults({ result }: { result: BatchResult }) {
+  const [visible, setVisible] = useState(false)
+  const [start, setStart] = useState(0)
+  const total = result.results.length
+  const end = Math.min(start + MAILBOX_BATCH_PAGE, total)
+  const accounts = batchCredentials(result)
+  const available = accounts.length
+  return (
+    <div className="space-y-3">
+      <div role="status" className="flex flex-wrap items-center gap-2">
+        <Badge variant="success" dot>成功 {result.created}</Badge>
+        <Badge variant={result.failed ? 'danger' : 'neutral'} dot>失败 {result.failed}</Badge>
+        {available > 0 && <Button className="ml-auto" size="xs" variant="ghost" aria-pressed={visible} onClick={() => setVisible(!visible)}>
+          {visible ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}{visible ? '隐藏密码' : '显示密码'}
+        </Button>}
+      </div>
+      {available > 0 && <p className={warning}>密码仅本次可见，关闭后无法再次查看。导出文件含明文密码，请妥善保管。</p>}
+      {result.created > available && <p role="alert" className={warning}>
+        本批次有 {result.created - available} 个邮箱已创建，重试不会再次返回密码。如未保存，请在邮箱列表中重置密码。
+      </p>}
+      <div tabIndex={0} role="region" aria-label="逐项创建结果" className="max-h-60 overflow-auto rounded-xl border border-zinc-200 dark:border-white/10">
+        <table className="w-full table-fixed text-left">
+          <thead className="sticky top-0 bg-zinc-50 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400">
+            <tr><th scope="col" className="px-3 py-2">邮箱地址</th><th scope="col" className="px-3 py-2">密码或失败原因</th></tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-100 dark:divide-white/10">
+            {result.results.slice(start, end).map(({ address, password, error }, i) => (
+              <tr key={start + i}>
+                <td className="break-all px-3 py-2.5 font-mono">{address || '第 ' + (start + i + 1) + ' 项'}</td>
+                <td className="break-all px-3 py-2.5">
+                  {error ? <span className={invalid}>失败：{error}</span> : !password ? '已创建，密码未返回'
+                    : visible ? <code className="select-all whitespace-pre-wrap">{password}</code> : <span aria-label="密码已隐藏">••••••••</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {total > MAILBOX_BATCH_PAGE && <div className="flex items-center justify-end gap-2">
+        <span className={hint}>第 {start + 1}–{end} 项，共 {total} 项</span>
+        <Button size="xs" variant="outline" disabled={!start} onClick={() => setStart(start - MAILBOX_BATCH_PAGE)}>上一页</Button>
+        <Button size="xs" variant="outline" disabled={end >= total} onClick={() => setStart(end)}>下一页</Button>
+      </div>}
+      {available > 0 && <ExportSettings result={result} accounts={accounts} />}
+    </div>
+  )
+}
+
+interface BatchModalProps {
+  username: string
+  domains: Domain[]
+  domainsLoading: boolean
+  domainsError: boolean
+  initialDomain: string
+  onClose: () => void
+}
+
+export function BatchCreateMailboxesModal({ username, domains, domainsLoading, domainsError, initialDomain, onClose }: BatchModalProps) {
+  const client = useQueryClient()
+  const [sessionKey] = useState(getActiveSessionKey)
+  const [selection, setSelection] = useState(initialDomain || domains[0]?.name)
+  const [count, setCount] = useState('10')
+  const [prefix, setPrefix] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [uncertain, setUncertain] = useState(false)
+  const [result, setResult] = useState<BatchResult>()
+  const [closing, setClosing] = useState(false)
+  const attempt = useRef<{ batch: MailboxBatch; key: string; started: number } | null>(null)
+  const pause = useRef(false)
+  const [pausing, setPausing] = useState(false)
+  const pending = useRef<AbortController | null>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const domain = (selection ? domains.find(d => d.name === selection) : domains[0])?.name ?? ''
+  const validCount = /^\d+$/.test(count) && Number(count) >= 1 && Number(count) <= MAX_MAILBOX_BATCH
+  const validPrefix = /^[a-z0-9]{0,16}$/.test(prefix)
+  const canSubmit = !domainsLoading && !domainsError && !!domain && validCount && validPrefix
+  const hasPasswords = !!result?.results.some(item => !item.error && item.password)
+  const more = result?.nextOffset !== undefined
+  const done = result?.results.length ?? 0
+  const protect = busy || uncertain || hasPasswords || more
+  const blocker = useBlocker(protect)
+  const confirming = closing || (!busy && protect && blocker.state === 'blocked')
+
+  useEffect(() => {
+    if (busy && blocker.state === 'blocked') blocker.reset()
+  }, [busy, blocker])
+  useEffect(() => {
+    if (!protect) return
+    function beforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => window.removeEventListener('beforeunload', beforeUnload)
+  }, [protect])
+
+  useLayoutEffect(() => {
+    const opener = document.activeElement
+    const dialog = content.current!.closest<HTMLElement>('[role="dialog"]')!
+    function trapTab(e: KeyboardEvent) {
+      if (e.key !== 'Tab') return
+      const items = dialog.querySelectorAll<HTMLElement>('button:enabled, input:enabled, select:enabled, [tabindex="0"]')
+      const first = items[0], last = items[items.length - 1]
+      if (!dialog.contains(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault()
+        const next = e.shiftKey ? last : first
+        next?.focus()
+      }
+    }
+    document.addEventListener('keydown', trapTab)
+    return () => {
+      pending.current?.abort()
+      document.removeEventListener('keydown', trapTab)
+      if (opener instanceof HTMLElement) opener.focus()
+    }
+  }, [])
+  useLayoutEffect(() => {
+    const target = content.current
+    if (target) (target.querySelector<HTMLSelectElement>('select:enabled') ?? target).focus()
+  }, [domainsLoading, !!result, confirming])
+
+  function keepOpen() {
+    setClosing(false)
+    if (blocker.state === 'blocked') blocker.reset()
+  }
+
+  function close() {
+    if (blocker.state === 'blocked') blocker.proceed()
+    onClose()
+  }
+
+  function requestClose() {
+    if (pending.current) return
+    if (confirming) keepOpen()
+    else if (protect) setClosing(true)
+    else close()
+  }
+
+  async function submit(event?: FormEvent) {
+    event?.preventDefault()
+    if (pending.current || confirming || (result ? !more : !canSubmit)) return
+    const controller = new AbortController()
+    pending.current = controller
+    pause.current = false
+    setPausing(false)
+    setSelection(domain)
+    setBusy(true)
+    setError('')
+    try {
+      const batch = { domain, count: Number(count), ...(prefix && { prefix }) }
+      if (!attempt.current || (!result && !uncertain && JSON.stringify(batch) !== JSON.stringify(attempt.current.batch))) {
+        attempt.current = { batch, key: batchKey(), started: Date.now() }
+      }
+      const job = attempt.current
+      let current = result
+      do {
+        if (Date.now() - job.started >= 24 * 60 * 60 * 1000) {
+          throw new ApiError('批次已超过 24 小时，请导出已有结果并核对邮箱，切勿重新提交整批。', 409)
+        }
+        const timer = window.setTimeout(() => controller.abort(), 120_000)
+        let page: BatchResult
+        try {
+          page = await createMailboxBatch(job.batch, job.key, controller.signal, sessionKey, current?.nextOffset)
+        } finally {
+          window.clearTimeout(timer)
+        }
+        current = current ? {
+          ...current, nextOffset: page.nextOffset,
+          created: current.created + page.created, failed: current.failed + page.failed,
+          results: current.results.concat(page.results),
+        } : page
+        setUncertain(false)
+        setResult(current)
+      } while (current.nextOffset !== undefined && !pause.current && !controller.signal.aborted)
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'session_changed') {
+        onClose()
+        return
+      }
+      setError(err instanceof ApiError ? err.message : '未收到完整的创建结果。')
+      setUncertain(uncertain || !(err instanceof ApiError && [400, 401, 403, 404, 422, 429].includes(err.status)))
+    } finally {
+      pending.current = null
+      setBusy(false)
+      setPausing(false)
+      for (const name of ['boxes', 'domains', 'overview']) void client.invalidateQueries({ queryKey: [name, username] })
+    }
+  }
+
+  return (
+    <Modal open size={result ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
+      description={result ? undefined : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱，系统自动生成随机后缀和独立密码。`}
+      footer={confirming ? <>
+        <Button size="sm" variant="outline" onClick={keepOpen}>返回</Button>
+        <Button size="sm" variant="danger" onClick={close}>确认关闭</Button>
+      </> : busy && Number(count) > MAILBOX_BATCH_PAGE ? <>
+        <Button size="sm" variant="outline" disabled={pausing} onClick={() => { pause.current = true; setPausing(true) }}>
+          {pausing ? '正在等待本组完成…' : '本组完成后暂停'}
+        </Button>
+      </> : result ? <>
+        <Button size="sm" variant={more ? 'outline' : 'primary'} onClick={requestClose}>{more ? '结束批次' : '完成'}</Button>
+        {more && <Button size="sm" onClick={() => void submit()}>{error ? '重试当前组' : '继续创建'}</Button>}
+      </> : <>
+        <Button size="sm" variant="outline" disabled={busy} onClick={requestClose}>取消</Button>
+        <Button size="sm" type="submit" form="batch-mailboxes" loading={busy} disabled={!canSubmit}>
+          {busy ? '正在创建…' : uncertain ? '重试原批次' : '确认批量创建'}
+        </Button>
+      </>}>
+      <div ref={content} tabIndex={-1} className="text-xs outline-none">
+        {confirming && <p role="alert" className={warning}>
+          {more && '关闭后剩余部分将不再自动创建。'}
+          {hasPasswords ? '已保存账号和密码吗？关闭后将清除本次密码，无法再次导出。' : '创建结果尚未确认。关闭后将无法重试原批次，请先核对邮箱列表，避免重复创建。'}
+        </p>}
+        <div hidden={confirming} inert={confirming}>
+          {Number(count) > MAILBOX_BATCH_PAGE && (busy || result) && <div className="mb-3 space-y-1">
+            <div role="status">{busy ? '正在创建' : more ? '已暂停' : done < Number(count) ? '已停止' : '已完成'} · 已处理 {done} / {count}</div>
+            <progress className="w-full accent-indigo-600" max={Number(count)} value={done} aria-label="批量创建进度" />
+            {busy && <p className={hint}>请保持页面打开，暂停后可以导出已返回的账号。</p>}
+            {!busy && !more && done < Number(count) && <p role="alert" className={warning}>剩余 {Number(count) - done} 个未提交，请核对失败原因和邮箱状态。</p>}
+          </div>}
+          {result ? <>
+            {error && <p role="alert" className={invalid}>{error} 已完成的结果已保留，重试时不会重复提交之前的组。</p>}
+            <BatchResults result={result} />
+          </>
+            : domainsLoading ? <p role="status">正在加载域名…</p>
+            : domainsError ? <p role="alert" className={invalid}>无法加载域名，请刷新页面后重试。</p>
+            : !domains.length ? <p role="alert" className={warning}>当前没有可分配新邮箱的授权域名。请检查域名状态和分配权限。</p>
+            : <form id="batch-mailboxes" onSubmit={submit} autoComplete="off" className="space-y-4">
+              <fieldset disabled={busy || uncertain} className="min-w-0 space-y-4 font-semibold">
+                <label className="block">所属域名
+                  <select className={field} value={domain} required onChange={e => setSelection(e.target.value)}>
+                    {!domain && <option value="" disabled>请选择域名</option>}
+                    {domains.map(d => <option key={d.id} value={d.name}>{d.name}</option>)}
+                  </select>
+                </label>
+                {!domain && <p role="alert" className={warning}>指定域名不可用，请手动选择其他域名。</p>}
+                <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-3">
+                  <label>创建数量
+                    <input type="number" min={1} max={MAX_MAILBOX_BATCH} step={1} required className={field} value={count}
+                      onChange={e => setCount(e.target.value)} aria-invalid={!validCount} aria-describedby="batch-count" />
+                  </label>
+                  <label>邮箱前缀（可选）
+                    <input className={field} value={prefix} onChange={e => setPrefix(e.target.value)} maxLength={16}
+                      spellCheck={false} autoCapitalize="none" placeholder="例如 team" aria-invalid={!validPrefix} aria-describedby="batch-prefix" />
+                  </label>
+                  <span id="batch-count" className={validCount ? hint : invalid}>1–{MAX_MAILBOX_BATCH} 的整数</span>
+                  <span id="batch-prefix" className={validPrefix ? hint : invalid}>最多 16 位，仅限小写英文字母和数字</span>
+                </div>
+              </fieldset>
+              <div className="space-y-1.5 rounded-xl bg-indigo-50 p-3.5 text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
+                {domain && validPrefix && <p className="break-all font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">[随机后缀]</span>@{domain}</p>}
+                <p className="flex items-start gap-1.5 leading-5"><ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden />
+                  密码仅在首次创建成功时返回。请在关闭前导出 CSV 或 JSON。
+                </p>
+              </div>
+              {validCount && Number(count) > MAILBOX_BATCH_PAGE && !busy && <p className={hint}>每组最多 {MAILBOX_BATCH_PAGE} 个，共 {Math.ceil(Number(count) / MAILBOX_BATCH_PAGE)} 组。系统将逐组创建，请保持页面打开，完成后可统一导出。</p>}
+              {busy && Number(count) <= MAILBOX_BATCH_PAGE && <p role="status" className={hint}>正在创建邮箱，请勿关闭页面。</p>}
+              {error && <p role="alert" className={invalid}>{error}{uncertain && ' 部分邮箱可能已创建，请重试原批次，避免重复创建。'}</p>}
+            </form>}
+        </div>
+      </div>
+    </Modal>
+  )
+}

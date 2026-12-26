@@ -34,7 +34,7 @@ it('exposes every Open API method and path and downloads the spec through the ad
   await openDocs()
   expect(operations()).toEqual([
     'GET /health', 'GET /openapi.yaml', 'GET /domains', 'POST /domains', 'GET /domains/{id}/dns',
-    'GET /mailboxes', 'POST /mailboxes', 'PATCH /mailboxes/{address}/settings', 'PATCH /mailboxes/{address}/password',
+    'GET /mailboxes', 'POST /mailboxes', 'POST /mailboxes/batch', 'POST /mailboxes/direct', 'PATCH /mailboxes/{address}/settings', 'PATCH /mailboxes/{address}/password',
     'PUT /mailboxes/{address}/aliases', 'DELETE /mailboxes/{address}', 'GET /messages', 'GET /messages/{mailbox}/{id}',
     'GET /messages/{mailbox}/{id}/raw', 'GET /messages/{mailbox}/{id}/attachments/{part}', 'GET /sync/messages',
     'GET /export/messages', 'POST /messages/send', 'GET /sent', 'GET /sent/{id}',
@@ -53,9 +53,9 @@ it('intersects categories with path, parameter and JSON field matches', async ()
   await user.type(input, 'raw')
   expect(operations()).toEqual(['GET /messages/{mailbox}/{id}/raw'])
   await user.clear(input)
-  await user.click(screen.getByRole('button', { name: '邮箱管理 (6)' }))
+  await user.click(screen.getByRole('button', { name: '邮箱管理 (8)' }))
   await user.type(input, 'quotaBytes')
-  expect(operations()).toEqual(['GET /mailboxes', 'POST /mailboxes', 'PATCH /mailboxes/{address}/settings'])
+  expect(operations()).toEqual(['GET /mailboxes', 'POST /mailboxes', 'POST /mailboxes/direct', 'PATCH /mailboxes/{address}/settings'])
 })
 
 it('opens a keyboard-accessible endpoint, copies its command and removes collapsed details', async () => {

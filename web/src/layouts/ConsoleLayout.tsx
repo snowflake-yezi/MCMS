@@ -158,7 +158,7 @@ export function ConsoleLayout({ user, onLogout, fullBleed = false, children }: C
           heading: '开放与收件',
           items: [
             { to: '/users', label: '用户与权限', icon: Users },
-            { to: '/integrations', label: '开放平台', icon: Webhook },
+            { to: '/integrations', label: 'API 密钥与集成', icon: Webhook },
             {
               to: '/mail',
               label: '聚合收件箱',

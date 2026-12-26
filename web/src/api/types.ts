@@ -45,6 +45,7 @@ export interface Domain {
   id: string
   name: string
   enabled: boolean
+  allocationEnabled: boolean
   catchAll: string
   dkimCount: number
   mailboxCount?: number

@@ -728,7 +728,7 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
         <p className="text-xs text-zinc-500 dark:text-zinc-400">
           {q ? '匹配' : '该域名下共有'} <strong className="text-zinc-900 dark:text-white">{domainBoxes.data?.total ?? list.length}</strong> 个纳管邮箱
         </p>
-        {domain.enabled && (
+        {domain.enabled && domain.allocationEnabled !== false && (
           <Button
             size="xs"
             onClick={() => navigate(`/mailboxes?create=1&domain=${encodeURIComponent(domain.id)}`)}
@@ -751,7 +751,7 @@ function DomainMailboxesTab({ domain, username }: { domain: Domain; username: st
         <EmptyState
           icon={<Users className="h-5 w-5" />}
           title={q ? '没有匹配的邮箱' : '此域名还没有邮箱账号'}
-          description={q ? '请尝试其他关键词。' : '创建邮箱后即可立即接收外网来信并在聚合收件箱中查看。'}
+          description={q ? '请尝试其他关键词。' : domain.allocationEnabled === false ? '可在「路由与域名状态」中开启新邮箱分配。' : '创建邮箱后即可立即接收外网来信并在聚合收件箱中查看。'}
         />
       ) : (
         <div className="overflow-hidden rounded-xl border border-zinc-200 dark:border-white/[0.08]">
@@ -816,9 +816,10 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
   const currentQuota = effective == null ? '—' : quotaLabel(effective)
   const [target, setTarget] = useState(domain.catchAll || '')
   const [pauseModal, setPauseModal] = useState(false)
+  const allocationEnabled = domain.allocationEnabled !== false
 
   const update = useMutation({
-    mutationFn: (payload: { enabled: boolean } | { catchAll: string } | { defaultQuotaBytes: number | null }) =>
+    mutationFn: (payload: { enabled: boolean } | { allocationEnabled: boolean } | { catchAll: string } | { defaultQuotaBytes: number | null }) =>
       api(domainPath(domain.id), 'PATCH', payload),
     onSuccess: async (_, vars) => {
       setPauseModal(false)
@@ -831,6 +832,8 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
         toast.success('新建邮箱默认配额已更新', domain.name)
       } else if ('catchAll' in vars) {
         toast.success('泛收件路由已更新', vars.catchAll ? `未知地址将投递至 ${vars.catchAll}` : '已关闭 Catch-all 泛收件')
+      } else if ('allocationEnabled' in vars) {
+        toast.success(vars.allocationEnabled ? '已开启新邮箱分配' : '已关闭新邮箱分配', domain.name)
       } else {
         toast.success(vars.enabled ? '域名已恢复启用' : '域名已暂停收信', domain.name)
       }
@@ -868,6 +871,30 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
         </form>
       </div>
 
+      <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 p-4 dark:border-white/[0.08]">
+        <div>
+          <h4 className="text-sm font-semibold">新邮箱分配</h4>
+          <p id="allocation-hint" className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            关闭后，管理后台和开放 API 均无法在此域名下创建邮箱。已有邮箱收信和授权不受影响。
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-label="新邮箱分配"
+          aria-describedby="allocation-hint"
+          aria-checked={allocationEnabled}
+          disabled={update.isPending}
+          onClick={() => update.mutate({ allocationEnabled: !allocationEnabled })}
+          className="inline-flex cursor-pointer items-center gap-2 rounded-full text-xs font-medium focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-wait disabled:opacity-50"
+        >
+          {allocationEnabled ? '已开启' : '已关闭'}
+          <span className={cn('flex h-5 w-9 items-center rounded-full p-0.5', allocationEnabled ? 'bg-indigo-600' : 'bg-zinc-400 dark:bg-zinc-600')}>
+            <span className={cn('h-4 w-4 rounded-full bg-white shadow-sm transition-transform', allocationEnabled && 'translate-x-4')} />
+          </span>
+        </button>
+      </section>
+
       <section className="space-y-3 rounded-xl border border-zinc-200/80 p-4 dark:border-white/[0.08]">
         <h4 className="text-sm font-semibold">新建邮箱默认配额</h4>
         <p className="text-xs text-zinc-500">{domain.defaultQuotaBytes == null ? `继承全站默认（${currentQuota}）` : domain.defaultQuotaBytes === 0 ? '本域不限制' : `本域独立设置（${currentQuota}）`}</p>
@@ -897,12 +924,12 @@ function DomainSettingsTab({ domain, username }: { domain: Domain; username: str
             </div>
             <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
               {domain.enabled
-                ? '域名当前正常接收公网 SMTP 来信，并允许创建新邮箱账号。'
+                ? '域名当前正常接收公网 SMTP 来信。'
                 : '域名已暂停：SMTP 对新来信返回 451 临时延后重试，且暂不可新建邮箱，已有历史邮件完整保留。'}
             </p>
           </div>
           {domain.enabled ? (
-            <Button variant="outline" size="sm" onClick={() => setPauseModal(true)}>
+            <Button variant="outline" size="sm" disabled={update.isPending} onClick={() => setPauseModal(true)}>
               <PauseCircle className="h-3.5 w-3.5 text-amber-600" />
               暂停域名
             </Button>
@@ -940,7 +967,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
   const [searchParams, setSearchParams] = useSearchParams()
   const domainsQuery = useDomains(username, true)
 
-  const [tab, setTab] = useState<DomainTab>('dns')
+  const [tab, setTab] = useState<DomainTab>(() => searchParams.get('tab') === 'settings' ? 'settings' : 'dns')
   const [search, setSearch] = useState('')
   const [connectOpen, setConnectOpen] = useState(searchParams.has('add'))
   const [prefillDomain, setPrefillDomain] = useState('')
@@ -1131,10 +1158,11 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                         <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-300 dark:bg-zinc-600" />
                       )}
                     </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      <span className="tabular-nums">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span className="mr-auto tabular-nums">
                         {d.mailboxCount ?? 0} 邮箱 · DKIM {d.dkimCount}
                       </span>
+                      {d.allocationEnabled === false && <Badge variant="neutral" className="px-1.5 py-0 text-[10px]">停止分配</Badge>}
                       <Badge variant={d.enabled ? 'success' : 'warning'} className="px-1.5 py-0 text-[10px]">
                         {d.enabled ? '启用' : '暂停'}
                       </Badge>
@@ -1157,6 +1185,14 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                     <Badge variant={active.enabled ? 'success' : 'warning'} dot>
                       {active.enabled ? '已启用' : '已暂停'}
                     </Badge>
+                    <button
+                      type="button"
+                      onClick={() => setTab('settings')}
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:border-white/15 dark:text-indigo-300 dark:hover:bg-indigo-500/10"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                      {active.allocationEnabled === false ? '新邮箱分配已关闭' : '新邮箱分配已开启'}
+                    </button>
                     <Badge
                       variant={
                         active.health === 'ok'
@@ -1180,7 +1216,7 @@ export function DomainsPage({ username, superAdmin }: { username: string; superA
                   </CardDescription>
                 </div>
 
-                {active.enabled && (
+                {active.enabled && active.allocationEnabled !== false && (
                   <Button
                     size="xs"
                     onClick={() =>

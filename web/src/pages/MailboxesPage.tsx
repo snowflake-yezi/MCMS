@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   AtSign,
@@ -7,9 +7,11 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Mails,
   MailOpen,
   Palmtree,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Server,
@@ -22,6 +24,7 @@ import {
 import { api } from '../api/client'
 import { domainPath, useDomains, useMailboxDefaults, useMailboxes } from '../api/queries'
 import type { Domain, MailboxSortKey, MailboxAlias, MailboxItem, VacationConfig } from '../api/types'
+import { BatchCreateMailboxesModal } from '../components/BatchCreateMailboxesModal'
 import { QuotaPicker, quotaLabel, useQuotaChoice } from '../components/ui/QuotaPicker'
 import { RowActionMenu } from '../components/ui/RowActionMenu'
 import { Badge } from '../components/ui/Badge'
@@ -64,7 +67,7 @@ function CreateMailboxModal({
   const client = useQueryClient()
   const toast = useToast()
 
-  const activeDomains = useMemo(() => domains.filter((d) => d.enabled !== false), [domains])
+  const activeDomains = useMemo(() => domains.filter((d) => d.enabled !== false && d.allocationEnabled !== false), [domains])
   const [selectedDomainId, setSelectedDomainId] = useState<string | null>(null)
   const [localPart, setLocalPart] = useState('')
   const [password, setPassword] = useState('')
@@ -77,9 +80,10 @@ function CreateMailboxModal({
   const prefix = localPart.trim().toLowerCase()
   const prefixValid = /^[a-z0-9][a-z0-9._+-]{0,63}$/.test(prefix) && !prefix.endsWith('.') && !prefix.includes('..')
 
-  const selectedDomain = selectedDomainId !== null
-    ? activeDomains.find(d => d.id === selectedDomainId)
-    : initialDomainId ? activeDomains.find(d => d.id === initialDomainId || d.name === initialDomainId) : activeDomains[0]
+  const requestedDomain = selectedDomainId !== null
+    ? domains.find(d => d.id === selectedDomainId)
+    : initialDomainId ? domains.find(d => d.id === initialDomainId || d.name === initialDomainId) : activeDomains[0]
+  const selectedDomain = requestedDomain && activeDomains.includes(requestedDomain) ? requestedDomain : undefined
   const effective = selectedDomain?.effectiveDefaultQuotaBytes ?? selectedDomain?.defaultQuotaBytes ?? globalQuota
   const strength = evaluatePasswordStrength(password)
 
@@ -124,7 +128,7 @@ function CreateMailboxModal({
       open={open}
       onClose={onClose}
       title="创建邮箱账号"
-      description="在已启用域名下开通独立邮箱，同时支持网页聚合访问与标准客户端认证。"
+      description="选择已启用且允许分配新邮箱的域名，开通独立邮箱。"
       footer={!created &&
         <>
           <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
@@ -154,13 +158,13 @@ function CreateMailboxModal({
         </div>
       </div> : domainsLoading ? <div role="status" aria-label="正在加载域名"><Skeleton className="h-16 w-full" /></div> : activeDomains.length === 0 ? (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
-          当前没有处于启用状态的域名。请先前往「域名管理」接入并启用一个域名。
+          当前没有可分配新邮箱的域名。请前往「域名管理」启用域名并开启新邮箱分配。
           <div className="mt-3">
             <Button
               size="xs"
               onClick={() => {
                 onClose()
-                navigate('/domains?add=1')
+                navigate(domains.length ? '/domains' : '/domains?add=1')
               }}
             >
               前往域名管理
@@ -190,7 +194,13 @@ function CreateMailboxModal({
                 </option>
               ))}
             </select>
-            {!selectedDomain && <p role="alert" className="mt-1 text-xs text-amber-600">指定的域名不可用或已暂停，请手动选择一个启用中的域名</p>}
+            {!selectedDomain && (
+              <p role="alert" className="mt-1 text-xs text-amber-600">
+                {requestedDomain?.allocationEnabled === false
+                  ? '指定的域名已关闭新邮箱分配，请手动选择其他域名'
+                  : '指定的域名不可用或已暂停，请手动选择一个启用中的域名'}
+              </p>
+            )}
             <p className="mt-1 text-xs text-zinc-500">本域默认配额：{effective == null ? '—' : quotaLabel(effective)}{effective ? (selectedDomain?.defaultQuotaBytes == null ? '（继承全站默认）' : '（本域自定义）') : ''}</p>
           </div>
 
@@ -993,6 +1003,18 @@ function VacationDrawer({
 }
 
 const PAGE_SIZE = 50
+type MailboxAccess = 'enabled' | 'disabled' | 'pending' | 'unmanaged'
+type AccessChange = { address: string; mailboxUid: string; enabled: boolean }
+
+function mailboxAccessLabel(access?: MailboxAccess) {
+  switch (access) {
+    case 'enabled': return '已启用'
+    case 'disabled': return '已停用'
+    case 'pending': return '状态不一致'
+    case 'unmanaged': return '需核对权限'
+    default: return '状态未知'
+  }
+}
 const fieldClass = 'h-8 min-w-0 max-w-full rounded-lg border border-zinc-200/80 bg-white px-2.5 text-xs dark:border-white/[0.08] dark:bg-[#101219]'
 
 function DefaultQuotaModal({ username, initial, onClose }: { username: string; initial: number; onClose: () => void }) {
@@ -1020,6 +1042,7 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
   const toast = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
   const [policyOpen, setPolicyOpen] = useState(false)
+  const [batchOpen, setBatchOpen] = useState(false)
   const defaults = useMailboxDefaults(username, superAdmin)
   const domainsQuery = useDomains(username, true)
 
@@ -1040,6 +1063,7 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
   const [settingsTarget, setSettingsTarget] = useState<MailboxItem | null>(null)
   const [vacationTarget, setVacationTarget] = useState<MailboxItem | null>(null)
   const [passwordTarget, setPasswordTarget] = useState<MailboxItem | null>(null)
+  const [accessTarget, setAccessTarget] = useState<AccessChange | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<MailboxItem | null>(null)
 
   const createOpen = searchParams.has('create')
@@ -1076,6 +1100,31 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
   }
 
   const allBoxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
+  const uids = allBoxes.flatMap(box => box.mailboxUid ? [box.mailboxUid] : [])
+  const accessQuery = useQuery({
+    queryKey: ['mailbox-access', username, uids],
+    enabled: superAdmin && uids.length > 0 && !boxesQuery.isPlaceholderData,
+    queryFn: ({ signal }) => api<{ access: Record<string, MailboxAccess> }>(
+      `/api/v1/admin/mailboxes/access?${new URLSearchParams(uids.map(uid => ['uid', uid]))}`, 'GET', undefined, signal,
+    ),
+    retry: false,
+    refetchInterval: 60_000,
+  })
+  const refreshAccess = () => client.invalidateQueries({ queryKey: ['mailbox-access', username] })
+  const accessMutation = useMutation({
+    mutationFn: async ({ address, mailboxUid, enabled }: AccessChange) => {
+      const result = await api<{ mailboxUid: string; enabled: boolean }>(
+        `/api/v1/admin/mailboxes/${encodeURIComponent(address)}/access`, 'PUT', { mailboxUid, enabled },
+      )
+      if (result.mailboxUid !== mailboxUid || result.enabled !== enabled) throw new Error('未能确认邮箱状态，请刷新核对')
+    },
+    onSuccess: (_, target) => toast.success(target.enabled ? '邮箱已启用' : '邮箱已停用，历史邮件已保留', target.address),
+    onError: err => toast.error('邮箱状态变更未确认', err.message),
+    onSettled: async () => {
+      setAccessTarget(null)
+      await refreshAccess()
+    },
+  })
   const domains = domainsQuery.data?.domains ?? []
   const domainMap = useMemo(() => new Map(domains.map((d) => [d.name, d])), [domains])
 
@@ -1108,11 +1157,16 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
             <Button
               variant="outline"
               size="sm"
-              loading={boxesQuery.isFetching}
-              onClick={() => void boxesQuery.refetch()}
+              loading={boxesQuery.isFetching || accessQuery.isFetching}
+              onClick={() => { void boxesQuery.refetch(); void refreshAccess() }}
             >
               <RefreshCw className="h-3.5 w-3.5" />
               刷新
+            </Button>
+            <Button variant="outline" size="sm" aria-haspopup="dialog" disabled={allowedDomains?.length === 0}
+              onClick={() => setBatchOpen(true)}>
+              <Mails className="h-3.5 w-3.5" />
+              批量创建
             </Button>
             <Button size="sm" onClick={() => openCreate()}>
               <Plus className="h-3.5 w-3.5" />
@@ -1153,6 +1207,9 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
           </select>
         </div>
 
+        {superAdmin && accessQuery.isError && <p role="alert" className="px-5 py-3 text-xs text-amber-700 dark:text-amber-400">
+          无法核实邮箱权限，已暂停状态切换。请刷新重试。
+        </p>}
         {/* DataTable */}
         {boxesQuery.isPending ? (
           <div className="space-y-2.5 p-5">
@@ -1201,6 +1258,17 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
                   const dom = domainMap.get(domName)
                   const local = box.address.split('@')[0] || '?'
                   const aliases = box.aliases ?? []
+                  const mailboxUid = box.mailboxUid
+                  const access = superAdmin && mailboxUid && accessQuery.isSuccess ? accessQuery.data.access?.[mailboxUid] : undefined
+                  const accessActions = !mailboxUid || accessMutation.isPending || boxesQuery.isPlaceholderData ? [] : [
+                    ...(access === 'enabled' || access === 'pending' ? [{
+                      label: access === 'pending' ? '重试停用' : '停用邮箱', icon: Power,
+                      run: () => setAccessTarget({ address: box.address, mailboxUid, enabled: false }),
+                    }] : []),
+                    ...(access === 'disabled' || access === 'pending' ? [{
+                      label: '启用邮箱', icon: Power, run: () => setAccessTarget({ address: box.address, mailboxUid, enabled: true }),
+                    }] : []),
+                  ]
                   return (
                     <tr
                       key={box.id}
@@ -1255,13 +1323,14 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
                         </div>
                       </td>
                       <td className="px-3.5 py-3">
-                        {dom ? (
-                          <Badge variant={dom.enabled ? 'success' : 'warning'} dot>
-                            {dom.enabled ? '收信中' : '域暂停'}
-                          </Badge>
-                        ) : (
-                          <span className="font-mono text-zinc-500">{domName}</span>
-                        )}
+                        <div className="flex flex-wrap gap-1">
+                          {superAdmin && <Badge variant={access === 'enabled' ? 'success' : access === 'disabled' ? 'danger' : 'warning'} dot>
+                            {accessQuery.isLoading ? '核实中' : mailboxAccessLabel(access)}
+                          </Badge>}
+                          {dom?.enabled === false && <Badge variant="warning" dot>域暂停</Badge>}
+                          {!superAdmin && dom?.enabled && <Badge variant="neutral">域已启用</Badge>}
+                          {!dom && <span className="font-mono text-zinc-500">{domName}</span>}
+                        </div>
                       </td>
                       <td className="px-3.5 py-3 text-right font-mono tabular-nums">
                         <span className="font-medium text-zinc-800 dark:text-zinc-200">
@@ -1306,6 +1375,7 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
                             { label: '假期自动回复', icon: Palmtree, run: () => setVacationTarget(box) },
                             { label: '重置密码', icon: KeyRound, run: () => setPasswordTarget(box) },
                             { label: '客户端配置', icon: Server, run: () => setConfigTarget(box) },
+                            ...accessActions,
                             { label: '删除邮箱', icon: Trash2, danger: true, run: () => setDeleteTarget(box) },
                           ]} />
                         </div>
@@ -1326,6 +1396,15 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
 
       {superAdmin && policyOpen && globalQuota != null && <DefaultQuotaModal username={username} initial={globalQuota} onClose={() => setPolicyOpen(false)} />}
       {/* Drawers & Modals */}
+      {batchOpen && <BatchCreateMailboxesModal
+        key={username}
+        username={username}
+        domains={domains.filter(d => d.enabled !== false && d.allocationEnabled !== false && (!allowedDomains || allowedDomains.includes(d.name)))}
+        domainsLoading={domainsQuery.isPending}
+        domainsError={domainsQuery.isError}
+        initialDomain={domainFilter || initialDomain}
+        onClose={() => setBatchOpen(false)}
+      />}
       <CreateMailboxModal
         key={`${createOpen}-${initialDomain}`}
         open={createOpen}
@@ -1369,6 +1448,19 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
         mxHost={boxesQuery.data?.mxHost || ''}
         onClose={() => setConfigTarget(null)}
       />
+
+      {accessTarget && <ConfirmDialog
+        open
+        onClose={() => { if (!accessMutation.isPending) setAccessTarget(null) }}
+        onConfirm={() => accessMutation.mutate(accessTarget)}
+        loading={accessMutation.isPending}
+        title={`${accessTarget.enabled ? '启用' : '停用'}邮箱 ${accessTarget.address}？`}
+        description={accessTarget.enabled
+          ? '恢复此邮箱的默认权限，原密码、别名和历史邮件保持不变。域名暂停等限制仍然生效。'
+          : '保留账号、密码、别名和历史邮件，禁止新登录、发信和本地投递，并使邮箱登录的 MCMS 会话失效。未配置收件策略时，SMTP 仍可能先接受来信再永久退回。已有客户端连接和已提交的发信可能继续。'}
+        confirmLabel={accessTarget.enabled ? '确认启用' : '确认停用'}
+        danger={!accessTarget.enabled}
+      />}
 
       <ConfirmDialog
         open={!!deleteTarget}
