@@ -281,7 +281,7 @@ func TestBodyFragmentsUseIndexedTextBeforePagination(t *testing.T) {
 	}
 	const box = "itinerary@example.test"
 	src := &fixtureMail{state: "v1", messages: map[string]stalwart.Message{}}
-	for i, body := range []string{"🛫 行程通知\n航班 MU5101，值机 50%_!", "行程单 mu5133", "其他", ""} {
+	for i, body := range []string{strings.Repeat("旅客须知🛫 ", 150) + "行程通知\n航班 MU5101，值机 50%_!", "行程单 mu5133", "其他", ""} {
 		id := fmt.Sprint(i)
 		src.ids = append(src.ids, id)
 		src.messages[id] = stalwart.Message{
@@ -315,6 +315,19 @@ func TestBodyFragmentsUseIndexedTextBeforePagination(t *testing.T) {
 	search("%", 0, true, "0", false)
 	search("_", 0, true, "0", false)
 	search("mu519", 0, true, "", false)
+
+	// The search result itself provides context even for a match after the
+	// ordinary 512-byte preview. Literal wildcard characters are not patterns.
+	for _, term := range []string{"mu5101", "50%_!", "行程通知"} {
+		res, err := store.Search(ctx, Query{MailboxIDs: []string{box}, Folder: "inbox", Text: term, BodyOnly: true})
+		if err != nil || len(res.Items) != 1 {
+			t.Fatalf("body context %q: %v, count %d", term, err, len(res.Items))
+		}
+		got := res.Items[0].Snippet
+		if len(got) > 512 || !strings.Contains(got, "行程通知 航班 MU5101，值机 50%_!") || strings.Contains(got, "标题词") {
+			t.Errorf("body context missing or invalid for %q", term)
+		}
+	}
 
 	// Upgrade a mailbox whose Message-IDs were already complete. No header or
 	// filename can become a false body hit while older messages are reindexed.
@@ -784,6 +797,26 @@ func TestSearchPersistedOwnership(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, tc.want) || len(res.Items) != len(tc.want) {
 			t.Fatalf("search %+v: %+v", tc.q, res)
+		}
+	}
+
+	// The same email ID in two authorized mailboxes must expose its own
+	// body, never the stale snippet or a deleted or unresolved mailbox.
+	_, err = pool.Exec(ctx, `UPDATE mcms_inbox_message SET folder_roles='{inbox}', snippet='unrelated',
+		search_text='header ' || repeat('z',700) || ' ticket-42 ' || mailbox_id,
+		body_chars=length(' ticket-42 ' || mailbox_id)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Search(ctx, Query{ScopeAll: true, Folder: "inbox", Text: "TICKET-42", BodyOnly: true})
+	if err != nil || len(res.Items) != 2 || res.HasMore {
+		t.Fatalf("cross-mailbox search: %v, count %d", err, len(res.Items))
+	}
+	for i, address := range []string{"a@one.test", "b@two.test"} {
+		item := res.Items[i]
+		if item.MailboxID != address || item.ID != "1" || item.Snippet != "ticket-42 "+address ||
+			item.MailboxUID != []string{uid, "static-b"}[i] {
+			t.Errorf("incorrect body or ownership at position %d", i)
 		}
 	}
 }

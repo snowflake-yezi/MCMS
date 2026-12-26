@@ -375,8 +375,16 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		filters = append(filters, fmt.Sprintf(`(received_at < $%[1]d OR received_at = $%[1]d AND ('inbound' < $%[2]d OR 'inbound' = $%[2]d AND (mailbox_id COLLATE "C",email_id COLLATE "C") > ($%[3]d,$%[4]d)))`, n, n+1, n+2, n+3))
 		args = append(args, c.Timestamp, c.Direction, c.Mailbox, c.ID)
 	}
+	preview := "snippet"
+	if query.BodyOnly {
+		// Fetch context from the indexed body, not the header or a stale opening
+		// preview. PostgreSQL counts characters here, even for multibyte text.
+		args = append(args, strings.Fields(query.Text)[0])
+		preview = fmt.Sprintf(`substr(right(search_text, body_chars),
+			greatest(1, strpos(lower(right(search_text, body_chars)), lower($%d::text)) - 48), 512)`, len(args))
+	}
 	args = append(args, query.Limit+1, query.Offset)
-	statement := `SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, ` + ownerColumn + `
+	statement := `SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, ` + preview + `, unread, starred, has_attachments, folder_roles, ` + ownerColumn + `
 		FROM mcms_inbox_message ` + ownerJoin + ` WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
 		" ORDER BY received_at DESC, mailbox_id COLLATE \"C\", email_id COLLATE \"C\" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 	var db queryer = store.pool
@@ -416,6 +424,9 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 			return result, err
 		}
 		item.Address = item.MailboxID
+		if query.BodyOnly {
+			item.Snippet = clean(strings.Join(strings.Fields(item.Snippet), " "), 512)
+		}
 		if !joinScope {
 			item.MailboxUID = query.Owners[item.MailboxID]
 		}
