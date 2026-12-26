@@ -937,7 +937,8 @@ func TestOpenSearchAndDiscovery(t *testing.T) {
  UPDATE mcms_managed_mailbox SET aliases='[{"address":"hidden@b.test"},{"address":"work@a.test"},{"address":"svc@a.test"}]' WHERE address='me@a.test';
  INSERT INTO mcms_inbox_sync(mailbox_id) SELECT address FROM mcms_managed_mailbox;
  INSERT INTO mcms_inbox_message(mailbox_id,email_id,message_id,subject,sender,recipients,received_at,snippet,unread,starred,has_attachments,folder_roles,search_text,search_vector,scan_epoch)
- SELECT mailbox_id,'local','<abc@host>','report','Alice','','2024-01-05T12:00Z','',true,false,false,'{inbox}','report','','1' FROM mcms_inbox_sync;`)
+ SELECT mailbox_id,'local','<abc@host>','report','Alice','','2024-01-05T12:00Z','',true,false,false,'{inbox}',E'report\nAlice\nBoarding MU5101','','1' FROM mcms_inbox_sync;
+ UPDATE mcms_inbox_message SET body_chars=char_length('Boarding MU5101');`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1008,6 +1009,18 @@ func TestOpenSearchAndDiscovery(t *testing.T) {
 	search("", scoped, "me@a.test")
 	search("domain=b.test", scoped)
 	search("sender=ali&after=2024-01-05&before=2024-01-05&messageId=abc%40host&q=report", scoped, "me@a.test")
+	const bodyURL = "/open/v1/messages?mailbox=me%40a.test&folder=inbox&searchIn=body&q="
+	for term, matches := range map[string]int{"mu51+BOARD": 1, "Alice": 0, "report": 0, "report+MU": 0} {
+		w := get(bodyURL+term, scoped, "", 200)
+		var result inbox.Result
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.SearchIn != "body" || len(result.Items) != matches {
+			t.Fatalf("body search %q: %s, %v", term, w.Body, err)
+		}
+	}
+	search("searchIn=body&q=boarding", scoped, "me@a.test")
+	for _, query := range []string{"searchIn=body", "searchIn=body&q=+", "searchIn=bad&q=x", "searchIn=body&searchIn=all&q=a", "searchIn=body&q=a&q=b"} {
+		get("/open/v1/messages?"+query, scoped, "", 400)
+	}
 	for _, query := range []string{"sender=Bob", "after=2025-01-01", "before=2023-01-01", "messageId=other", "q=unknown"} {
 		search(query, scoped)
 	}

@@ -51,6 +51,10 @@ func configureNetwork(api *receive.API) error {
 		api.TrustedProxies = append(api.TrustedProxies, p)
 	}
 	api.PublicIMAPHost = strings.TrimSpace(os.Getenv("MCMS_PUBLIC_IMAP_HOST"))
+	api.ExportIMAPHost = strings.TrimSpace(os.Getenv("MCMS_EXPORT_IMAP_HOST"))
+	if api.ExportIMAPHost == "" && os.Getenv("MCMS_EXPORT_IMAP_PORT") != "" {
+		return fmt.Errorf("MCMS_EXPORT_IMAP_PORT requires MCMS_EXPORT_IMAP_HOST")
+	}
 	api.PublicSMTPHost = strings.TrimSpace(os.Getenv("MCMS_PUBLIC_SMTP_HOST"))
 	api.PublicJMAPURL = strings.TrimSpace(os.Getenv("MCMS_PUBLIC_JMAP_URL"))
 	for _, port := range []struct {
@@ -59,6 +63,7 @@ func configureNetwork(api *receive.API) error {
 		fallback int
 	}{
 		{"MCMS_PUBLIC_IMAP_PORT", &api.PublicIMAPPort, 993},
+		{"MCMS_EXPORT_IMAP_PORT", &api.ExportIMAPPort, 993},
 		{"MCMS_PUBLIC_SMTP_SSL_PORT", &api.PublicSMTPSSLPort, 465},
 		{"MCMS_PUBLIC_SMTP_STARTTLS_PORT", &api.PublicSMTPStartTLSPort, 587},
 	} {
@@ -69,6 +74,14 @@ func configureNetwork(api *receive.API) error {
 				return fmt.Errorf("invalid %s port", port.key)
 			}
 			*port.target = n
+		}
+	}
+	if api.ExportIMAPHost == "" {
+		api.ExportIMAPHost, api.ExportIMAPPort = api.PublicIMAPHost, api.PublicIMAPPort
+	}
+	if host := api.ExportIMAPHost; host != "" && (!validProxyHost(host) || strings.HasSuffix(host, ".")) {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is4() {
+			return fmt.Errorf("invalid IMAP host for mailbox export")
 		}
 	}
 	return nil

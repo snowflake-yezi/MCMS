@@ -335,7 +335,7 @@ func (state *cursor) changes(ctx context.Context, p *syncPage, source Source, ma
 }
 
 func (state *cursor) backfillIDs(ctx context.Context, tx pgx.Tx, mailboxID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND message_id='' AND email_id>$2 ORDER BY email_id LIMIT $3`, mailboxID, state.messageIDBackfillCursor, syncPageSize)
+	rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND (message_id='' OR body_chars IS NULL) AND email_id>$2 ORDER BY email_id LIMIT $3`, mailboxID, state.messageIDBackfillCursor, syncPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -357,11 +357,15 @@ func (state *cursor) backfillMessageIDs(ctx context.Context, batch *pgx.Batch, s
 				return false, errors.New("unexpected email in backfill response")
 			}
 			delete(pending, m.ID)
-			if len(m.MessageID) > 0 {
-				if mid := stalwart.NormalizeMessageID(m.MessageID[0]); mid != "" {
-					batch.Queue(`UPDATE mcms_inbox_message SET message_id=$3 WHERE mailbox_id=$1 AND email_id=$2 AND message_id=''`, mailboxID, m.ID, mid)
-				}
-			}
+			// Rebuild text and its boundary together from the same Stalwart snapshot.
+			// UPDATE keeps sync_seq and avoids generating delivery events for old mail.
+			item := Summarize(mailboxID, m)
+			text, bodyChars := indexText(mailboxID, item, m)
+			batch.Queue(`UPDATE mcms_inbox_message
+				SET message_id=CASE WHEN message_id='' THEN $3 ELSE message_id END,
+				    search_text=$4, search_vector=array_to_tsvector($5::text[]), body_chars=$6
+				WHERE mailbox_id=$1 AND email_id=$2 AND (body_chars IS NULL OR (message_id='' AND $3<>''))`,
+				mailboxID, m.ID, item.MessageID, text, hanTerms(text), bodyChars)
 		}
 		for _, id := range missing {
 			if !pending[id] {
@@ -444,7 +448,7 @@ func (store *Store) syncStep(ctx context.Context, mailboxID string, source Sourc
 		return false, err
 	}
 
-	// Stage the entire page, including historical headers, without a pool connection.
+	// Stage the entire page, including historical search metadata, without a pool connection.
 	if fs.signature == "" || previous.roleState != fs.signature {
 		*fs, err = folderRoles(ctx, source)
 		if err != nil {

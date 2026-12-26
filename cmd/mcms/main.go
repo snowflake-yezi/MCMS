@@ -75,6 +75,7 @@ func run() (runErr error) {
 		SMTPProbeAddr: smtpProbeAddr,
 		WebHost:       strings.TrimSpace(os.Getenv("MCMS_WEB_HOST")),
 		Secure:        os.Getenv("MCMS_SECURE_COOKIES") == "true",
+		MailHubCompat: os.Getenv("MCMS_MAILHUB_COMPAT") == "true",
 		JMAPURL:       os.Getenv("MCMS_JMAP_SESSION_URL"),
 		MXAddresses:   os.Getenv("MCMS_MX_ADDRESSES"),
 		StalwartHost:  stalwartHost,
@@ -145,6 +146,9 @@ func run() (runErr error) {
 		receiver.Integrations = integrations
 		opsStore := ops.New(pool)
 		if err := opsStore.Migrate(bgCtx); err != nil {
+			return err
+		}
+		if err := domain.MigrateMailboxAccess(bgCtx, pool); err != nil {
 			return err
 		}
 		if _, err := opsStore.ReconcileStalePending(bgCtx); err != nil {

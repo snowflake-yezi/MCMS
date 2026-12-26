@@ -160,8 +160,8 @@ func answerValues(answers []dnsmessage.Resource, name string, kind dnsmessage.Ty
 
 func publicRecords(ctx context.Context, name string, kind dnsmessage.Type) ([]string, error) {
 	var err error
-	for _, endpoint := range []string{"https://dns.alidns.com/dns-query", "https://cloudflare-dns.com/dns-query"} {
-		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+	for _, endpoint := range []string{"https://dns.alidns.com/dns-query", "https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query"} {
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
 		var values []string
 		values, err = ask(attempt, endpoint, name, kind)
 		cancel()

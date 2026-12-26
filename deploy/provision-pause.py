@@ -17,9 +17,14 @@ import sys
 bootstrap = runpy.run_path(str(Path(__file__).with_name('bootstrap-receive.py')))
 SetupError = bootstrap['SetupError']
 NAME = 'mcms-domain-rcpt'
-SCRIPT = '''require ["reject", "vnd.stalwart.expressions"];
+DOMAIN_ONLY_SCRIPT = '''require ["reject", "vnd.stalwart.expressions"];
 if eval "query('mcms-domain-rcpt', 'SELECT 1::bigint WHERE NOT EXISTS (SELECT 1 FROM mcms_rcpt_policy.paused WHERE name = lower($1))', email_part(envelope.to, 'domain')) != 1" {
     reject "451 4.3.2 Recipient domain temporarily unavailable";
+}
+'''
+SCRIPT = '''require ["reject", "vnd.stalwart.expressions"];
+if eval "query('mcms-domain-rcpt', 'SELECT 1::bigint WHERE NOT EXISTS (SELECT 1 FROM mcms_rcpt_policy.paused WHERE name = split_part(lower($1),chr(64),2)) AND NOT EXISTS (SELECT 1 FROM mcms_rcpt_policy.suspended WHERE address = lower($1))', envelope.to) != 1" {
+    reject "451 4.3.2 Recipient temporarily unavailable";
 }
 '''
 STAGE = {'match': {'0': {'if': 'is_local_domain(rcpt_domain)', 'then': "'mcms-domain-rcpt'"}}, 'else': 'false'}
@@ -58,7 +63,18 @@ def database(psql, credentials):
     CREATE SCHEMA IF NOT EXISTS mcms_rcpt_policy;
     REVOKE ALL ON SCHEMA mcms_rcpt_policy FROM PUBLIC;
     CREATE OR REPLACE VIEW mcms_rcpt_policy.paused AS SELECT name FROM public.mcms_managed_domain WHERE NOT enabled;
+    CREATE OR REPLACE VIEW mcms_rcpt_policy.suspended AS
+        WITH blocked AS (
+            SELECT m.address, m.aliases FROM public.mcms_mailbox_suspension s
+            JOIN public.mcms_managed_mailbox m USING (address, mailbox_uid, account_id)
+        )
+        SELECT address FROM blocked
+        UNION ALL
+        SELECT lower(item->>'address') FROM blocked
+        CROSS JOIN LATERAL jsonb_array_elements(aliases) item
+        WHERE item->>'enabled'='true';
     REVOKE ALL ON mcms_rcpt_policy.paused FROM PUBLIC;
+    REVOKE ALL ON mcms_rcpt_policy.suspended FROM PUBLIC;
     SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT', '{role}')
         WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') \\gexec
     ALTER ROLE {role} PASSWORD '{verifier}';
@@ -66,11 +82,12 @@ def database(psql, credentials):
     ALTER ROLE {role} SET statement_timeout = '2s';
     GRANT USAGE ON SCHEMA mcms_rcpt_policy TO {role};
     GRANT SELECT ON mcms_rcpt_policy.paused TO {role};
+    GRANT SELECT ON mcms_rcpt_policy.suspended TO {role};
     COMMIT;
     '''
     result = subprocess.run([*psql, '-Xq', '-v', 'ON_ERROR_STOP=1'], input=sql, text=True, capture_output=True)
     if result.returncode:
-        raise SetupError('Cannot provision the read-only PostgreSQL lookup. Check the database and mcms_managed_domain migration.')
+        raise SetupError('Cannot provision the read-only PostgreSQL lookup. Check the domain and mailbox suspension migrations.')
 
 
 def record(admin, entity, key):
@@ -116,8 +133,11 @@ def configure(admin, credentials, db_host, db_name):
         admin.call('x:SieveSystemScript/set', {'create': {'pause': {'name': NAME, 'contents': SCRIPT, 'isActive': True}}})
     else:
         previous = admin.call('x:SieveSystemScript/get', {'ids': [script_id], 'properties': ['isActive', 'contents']})['list'][0]
-        if not previous.get('isActive') or previous.get('contents', '').strip() != SCRIPT.strip():
+        existing = previous.get('contents', '').strip()
+        if not previous.get('isActive') or existing not in (SCRIPT.strip(), DOMAIN_ONLY_SCRIPT.strip()):
             raise SetupError('Another system Sieve script uses the SMTP pause name')
+        if existing == DOMAIN_ONLY_SCRIPT.strip():
+            admin.call('x:SieveSystemScript/set', {'update': {script_id: {'contents': SCRIPT}}})
     if current != STAGE:
         reload(admin, 'ReloadSettings')
         admin.call('x:MtaStageRcpt/set', {'update': {'singleton': {'script': STAGE}}})

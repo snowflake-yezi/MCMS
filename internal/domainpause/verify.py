@@ -82,6 +82,9 @@ def verify():
             return docker(*psql, '-AtXq', '-v', 'ON_ERROR_STOP=1', stdin=statement)
         wait(lambda: sql('SELECT 1;'))
         sql('CREATE TABLE public.mcms_managed_domain(name text PRIMARY KEY, enabled boolean NOT NULL);')
+        sql('CREATE TABLE public.mcms_managed_mailbox(address text PRIMARY KEY, mailbox_uid text, account_id text, aliases jsonb);')
+        sql('CREATE TABLE public.mcms_mailbox_suspension(address text, mailbox_uid text, account_id text);')
+        sql("""INSERT INTO public.mcms_managed_mailbox VALUES ('demo@active.test','uid1','id1','[{"address":"alias@active.test","enabled":true}]');""")
         sql("INSERT INTO public.mcms_managed_domain VALUES ('active.test', true), ('paused.test', true);")
         credentials = {'username': 'mcms_rcpt_' + secrets.token_hex(8), 'password': secrets.token_urlsafe(32)}
         for attempt in range(2):
@@ -98,6 +101,10 @@ def verify():
                     received, detail = client.rcpt(address)
                     assert received == code, f'{address}: expected {code}, got {received} {detail!r}'
         wait(lambda: rcpts([('demo@active.test', 250), ('demo@paused.test', 250)]))
+        sql("INSERT INTO public.mcms_mailbox_suspension VALUES ('demo@active.test','uid1','id1');")
+        rcpts([('demo@active.test', 451), ('alias@active.test', 451), ('demo@paused.test', 250)])
+        sql("UPDATE public.mcms_managed_mailbox SET mailbox_uid='uid2';")
+        rcpts([('demo@active.test', 250)])
         sql("UPDATE public.mcms_managed_domain SET enabled = false WHERE name = 'paused.test';")
         wait(lambda: rcpts([('demo@paused.test', 451), ('demo@active.test', 250), ('other@PAUSED.TEST', 451)]))
         print('SMTP accepted the active domain and deferred both paused recipients within one transaction.', flush=True)

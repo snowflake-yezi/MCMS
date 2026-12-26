@@ -269,6 +269,86 @@ func TestSyncNoLockDuringIO(t *testing.T) {
 	}
 }
 
+func TestBodyFragmentsUseIndexedTextBeforePagination(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	store := New(pool)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const box = "itinerary@example.test"
+	src := &fixtureMail{state: "v1", messages: map[string]stalwart.Message{}}
+	for i, body := range []string{"🛫 行程通知\n航班 MU5101，值机 50%_!", "行程单 mu5133", "其他", ""} {
+		id := fmt.Sprint(i)
+		src.ids = append(src.ids, id)
+		src.messages[id] = stalwart.Message{
+			ID: id, Text: body, MessageID: []string{id + "@example.test"},
+			Subject: "行程 MU51\n标题词", From: []stalwart.Address{{Email: "only-sender@test"}},
+			Attachments: []stalwart.Attachment{{Name: "doc\n附件名.pdf"}},
+			ReceivedAt:  time.Unix(int64(i+1), 0), FolderIDs: []string{"one"},
+		}
+	}
+	if err := store.Sync(ctx, box, src); err != nil {
+		t.Fatal(err)
+	}
+	search := func(q string, offset int, bodyOnly bool, id string, more bool) {
+		t.Helper()
+		res, err := store.Search(ctx, Query{MailboxIDs: []string{box}, Folder: "inbox", Text: q,
+			BodyOnly: bodyOnly, Limit: 1, Offset: offset})
+		if err != nil || res.HasMore != more || (bodyOnly && res.SearchIn != "body") ||
+			(id == "" && len(res.Items) != 0) || (id != "" && (len(res.Items) != 1 || res.Items[0].ID != id)) {
+			t.Fatalf("q=%q, offset=%d: %+v, err=%v", q, offset, res, err)
+		}
+	}
+	for _, q := range []string{"标题词", "only-sender", "附件名", "itinerary@", "MU51 标题词"} {
+		search(q, 0, false, "3", true)
+		search(q, 0, true, "", false)
+	}
+	search("mu51 行程", 0, true, "1", true)
+	search("行程 mu51", 1, true, "0", false)
+	search("值", 0, true, "0", false)
+	search("知 航班", 0, true, "0", false)
+	search("%_!", 0, true, "0", false)
+	search("%", 0, true, "0", false)
+	search("_", 0, true, "0", false)
+	search("mu519", 0, true, "", false)
+
+	// Upgrade a mailbox whose Message-IDs were already complete. No header or
+	// filename can become a false body hit while older messages are reindexed.
+	if _, err := pool.Exec(ctx, `ALTER TABLE mcms_inbox_message DROP COLUMN body_chars;
+		CREATE TABLE old_sequences AS SELECT email_id,sync_seq FROM mcms_inbox_message`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	search("标题词", 0, true, "", false)
+	store.OnNewMessage = func(context.Context, NewMessageEvent) { t.Fatal("backfill emitted new mail") }
+	if err := store.Sync(ctx, box, src); err != nil {
+		t.Fatal(err)
+	}
+	search("行程 MU51", 0, true, "1", true)
+	search("附件名", 0, true, "", false)
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM old_sequences JOIN mcms_inbox_message
+		USING (email_id, sync_seq) WHERE body_chars IS NOT NULL`).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("preserved %d indexes: %v", count, err)
+	}
+	// Ordinary refresh can grow or shrink the body without shifting a header into it.
+	msg := src.messages["0"]
+	msg.Text = "晚"
+	src.messages["0"] = msg
+	if err := store.Refresh(ctx, box, src, "0"); err != nil {
+		t.Fatal(err)
+	}
+	search("晚", 0, true, "0", false)
+	search("附件名", 0, true, "", false)
+	search("MU51", 0, true, "1", false)
+}
+
 func TestScopedSearchAndSyncRecovery(t *testing.T) {
 	ctx := t.Context()
 	pool := inboxTestPool(t)

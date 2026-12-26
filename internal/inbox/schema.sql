@@ -38,6 +38,18 @@ ALTER TABLE mcms_inbox_message ADD COLUMN IF NOT EXISTS message_id text NOT NULL
 ALTER TABLE mcms_inbox_sync
     ADD COLUMN IF NOT EXISTS message_id_backfilled boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS message_id_backfill_cursor text NOT NULL DEFAULT '';
+-- The body is the last segment of search_text. Keep its character count so
+-- headers and attachment names containing line breaks cannot move the boundary.
+-- Reuse the resumable metadata pass, never the delivery/sync sequence.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='mcms_inbox_message'::regclass
+                   AND attname='body_chars' AND NOT attisdropped) THEN
+        ALTER TABLE mcms_inbox_message ADD COLUMN body_chars integer CHECK (body_chars BETWEEN 0 AND 131072);
+        UPDATE mcms_inbox_sync SET message_id_backfilled=false, message_id_backfill_cursor=''
+        WHERE email_state<>'' OR scan_epoch<>0;
+    END IF;
+END $$;
 ALTER TABLE mcms_inbox_message ADD COLUMN IF NOT EXISTS sync_seq bigserial;
 CREATE UNIQUE INDEX IF NOT EXISTS mcms_inbox_sync_seq_uidx ON mcms_inbox_message (sync_seq);
 CREATE INDEX IF NOT EXISTS mcms_inbox_by_mailbox_date ON mcms_inbox_message (mailbox_id, received_at DESC, email_id);

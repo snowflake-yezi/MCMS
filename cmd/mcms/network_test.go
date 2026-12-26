@@ -36,6 +36,32 @@ func TestHealthcheck(t *testing.T) {
 	}
 }
 
+func TestBatchIMAPDefaults(t *testing.T) {
+	t.Setenv("MCMS_PUBLIC_IMAP_HOST", "")
+	t.Setenv("MCMS_PUBLIC_IMAP_PORT", "")
+	t.Setenv("MCMS_EXPORT_IMAP_HOST", "mail.inbox.internal")
+	t.Setenv("MCMS_EXPORT_IMAP_PORT", "")
+	var api receive.API
+	if err := configureNetwork(&api); err != nil || api.PublicIMAPHost != "" || api.ExportIMAPHost != "mail.inbox.internal" || api.ExportIMAPPort != 993 {
+		t.Fatalf("internal export settings leaked or invalid: %v", err)
+	}
+	t.Setenv("MCMS_EXPORT_IMAP_PORT", "65536")
+	if configureNetwork(&receive.API{}) == nil {
+		t.Fatal("invalid port accepted")
+	}
+	t.Setenv("MCMS_EXPORT_IMAP_PORT", "")
+	t.Setenv("MCMS_EXPORT_IMAP_HOST", "=formula")
+	if configureNetwork(&receive.API{}) == nil {
+		t.Fatal("invalid host accepted")
+	}
+	t.Setenv("MCMS_EXPORT_IMAP_HOST", "")
+	t.Setenv("MCMS_PUBLIC_IMAP_HOST", "imap.example.org")
+	t.Setenv("MCMS_PUBLIC_IMAP_PORT", "1993")
+	if err := configureNetwork(&api); err != nil || api.ExportIMAPHost != "imap.example.org" || api.ExportIMAPPort != 1993 {
+		t.Fatalf("public defaults invalid: %v", err)
+	}
+}
+
 func TestConfiguredCaddyPeer(t *testing.T) {
 	t.Setenv("MCMS_TRUSTED_PROXIES", "caddy")
 	api := &receive.API{Config: receiveconfig.Config{Users: []receiveconfig.User{{Name: "member"}}}, LookupIP: func(ctx context.Context, network, host string) ([]netip.Addr, error) {

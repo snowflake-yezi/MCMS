@@ -393,6 +393,7 @@ func (api *API) registerAdmin(root chi.Router) {
 	router.Post("/domains/{id}/dkim/rotate", api.rotate)
 	scoped.Get("/domains/{id}/mailboxes", api.domainMailboxes)
 	scoped.Post("/domains/{id}/mailboxes", api.domainMailboxes)
+	scoped.Post("/mailboxes/batch", api.createMailboxBatch(false))
 	scoped.Patch("/mailboxes/{address}/password", api.adminResetMailboxPassword)
 	scoped.Put("/mailboxes/{address}/aliases", api.adminUpdateMailboxAliases)
 	scoped.Delete("/mailboxes/{address}", api.adminDeleteMailbox)
@@ -643,7 +644,7 @@ func directoryFailure(err error) (int, string) {
 		return 409, "域名或邮箱已存在，请刷新列表或从内核同步"
 	case errors.Is(err, domain.ErrChanged), errors.Is(err, domain.ErrDomainNotEmpty):
 		return 409, err.Error()
-	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled):
+	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled), errors.Is(err, domain.ErrAllocationDisabled):
 		return 400, err.Error()
 	default:
 		slog.Warn("directory operation failed", "error", err)
@@ -774,36 +775,52 @@ func (api *API) mailboxDefaults(w http.ResponseWriter, r *http.Request) {
 func (api *API) updateDomain(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Enabled           optionalField[bool]   `json:"enabled"`
+		AllocationEnabled optionalField[bool]   `json:"allocationEnabled"`
 		CatchAll          optionalField[string] `json:"catchAll"`
 		DefaultQuotaBytes optionalField[int64]  `json:"defaultQuotaBytes"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	if input.DefaultQuotaBytes.Set && !input.Enabled.Set && !input.CatchAll.Set {
-		id := routeParam(r, "id")
-		item, err := api.Directory.UpdateDefaultQuota(r.Context(), id, input.DefaultQuotaBytes.Value)
+	fields := 0
+	for _, set := range []bool{input.Enabled.Set, input.AllocationEnabled.Set, input.CatchAll.Set, input.DefaultQuotaBytes.Set} {
+		if set {
+			fields++
+		}
+	}
+	if fields != 1 {
+		fail(w, 400, "每次请选择一个域名设置")
+		return
+	}
+	id := routeParam(r, "id")
+	var item domain.Entry
+	var err error
+	switch {
+	case input.AllocationEnabled.Value != nil:
+		enabled := *input.AllocationEnabled.Value
+		item, err = api.Directory.UpdateAllocationEnabled(r.Context(), id, enabled, adminSession(r).domainScope())
+		status := "ok"
+		if err != nil {
+			status = "error"
+		}
+		api.audit(r, "", "admin", "domain.allocation.update", "domain", id, "更新域名新邮箱分配设置", status, map[string]any{"allocationEnabled": enabled})
+	case input.DefaultQuotaBytes.Set:
+		item, err = api.Directory.UpdateDefaultQuota(r.Context(), id, input.DefaultQuotaBytes.Value)
 		status := "ok"
 		if err != nil {
 			status = "error"
 		}
 		api.audit(r, "", "admin", "domain.default_quota.update", "domain", id, "更新域名默认配额", status, nil)
-		if err != nil {
-			directoryError(w, err)
+	case input.Enabled.Value != nil || input.CatchAll.Value != nil:
+		if input.CatchAll.Value != nil && strings.TrimSpace(*input.CatchAll.Value) != "" && !adminSession(r).allowDomain(addressDomain(*input.CatchAll.Value)) {
+			fail(w, 403, "未授权的目标邮箱")
 			return
 		}
-		answer(w, 200, map[string]any{"domain": item})
+		item, err = api.Directory.Update(r.Context(), id, input.Enabled.Value, input.CatchAll.Value)
+	default:
+		fail(w, 400, "域名设置不能为空")
 		return
 	}
-	if input.DefaultQuotaBytes.Set || input.Enabled.Set == input.CatchAll.Set || (input.Enabled.Value == nil && input.CatchAll.Value == nil) {
-		fail(w, 400, "每次请选择一个域名设置")
-		return
-	}
-	if input.CatchAll.Value != nil && strings.TrimSpace(*input.CatchAll.Value) != "" && !adminSession(r).allowDomain(addressDomain(*input.CatchAll.Value)) {
-		fail(w, 403, "未授权的目标邮箱")
-		return
-	}
-	item, err := api.Directory.Update(r.Context(), routeParam(r, "id"), input.Enabled.Value, input.CatchAll.Value)
 	if err != nil {
 		directoryError(w, err)
 		return

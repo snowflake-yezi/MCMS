@@ -137,6 +137,7 @@ type Query struct {
 	MailboxIDs                    []string
 	Folder                        string
 	Text                          string
+	BodyOnly                      bool
 	UnreadOnly                    bool
 	StarredOnly                   bool
 	HasAttachmentsOnly            bool
@@ -145,8 +146,9 @@ type Query struct {
 }
 
 type Result struct {
-	Items   []Item `json:"items"`
-	HasMore bool   `json:"hasMore"`
+	Items    []Item `json:"items"`
+	HasMore  bool   `json:"hasMore"`
+	SearchIn string `json:"searchIn,omitempty"`
 }
 
 func (store *Store) Stats(ctx context.Context, mailboxIDs []string) (map[string]MailboxStats, error) {
@@ -263,6 +265,12 @@ func (store *Store) Recent(ctx context.Context, mailboxIDs []string, limit int) 
 
 func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	result := Result{Items: []Item{}}
+	if query.BodyOnly {
+		if strings.TrimSpace(query.Text) == "" {
+			return result, ErrInvalidQuery
+		}
+		result.SearchIn = "body"
+	}
 	if query.Limit == 0 {
 		query.Limit = 30
 	}
@@ -361,17 +369,7 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 	if !joinScope && len(query.MailboxIDs) == 0 {
 		return result, nil
 	}
-	for _, word := range strings.Fields(query.Text) {
-		if utf8.RuneCountInString(word) <= 2 && strings.IndexFunc(word, func(char rune) bool { return !unicode.Is(unicode.Han, char) }) == -1 {
-			continue
-		}
-		args = append(args, "%"+escapePattern.Replace(word)+"%")
-		filters = append(filters, fmt.Sprintf("search_text ILIKE $%d ESCAPE '!'", len(args)))
-	}
-	if grams := hanTerms(query.Text); len(grams) > 0 {
-		args = append(args, strings.Join(grams, " "))
-		filters = append(filters, fmt.Sprintf("search_vector @@ plainto_tsquery('simple', $%d)", len(args)))
-	}
+	args, filters = appendTextFilters(query, args, filters)
 	if c := query.Cursor; c != nil {
 		n := len(args) + 1
 		filters = append(filters, fmt.Sprintf(`(received_at < $%[1]d OR received_at = $%[1]d AND ('inbound' < $%[2]d OR 'inbound' = $%[2]d AND (mailbox_id COLLATE "C",email_id COLLATE "C") > ($%[3]d,$%[4]d)))`, n, n+1, n+2, n+3))
@@ -555,17 +553,10 @@ func (store *Store) OpenExportJSONL(ctx context.Context, query Query) (func(io.W
 	default:
 		return nil, ErrInvalidQuery
 	}
-	for _, word := range strings.Fields(query.Text) {
-		if utf8.RuneCountInString(word) <= 2 && strings.IndexFunc(word, func(char rune) bool { return !unicode.Is(unicode.Han, char) }) == -1 {
-			continue
-		}
-		args = append(args, "%"+escapePattern.Replace(word)+"%")
-		filters = append(filters, fmt.Sprintf("search_text ILIKE $%d ESCAPE '!'", len(args)))
+	if query.BodyOnly && strings.TrimSpace(query.Text) == "" {
+		return nil, ErrInvalidQuery
 	}
-	if grams := hanTerms(query.Text); len(grams) > 0 {
-		args = append(args, strings.Join(grams, " "))
-		filters = append(filters, fmt.Sprintf("search_vector @@ plainto_tsquery('simple', $%d)", len(args)))
-	}
+	args, filters = appendTextFilters(query, args, filters)
 	args = append(args, query.Limit)
 	statement := `SELECT email_id, message_id, sync_seq, mailbox_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles
 		FROM mcms_inbox_message WHERE ` + strings.Join(filters, " AND ") + fmt.Sprintf(
@@ -699,6 +690,30 @@ func (store *Store) DatabaseSize(ctx context.Context) (int64, error) {
 
 var escapePattern = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
+// Use the existing trigram and Han indexes for candidate selection, then
+// check every fragment against the body before ordering and pagination.
+func appendTextFilters(query Query, args []any, filters []string) ([]any, []string) {
+	for _, word := range strings.Fields(query.Text) {
+		shortHan := utf8.RuneCountInString(word) <= 2 && strings.IndexFunc(word, func(char rune) bool { return !unicode.Is(unicode.Han, char) }) == -1
+		if shortHan && !query.BodyOnly {
+			continue
+		}
+		args = append(args, "%"+escapePattern.Replace(word)+"%")
+		if !shortHan {
+			filters = append(filters, fmt.Sprintf("search_text ILIKE $%d ESCAPE '!'", len(args)))
+		}
+		if query.BodyOnly {
+			// NULL marks an old row awaiting backfill; never search its headers as a fallback.
+			filters = append(filters, fmt.Sprintf("right(search_text, body_chars) ILIKE $%d ESCAPE '!'", len(args)))
+		}
+	}
+	if grams := hanTerms(query.Text); len(grams) > 0 {
+		args = append(args, strings.Join(grams, " "))
+		filters = append(filters, fmt.Sprintf("search_vector @@ plainto_tsquery('simple', $%d)", len(args)))
+	}
+	return args, filters
+}
+
 func clean(value string, maxBytes int) string {
 	value = strings.ToValidUTF8(strings.ReplaceAll(value, "\x00", ""), "\uFFFD")
 	if len(value) <= maxBytes {
@@ -764,13 +779,13 @@ func Summarize(mailboxID string, message stalwart.Message) Item {
 }
 
 const upsertMessage = `INSERT INTO mcms_inbox_message
-	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14,$15)
-	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id) =
+	(mailbox_id, email_id, subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id, body_chars)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,array_to_tsvector($13::text[]),$14,$15,$16)
+	ON CONFLICT (mailbox_id, email_id) DO UPDATE SET (subject, sender, recipients, received_at, snippet, unread, starred, has_attachments, folder_roles, search_text, search_vector, scan_epoch, message_id, body_chars) =
 	(EXCLUDED.subject, EXCLUDED.sender, EXCLUDED.recipients, EXCLUDED.received_at, EXCLUDED.snippet, EXCLUDED.unread, EXCLUDED.starred, EXCLUDED.has_attachments, EXCLUDED.folder_roles,
 	 CASE WHEN mcms_inbox_message.search_text = EXCLUDED.search_text THEN mcms_inbox_message.search_text ELSE EXCLUDED.search_text END,
 	 CASE WHEN mcms_inbox_message.search_text = EXCLUDED.search_text THEN mcms_inbox_message.search_vector ELSE EXCLUDED.search_vector END,
-	 EXCLUDED.scan_epoch, EXCLUDED.message_id)
+	 EXCLUDED.scan_epoch, EXCLUDED.message_id, EXCLUDED.body_chars)
 	RETURNING email_id, sync_seq`
 
 func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalwart.Message, roles map[string]string) {
@@ -781,10 +796,16 @@ func queueMessage(batch *pgx.Batch, mailboxID string, epoch int64, message stalw
 			folderRoles = append(folderRoles, role)
 		}
 	}
+	text, bodyChars := indexText(mailboxID, item, message)
+	batch.Queue(upsertMessage, mailboxID, item.ID, item.Subject, item.From, item.To, item.ReceivedAt, item.Snippet, item.Unread, item.Starred, item.HasAttachments, folderRoles, text, hanTerms(text), epoch, item.MessageID, bodyChars)
+}
+
+func indexText(mailboxID string, item Item, message stalwart.Message) (string, int) {
 	names := make([]string, 0, len(message.Attachments))
 	for _, file := range message.Attachments {
 		names = append(names, file.Name)
 	}
-	text := strings.Join([]string{item.MessageID, item.Subject, item.From, item.To, addresses(message.Cc), mailboxID, clean(strings.Join(names, " "), 8192), clean(message.Text, 128<<10)}, "\n")
-	batch.Queue(upsertMessage, mailboxID, item.ID, item.Subject, item.From, item.To, item.ReceivedAt, item.Snippet, item.Unread, item.Starred, item.HasAttachments, folderRoles, text, hanTerms(text), epoch, item.MessageID)
+	body := clean(message.Text, 128<<10)
+	text := strings.Join([]string{item.MessageID, item.Subject, item.From, item.To, addresses(message.Cc), mailboxID, clean(strings.Join(names, " "), 8192), body}, "\n")
+	return text, utf8.RuneCountInString(body)
 }

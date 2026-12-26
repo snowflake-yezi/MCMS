@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"mcms/internal/secretbox"
 )
@@ -366,11 +367,11 @@ func (store *Store) ReserveIdempotency(ctx context.Context, keyID, idemKey, meth
 	var res IdempotencyReservation
 	err := pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `INSERT INTO mcms_idempotency (key_id,idem_key,method,path,request_hash,state,lease_until)
- VALUES ($1,$2,$3,$4,$5,'in_progress',now()+CASE WHEN $3='POST' AND $4='/open/v1/messages/send' THEN interval '120 seconds' ELSE interval '60 seconds' END)
+ VALUES ($1,$2,$3,$4,$5,'in_progress',now()+CASE WHEN $3='POST' AND $4 IN ('/open/v1/messages/send','/open/v1/mailboxes/batch','/api/v1/admin/mailboxes/batch') THEN interval '120 seconds' ELSE interval '60 seconds' END)
  ON CONFLICT (key_id,idem_key) DO UPDATE SET method=excluded.method,path=excluded.path,
  request_hash=excluded.request_hash,state='in_progress',status_code=0,response_body='{}',
  lease_until=excluded.lease_until,created_at=now(),expires_at=excluded.expires_at
- WHERE mcms_idempotency.expires_at <= now() OR (mcms_idempotency.state='in_progress' AND
+ WHERE mcms_idempotency.expires_at <= now() OR (mcms_idempotency.state='in_progress' AND mcms_idempotency.status_code=0 AND
  mcms_idempotency.method=excluded.method AND mcms_idempotency.path=excluded.path AND
  mcms_idempotency.request_hash<>'' AND mcms_idempotency.request_hash=excluded.request_hash AND
  (mcms_idempotency.lease_until IS NULL OR mcms_idempotency.lease_until <= now())) RETURNING lease_until`, keyID, idemKey, method, path, requestHash).Scan(&res.LeaseUntil)
@@ -383,20 +384,65 @@ func (store *Store) ReserveIdempotency(ctx context.Context, keyID, idemKey, meth
 		}
 		// ON CONFLICT holds the active row lock until this transaction returns.
 		var m, p, h, state string
-		if err = tx.QueryRow(ctx, `SELECT method,path,request_hash,state,status_code,response_body FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2`, keyID, idemKey).Scan(&m, &p, &h, &state, &res.Status, &res.Body); err != nil {
+		var leaseExpired bool
+		if err = tx.QueryRow(ctx, `SELECT method,path,request_hash,state,status_code,response_body,coalesce(lease_until<=now(),true)
+ FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2`, keyID, idemKey).Scan(&m, &p, &h, &state, &res.Status, &res.Body, &leaseExpired); err != nil {
 			return err
 		}
 		if m != method || p != path || h == "" || h != requestHash {
 			return ErrIdempotencyMismatch
 		}
 		if state == "in_progress" {
-			return ErrIdempotencyInProgress
+			if !leaseExpired || res.Status == 0 {
+				return ErrIdempotencyInProgress
+			}
+			// A checkpointed batch may already have committed accounts. Seal
+			// the last password-free receipt instead of allocating another batch.
+			if _, err = tx.Exec(ctx, `UPDATE mcms_idempotency SET state='completed',lease_until=NULL WHERE key_id=$1 AND idem_key=$2`, keyID, idemKey); err != nil {
+				return err
+			}
 		}
 		res.Replayed = true
 		return nil
 	})
 	return res, err
 }
+
+// PreviousBatchReceipt requires the original request and its preceding page
+// to have completed under the same principal within the original replay window.
+// It never creates a reservation or takes over an in-progress page.
+func (store *Store) PreviousBatchReceipt(ctx context.Context, keyID, root, previous, path, hash string) (IdempotencyReservation, error) {
+	var res IdempotencyReservation
+	err := store.pool.QueryRow(ctx, `SELECT p.status_code, p.response_body
+ FROM mcms_idempotency p JOIN mcms_idempotency b ON b.key_id=p.key_id AND b.idem_key=$2
+ WHERE p.key_id=$1 AND p.idem_key=$3 AND p.method='POST' AND b.method='POST'
+ AND p.path=$4 AND b.path=$4 AND p.request_hash=$5 AND b.request_hash=$5
+ AND p.state='completed' AND b.state='completed' AND b.status_code=200
+ AND p.created_at>=b.created_at AND b.expires_at>now() AND p.expires_at>now()`,
+		keyID, root, previous, path, hash).Scan(&res.Status, &res.Body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return res, ErrIdempotencyMismatch
+	}
+	return res, err
+}
+
+// CheckpointIdempotency saves a replay-safe result without admitting a second
+// writer. Pass the ownership transaction when recording a committed item.
+func (store *Store) CheckpointIdempotency(ctx context.Context, tx pgx.Tx, keyID, idemKey string, lease time.Time, body []byte) error {
+	var db interface {
+		Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	} = store.pool
+	if tx != nil {
+		db = tx
+	}
+	tag, err := db.Exec(ctx, `UPDATE mcms_idempotency SET status_code=200,response_body=$4::jsonb
+ WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3 AND lease_until>now()`, keyID, idemKey, lease, body)
+	if err == nil && tag.RowsAffected() != 1 {
+		return ErrLeaseLost
+	}
+	return err
+}
+
 func (store *Store) CompleteIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time, status int, body []byte) error {
 	_, err := completeIdempotency(ctx, store.pool, keyID, idemKey, lease, status, body)
 	return err
@@ -417,7 +463,8 @@ func completeIdempotency(ctx context.Context, db interface {
 	return stored, err
 }
 func (store *Store) ReleaseIdempotency(ctx context.Context, keyID, idemKey string, lease time.Time) error {
-	tag, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND lease_until=$3`, keyID, idemKey, lease)
+	// Checkpointed work may have side effects even if the caller failed.
+	tag, err := store.pool.Exec(ctx, `DELETE FROM mcms_idempotency WHERE key_id=$1 AND idem_key=$2 AND state='in_progress' AND status_code=0 AND lease_until=$3`, keyID, idemKey, lease)
 	if err == nil && tag.RowsAffected() != 1 {
 		return ErrLeaseLost
 	}

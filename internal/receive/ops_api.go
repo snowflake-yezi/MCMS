@@ -59,6 +59,8 @@ func (api *API) audit(r *http.Request, actor, actorType, action, resourceType, r
 }
 
 func (api *API) registerOpsAdmin(router, scoped chi.Router) {
+	router.Get("/mailboxes/access", api.adminMailboxAccess)
+	router.Put("/mailboxes/{address}/access", api.adminSetMailboxAccess)
 	scoped.Patch("/mailboxes/{address}/settings", api.adminUpdateMailboxSettings)
 	scoped.Get("/mailboxes/{address}/vacation", api.adminGetMailboxVacation)
 	scoped.Put("/mailboxes/{address}/vacation", api.adminSetMailboxVacation)

@@ -56,6 +56,8 @@ type API struct {
 	LookupIP                                                  func(context.Context, string, string) ([]netip.Addr, error)
 	proxyCache                                                proxyCache
 	PublicIMAPHost, PublicSMTPHost, PublicJMAPURL             string
+	ExportIMAPHost                                            string
+	ExportIMAPPort                                            int
 	PublicIMAPPort, PublicSMTPSSLPort, PublicSMTPStartTLSPort int
 	BulkTimeout                                               time.Duration
 	Auth                                                      *auth.Store
@@ -76,6 +78,7 @@ type API struct {
 	JMAPURL                                                   string
 	boxesMutex                                                sync.RWMutex
 	Secure                                                    bool
+	MailHubCompat                                             bool
 	mutex                                                     sync.Mutex
 	sessions                                                  map[[32]byte]session
 	loginSlots                                                chan struct{}
@@ -330,6 +333,9 @@ func (api *API) Register(router chi.Router) {
 	group.Post("/api/v1/account/sessions/revoke-others", api.accountRevokeOthers)
 	group.Route("/api/v1/admin", api.registerAdmin)
 	api.registerOpenAPI(router)
+	if api.MailHubCompat {
+		api.registerMailHub(router)
+	}
 }
 
 // PostgreSQL enforces the sliding idle timeout. Only login and rotation
