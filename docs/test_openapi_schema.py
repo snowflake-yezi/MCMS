@@ -62,6 +62,17 @@ class MailboxSchemaTest(unittest.TestCase):
                      dict(base, domain='  '), dict(base, password='invalid')):
             self.assertFalse(batch.is_valid(body))
 
+    def test_shared_password_in_mailbox_batch(self):
+        batch = self.validator('/mailboxes/batch', 'post')
+        base = dict(domain='example.org', count=1)
+        for size in (12, 128):
+            body = dict(base, sharedPassword='界' * size)
+            self.assertTrue(batch.is_valid(body))
+            self.assertTrue(batch.is_valid(dict(body, localParts=['alice'])))
+        for value in (None, 123456789012, '', ' ' * 12, 'x' * 11, 'x' * 129,
+                      'x' * 12 + '\n', 'x' * 12 + '\r', 'x' * 12 + '\0'):
+            self.assertFalse(batch.is_valid(dict(base, sharedPassword=value)))
+
     def test_named_mailbox_batch(self):
         batch = self.validator('/mailboxes/batch', 'post')
         base = dict(domain='example.org', count=1, localParts=['alice.01'])

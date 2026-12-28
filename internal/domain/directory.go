@@ -67,6 +67,12 @@ func ValidLocalPart(local string) bool {
 	return localName.MatchString(local) && !strings.Contains(local, "..") && !strings.HasSuffix(local, ".")
 }
 
+// ValidMailboxPassword applies the mailbox credential rules without rewriting the secret.
+func ValidMailboxPassword(password string) bool {
+	length := utf8.RuneCountInString(password)
+	return length >= 12 && length <= 128 && !strings.ContainsAny(password, "\r\n\x00")
+}
+
 type MailboxAlias struct {
 	Address     string `json:"address"`
 	LocalPart   string `json:"localPart"`
@@ -573,8 +579,7 @@ func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, lo
 	if !ValidLocalPart(local) {
 		return MailboxRecord{}, ErrMailbox
 	}
-	length := utf8.RuneCountInString(password)
-	if length < 12 || length > 128 || strings.ContainsAny(password, "\r\n\x00") {
+	if !ValidMailboxPassword(password) {
 		return MailboxRecord{}, ErrPassword
 	}
 	if opts.Batch {
@@ -880,8 +885,7 @@ func (directory *Directory) ResetMailboxPasswordScoped(ctx context.Context, addr
 	if allow != nil && (!ok || !allow(dom)) {
 		return ErrForbiddenDomain
 	}
-	length := utf8.RuneCountInString(password)
-	if length < 12 || length > 128 || strings.ContainsAny(password, "\r\n\x00") {
+	if !ValidMailboxPassword(password) {
 		return ErrPassword
 	}
 	directory.write.Lock()

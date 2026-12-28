@@ -353,7 +353,9 @@ paths:
         Omit prefix and offset. Only send the next group after canContinue is true,
         using a new UUID for each new group. Retry with the original UUID, JSON bytes
         and offset within 24 hours.
-        A receipt may include failures. Passwords are returned only once and never on replay.
+        A receipt may include failures. Generated passwords are returned only once and never on replay.
+        Set sharedPassword to assign one password to every newly created mailbox in this batch.
+        The shared value is never returned, even on the first response.
       parameters:
       - in: query
         name: offset
@@ -383,6 +385,15 @@ paths:
                 domain: {type: string, pattern: '\S'}
                 count: {type: integer, minimum: 1, maximum: 5000}
                 prefix: {type: string, pattern: '^[a-z0-9]{0,16}$'}
+                sharedPassword:
+                  type: string
+                  format: password
+                  writeOnly: true
+                  minLength: 12
+                  maxLength: 128
+                  pattern: '\S'
+                  not: {pattern: '[\r\n\u0000]'}
+                  description: Omit for independent random passwords. Identical on every page or retry.
                 localParts:
                   type: array
                   description: Exact lowercase mailbox names without the domain. No consecutive or trailing dots.
@@ -406,6 +417,7 @@ paths:
                   offset: {type: integer, minimum: 0, maximum: 4950, multipleOf: 50}
                   nextOffset: {type: integer, minimum: 50, maximum: 4950, multipleOf: 50}
                   canContinue: {type: boolean, description: Explicit names only. True for a full group of 50 with no uncertain results.}
+                  passwordMode: {type: string, enum: [shared], description: Present only when sharedPassword was supplied.}
                   created: {type: integer, minimum: 0, maximum: 50}
                   failed: {type: integer, minimum: 0, maximum: 50}
                   imapHost: {type: string, description: Export default. May be internal only.}
@@ -419,7 +431,7 @@ paths:
                       required: [address]
                       properties:
                         address: {type: string}
-                        password: {type: string}
+                        password: {type: string, description: First successful response only for server-generated passwords.}
                         error: {type: string}
         '400':
           $ref: '#/components/responses/400'

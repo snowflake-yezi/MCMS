@@ -203,12 +203,14 @@ mv "$tmp" message.eml
 {"domain":"example.org","count":3,"prefix":"team"}
 ```
 
-- `count` 为 1 到 5000 的整数。默认邮箱名为 8 位随机小写字母与数字的组合，例如 `k7p3x9ma@example.org`。可选的 `prefix` 最多 16 位小写英文字母或数字，填写后加在这 8 位之前。每个邮箱的密码独立随机生成。
+- `count` 为 1 到 5000 的整数。默认邮箱名为 8 位随机小写字母与数字的组合，例如 `k7p3x9ma@example.org`。可选的 `prefix` 最多 16 位小写英文字母或数字，填写后加在这 8 位之前。
+- 密码默认按邮箱独立随机生成。随机生成邮箱名和文件导入都可选择「统一密码」，或在请求中传入 `sharedPassword`。长度为 12–128 个字符，不可全为空白或包含换行、回车、空字符。该字段不能传空字符串或 `null`。统一密码只用于本批新建的邮箱，已有账号不受影响。一个密码泄露会影响整批账号。
+- 使用统一密码时，响应包含 `"passwordMode":"shared"`，服务端不会回传密码。续建和重试时必须保持原密码不变。前端确认回执后，用本次输入的密码导出成功账号。切回随机密码、关闭窗口或进入下一批时清空输入。密码无需写进导入模板。
 - 一次 HTTP 请求最多执行 50 个。超过 50 时响应包含 `total` 和本组起点 `offset`。首次不传 offset，后续仅当返回 `nextOffset` 时继续。用同一个身份、同一 UUID 和字节完全相同的 JSON 提交 `POST /open/v1/mailboxes/batch?offset=50`（示例中上一组的 nextOffset 为 50）。每次按实际返回值推进，不能跳组。5000 个需要 100 组。
-- HTTP 200 的 `created` 和 `failed` 仅计本组。逐项核对 `results`，成功项含 `address`，首次成功响应还包含 `password`。失败项含 `address` 和 `error`。每组先妥善保存密码，再继续请求。若未返回 nextOffset 且累计处理数小于总数，后续组未提交，请核对目录。重试必须保留当前 offset。
+- HTTP 200 的 `created` 和 `failed` 仅计本组。逐项核对 `results`，成功项含 `address`，独立随机密码仅在首次成功时以 `password` 返回。失败项含 `address` 和 `error`。每组先妥善保存密码，再继续请求。若未返回 nextOffset 且累计处理数小于总数，后续组未提交，请核对目录。重试必须保留当前 offset。
 - 管理页面自动逐组提交，可以在组间暂停并导出。请保持当前标签页及会话有效，关闭页面后不会继续提交，也无法恢复未导出的初始密码。整个批次应在首组创建后的 24 小时内完成。
 - 超时或 429 后应保留同一调用身份、UUID、路径和原始 JSON 字节重试。24 小时内重放已有回执会省略密码。不要用新 UUID 重试整个批次。丢失密码应按实际创建的地址由管理员重置。
-- 管理页面使用 `POST /api/v1/admin/mailboxes/batch`，需管理员会话和 `X-MCMS-Session-Key`。CSV 和 JSON 仅导出本次成功且收到初始密码的条目，字段为 `email,password,imap_host,imap_port`。文件含明文凭据，导入后请安全删除。
+- 管理页面使用 `POST /api/v1/admin/mailboxes/batch`，需管理员会话和 `X-MCMS-Session-Key`。CSV 和 JSON 仅导出本次成功且页面有可用密码的条目，字段为 `email,password,imap_host,imap_port`。密码可能被表格软件识别为公式时请使用 JSON。文件含明文凭据，导入后请安全删除。
 - 可用 `MCMS_EXPORT_IMAP_HOST` 和 `MCMS_EXPORT_IMAP_PORT` 指定导出用的服务器和端口，端口默认 993。未指定时沿用公开 IMAP 配置。响应中对应字段为 `imapHost` 和 `imapPort`。请确认目标系统能够访问该地址并验证 TLS 证书。修改导出字段不会开放 IMAP 端口。
 
 ##### 指定邮箱名与文件导入

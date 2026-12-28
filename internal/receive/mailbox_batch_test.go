@@ -75,6 +75,14 @@ func TestMailboxBatchAuthorizationAndInput(t *testing.T) {
 	post(adminBatchPath, testBatchBody, 415)
 	headers.Del("Content-Type")
 	post(adminBatchPath, strings.Repeat(" ", 4096)+testBatchBody, 413)
+	for _, invalid := range []string{"null", `""`, "123456789012", "false", `"12345678901"`, `"            "`,
+		`"123456789012\n"`, `"123456789012\r"`, `"123456789012\u0000"`, `"` + strings.Repeat("界", 129) + `"`,
+		`"abcdefghijkl","sharedPassword":"abcdefghijkl"`} {
+		post(adminBatchPath, `{"domain":"allowed.test","count":1,"sharedPassword":`+invalid+`}`, 400)
+	}
+	for _, size := range []int{12, 128} {
+		post(adminBatchPath, `{"domain":"forbidden.test","count":1,"sharedPassword":"`+strings.Repeat("界", size)+`"}`, 403)
+	}
 	for _, body := range []string{
 		"", "null", "[]", "{}", testBatchBody + "{}", `{"count":1}`, `{"domain":"allowed.test"}`,
 		`{"domain":"a@allowed.test","count":1}`, `{"domain":"allowed.test","count":0}`,
@@ -200,6 +208,14 @@ func TestNamedMailboxBatch(t *testing.T) {
 }
 
 func TestMailboxBatchContinuation(t *testing.T) {
+	testMailboxBatchContinuation(t, false)
+}
+
+func TestMailboxBatchSharedContinuation(t *testing.T) {
+	testMailboxBatchContinuation(t, true)
+}
+
+func testMailboxBatchContinuation(t *testing.T, shared bool) {
 	pool := openAPITestDB(t)
 	ctx := t.Context()
 	dir, _, created, _ := aliasTestDirectory(t, pool)
@@ -217,6 +233,10 @@ func TestMailboxBatchContinuation(t *testing.T) {
 		total = 5000
 	}
 	body := fmt.Sprintf(`{"domain":"allowed.test","count":%d,"prefix":"bulk"}`, total)
+	secret := batchPassword()
+	if shared {
+		body = strings.TrimSuffix(body, "}") + `,"sharedPassword":"` + secret + `"}`
+	}
 	headers := make(http.Header)
 	headers.Set("Idempotency-Key", testBatchID)
 	key := integration.APIKey{ID: "batch-large", AllowedDomains: []string{"allowed.test"}, Scopes: []string{"mailboxes:write"}}
@@ -230,6 +250,9 @@ func TestMailboxBatchContinuation(t *testing.T) {
 	seen := make(map[string]bool)
 	for offset := 0; offset < total; offset += 50 {
 		w := post(offset, body, 200)
+		if shared && (!strings.Contains(w.Body.String(), `"passwordMode":"shared"`) || strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String(), `"password":`)) {
+			t.Fatal("shared password mode missing or secret exposed")
+		}
 		var got struct {
 			Total, Offset, NextOffset, Created, Failed int
 			Results                                    []struct{ Address, Password string }
@@ -244,13 +267,16 @@ func TestMailboxBatchContinuation(t *testing.T) {
 			t.Fatalf("invalid progress at %d: created %d failed %d next %d", offset, got.Created, got.Failed, got.NextOffset)
 		}
 		for _, row := range got.Results {
-			if row.Password == "" || seen[row.Address] {
-				t.Fatal("missing credential or duplicate address")
+			if (row.Password == "") != shared || seen[row.Address] {
+				t.Fatal("unexpected credential or duplicate address")
 			}
 			seen[row.Address] = true
 		}
 		if offset == 0 {
 			post(100, body, 409)
+			if shared {
+				post(50, strings.Replace(body, secret, batchPassword(), 1), 409)
+			}
 			post(50, body+" ", 409)
 			key.ID = "unrelated"
 			post(50, body, 409)
@@ -267,7 +293,7 @@ func TestMailboxBatchContinuation(t *testing.T) {
 			}
 		}
 		replay := post(offset, body, 200)
-		if replay.Header().Get("X-Idempotency-Replayed") != "true" || strings.Contains(replay.Body.String(), "password") ||
+		if replay.Header().Get("X-Idempotency-Replayed") != "true" || strings.Contains(replay.Body.String(), `"password":`) || strings.Contains(replay.Body.String(), secret) ||
 			!strings.Contains(replay.Body.String(), got.Results[0].Address) {
 			t.Fatal("page replay was not stable and masked")
 		}
@@ -346,6 +372,30 @@ func TestMailboxBatchShortNames(t *testing.T) {
 	}
 }
 
+func TestMailboxBatchSharedPassword(t *testing.T) {
+	secret := " " + batchPassword() + " "
+	target := domain.Entry{ID: "d", Name: "allowed.test"}
+	for _, parts := range [][]string{nil, {"alice01", "bob02", "carol03"}} {
+		in := mailboxBatchInput{Domain: target.Name, Count: 3, LocalParts: parts, SharedPassword: &secret}
+		dir := &testBatchDirectory{t: t, failures: map[int]error{2: domaincore.ErrConflict}}
+		receipt := newMailboxBatch(in)
+		got := receipt.create(t.Context(), dir, target, in.SharedPassword, func(string) bool { return true }, func(context.Context, pgx.Tx) error { return nil })
+		if receipt.Created != 2 || receipt.Failed != 1 || receipt.Results[1].Error != batchConflict || len(dir.passwords) != 3 || strings.Join(got, "") != "" {
+			t.Fatal("invalid shared credential batch")
+		}
+		for _, p := range dir.passwords {
+			if p != secret {
+				t.Fatal("shared credential changed")
+			}
+		}
+		w := httptest.NewRecorder()
+		(&API{}).answerMailboxBatch(w, receipt, dir.passwords, 3, 0, in)
+		if strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String(), `"password":`) {
+			t.Fatal("shared credential echoed in response")
+		}
+	}
+}
+
 func TestMailboxBatchExportAndReplay(t *testing.T) {
 	in := mailboxBatchInput{Domain: "allowed.test", Prefix: "t123456789012345", Count: 50}
 	target := domain.Entry{ID: "d", Name: in.Domain}
@@ -363,13 +413,13 @@ func TestMailboxBatchExportAndReplay(t *testing.T) {
 		}
 		return nil
 	}
-	passwords := receipt.create(t.Context(), dir, target, func(string) bool { return true }, check)
+	passwords := receipt.create(t.Context(), dir, target, nil, func(string) bool { return true }, check)
 	if receipt.Created != 48 || receipt.Failed != 2 || checkpoints != 48 || len(dir.passwords) != 50 {
 		t.Fatal("incorrect partial result")
 	}
 	api := &API{ExportIMAPHost: "imap.allowed.test", ExportIMAPPort: 993}
 	w := httptest.NewRecorder()
-	api.answerMailboxBatch(w, receipt, passwords, in.Count, 0, false)
+	api.answerMailboxBatch(w, receipt, passwords, in.Count, 0, in)
 	var first struct {
 		Results                   []struct{ Address, Password, Error string }
 		Created, Failed, IMAPPort int
@@ -407,7 +457,7 @@ func TestMailboxBatchExportAndReplay(t *testing.T) {
 	for _, host := range []string{"imap.changed.test", ""} {
 		api.ExportIMAPHost = host
 		w = httptest.NewRecorder()
-		api.answerMailboxBatch(w, saved, nil, in.Count, 0, false)
+		api.answerMailboxBatch(w, saved, nil, in.Count, 0, in)
 		body := w.Body.String()
 		if strings.Contains(body, "password") || !strings.Contains(body, first.Results[0].Address) ||
 			strings.Contains(body, "imapHost") != (host != "") || strings.Contains(body, "imapPort") != (host != "") || !strings.Contains(body, host) {
@@ -443,7 +493,7 @@ func TestMailboxBatchStopsSafely(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := &testBatchDirectory{t: t, failures: map[int]error{2: tc.err}}
 			receipt := newMailboxBatch(mailboxBatchInput{Domain: "allowed.test", Count: 4})
-			passwords := receipt.create(t.Context(), dir, domain.Entry{ID: "d", Name: "allowed.test"}, func(string) bool { return true }, func(context.Context, pgx.Tx) error {
+			passwords := receipt.create(t.Context(), dir, domain.Entry{ID: "d", Name: "allowed.test"}, nil, func(string) bool { return true }, func(context.Context, pgx.Tx) error {
 				if receipt.Created == 2 {
 					return integration.ErrLeaseLost
 				}
@@ -457,7 +507,7 @@ func TestMailboxBatchStopsSafely(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	b := newMailboxBatch(mailboxBatchInput{Domain: "allowed.test", Count: 2})
-	b.create(ctx, nil, domain.Entry{}, nil, nil)
+	b.create(ctx, nil, domain.Entry{}, nil, nil, nil)
 	if b.Created != 0 || b.Failed != 2 || b.Results[0].Error != batchStopped || b.Results[1].Error != batchStopped {
 		t.Fatal("canceled batch did not stop")
 	}
@@ -532,6 +582,19 @@ func TestMailboxBatchPersistence(t *testing.T) {
 	if created.Load() != 9 || again.Header().Get("X-Idempotency-Replayed") != "true" || strings.Contains(again.Body.String(), "password") {
 		t.Fatal("incorrect principal isolation or replay")
 	}
+	secret := batchPassword()
+	named := `{"domain":"allowed.test","count":2,"localParts":["alpha.01","beta.02"],"sharedPassword":"` + secret + `"}`
+	for _, replay := range []bool{false, true} {
+		w := admin("shared", "s4", allowed, named, 200)
+		if (w.Header().Get("X-Idempotency-Replayed") == "true") != replay || !strings.Contains(w.Body.String(), `"passwordMode":"shared"`) ||
+			strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String(), `"password":`) {
+			t.Fatal("unsafe shared credential acknowledgement")
+		}
+	}
+	admin("shared", "s4", allowed, strings.Replace(named, secret, batchPassword(), 1), 409)
+	if created.Load() != 11 {
+		t.Fatal("shared credential replay recreated accounts")
+	}
 	var receipts, audits, keyCount int
 	var stored string
 	if err := pool.QueryRow(ctx, `SELECT
@@ -541,7 +604,7 @@ func TestMailboxBatchPersistence(t *testing.T) {
  (SELECT string_agg(response_body::text,'') FROM mcms_idempotency) || (SELECT string_agg(metadata::text,'') FROM mcms_audit_log)`).Scan(&receipts, &audits, &keyCount, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if receipts != 3 || audits != 5 || keyCount != 0 || strings.Contains(stored, "password") || strings.Contains(stored, live.Results[0].Password) {
+	if receipts != 4 || audits != 7 || keyCount != 0 || strings.Contains(strings.ToLower(stored), "password") || strings.Contains(stored, live.Results[0].Password) || strings.Contains(stored, secret) {
 		t.Fatal("unexpected persistent receipt, audit or API key")
 	}
 }

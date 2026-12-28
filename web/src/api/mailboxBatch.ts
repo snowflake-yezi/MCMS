@@ -8,6 +8,7 @@ export interface MailboxBatch {
   count: number
   prefix?: string
   localParts?: string[]
+  sharedPassword?: string
 }
 
 export interface BatchResult {
@@ -18,6 +19,7 @@ export interface BatchResult {
   imapPort?: number
   nextOffset?: number
   canContinue?: boolean
+  passwordMode?: 'shared'
 }
 
 export function batchKey() {
@@ -33,6 +35,7 @@ export function batchKey() {
 function validResult(data: BatchResult & { total?: number; offset?: number }, batch: MailboxBatch, offset: number) {
   const size = Math.min(batch.count - offset, MAILBOX_BATCH_PAGE)
   if (!Array.isArray(data?.results) || data.results.length !== size) return false
+  if (data.passwordMode !== (batch.sharedPassword === undefined ? undefined : 'shared')) return false
   if (batch.localParts && (typeof data.canContinue !== 'boolean' || data.nextOffset !== undefined)) return false
   if (batch.count > MAILBOX_BATCH_PAGE && (data.total !== batch.count || data.offset !== offset)) return false
   if (data.nextOffset !== undefined && (data.nextOffset !== offset + size || data.nextOffset >= batch.count)) return false
@@ -40,6 +43,7 @@ function validResult(data: BatchResult & { total?: number; offset?: number }, ba
   const seen = new Set<string>()
   for (const [i, item] of data.results.entries()) {
     if (typeof item?.address !== 'string' || (item.error != null && typeof item.error !== 'string')) return false
+    if (data.passwordMode === 'shared' && item.password !== undefined) return false
     if (batch.localParts && item.address !== batch.localParts[i] + '@' + batch.domain) return false
     if (item.error) {
       failed++
@@ -84,11 +88,12 @@ export async function createMailboxBatch(batch: MailboxBatch, key: string, signa
   }
   if (response.status !== 200 || !validResult(data, batch, offset)) throw new ApiError('批量创建结果不完整，请核对邮箱列表。', 502)
   const replayed = response.headers.get('X-Idempotency-Replayed') === 'true'
-  const { results, created, failed, imapHost, imapPort, nextOffset, canContinue } = data as BatchResult
+  const { results, created, failed, imapHost, imapPort, nextOffset, canContinue, passwordMode } = data as BatchResult
   return {
-    created, failed, imapHost, imapPort, nextOffset, canContinue,
+    created, failed, imapHost, imapPort, nextOffset, canContinue, passwordMode,
+    // A matching acknowledgement binds the user's local input to successful rows only.
     results: results.map(({ address, password, error }) => ({
-      address, error, password: error || replayed ? undefined : password,
+      address, error, password: error ? undefined : batch.sharedPassword ?? (replayed ? undefined : password),
     })),
   }
 }

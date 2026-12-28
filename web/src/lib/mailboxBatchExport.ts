@@ -24,7 +24,7 @@ export function validImapPort(port: string) {
 }
 
 // Quoting alone won't prevent spreadsheet formulas. Never rewrite a password.
-function unsafeCsvCell(value: string) {
+export function unsafeCsvCell(value: string) {
   return /[\u0000-\u001f\u007f]/.test(value) || /^[\s\p{Cf}]*[=+\-@＝＋－＠]/u.test(value)
 }
 

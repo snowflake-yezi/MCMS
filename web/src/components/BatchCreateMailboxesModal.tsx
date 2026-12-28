@@ -6,7 +6,7 @@ import { ApiError, getActiveSessionKey } from '../api/client'
 import { batchKey, createMailboxBatch, MAILBOX_BATCH_PAGE, MAX_MAILBOX_BATCH, type BatchResult, type MailboxBatch } from '../api/mailboxBatch'
 import type { Domain } from '../api/types'
 import {
-  batchCredentials, downloadAccounts, safeForCsv, validImapHost, validImapPort, type ExportFormat,
+  batchCredentials, downloadAccounts, safeForCsv, unsafeCsvCell, validImapHost, validImapPort, type ExportFormat,
 } from '../lib/mailboxBatchExport'
 import { Badge } from './ui/Badge'
 import { MailboxNameImport, type NameSelection } from './MailboxNameImport'
@@ -70,7 +70,9 @@ function ExportSettings({ result, accounts }: { result: BatchResult; accounts: R
             <Download size={14} aria-hidden />导出 {format.toUpperCase()}
           </Button>
         ))}
-        <span className={hint}>仅导出本次返回密码的 {accounts.length} 个账号</span>
+        <span className={hint}>{result.passwordMode === 'shared'
+          ? '仅导出成功的 ' + accounts.length + ' 个账号，使用本批填写的统一密码'
+          : '仅导出本次返回密码的 ' + accounts.length + ' 个账号'}</span>
       </div>
       {error && <p role="alert" className={invalid}>{error}</p>}
     </section>
@@ -93,7 +95,10 @@ function BatchResults({ result }: { result: BatchResult }) {
           {visible ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}{visible ? '隐藏密码' : '显示密码'}
         </Button>}
       </div>
-      {available > 0 && <p className={warning}>密码仅本次可见，关闭后无法再次查看。导出文件含明文密码，请妥善保管。</p>}
+      {available > 0 && <p className={warning}>
+        {result.passwordMode === 'shared' ? '本批成功创建的邮箱共用你填写的密码。' : '密码仅本次可见，关闭后无法再次查看。'}
+        导出文件含明文密码，请妥善保管。
+      </p>}
       {result.created > available && <p role="alert" className={warning}>
         本批次有 {result.created - available} 个邮箱已创建，重试不会再次返回密码。如未保存，请在邮箱列表中重置密码。
       </p>}
@@ -127,17 +132,77 @@ function BatchResults({ result }: { result: BatchResult }) {
 
 type BatchJob = { batch: MailboxBatch; keys: string[]; started: number }
 
+function namedPage(batch: MailboxBatch, offset: number) {
+  const localParts = batch.localParts!.slice(offset, offset + MAILBOX_BATCH_PAGE)
+  return { ...batch, count: localParts.length, localParts }
+}
+
+// Preflight every group before creating any accounts if the secret and names share a request.
+function checkPageSize(batch: MailboxBatch) {
+  if (!batch.localParts || batch.sharedPassword === undefined) return
+  const encoder = new TextEncoder()
+  for (let offset = 0; offset < batch.count; offset += MAILBOX_BATCH_PAGE) {
+    if (encoder.encode(JSON.stringify(namedPage(batch, offset))).length > 4096) {
+      throw new ApiError('部分邮箱名和统一密码合计超过每组 4 KiB 限制，请缩短名称或减少本次数量后重试。', 413)
+    }
+  }
+}
+
 async function createPage(job: BatchJob, signal: AbortSignal, session: string, offset = 0) {
   const { batch, keys } = job
   if (!batch.localParts) return createMailboxBatch(batch, keys[0], signal, session, offset)
 
   // Each group has its own payload. Retries must reuse the original key for that group.
-  const localParts = batch.localParts.slice(offset, offset + MAILBOX_BATCH_PAGE)
+  const group = namedPage(batch, offset)
   const key = keys[offset / MAILBOX_BATCH_PAGE] ??= batchKey()
-  const page = await createMailboxBatch({ domain: batch.domain, count: localParts.length, localParts }, key, signal, session)
-  const next = offset + localParts.length
+  const page = await createMailboxBatch(group, key, signal, session)
+  const next = offset + group.count
   if (page.canContinue && next < batch.count) page.nextOffset = next
   return page
+}
+
+function validSharedPassword(value: string) {
+  const length = Array.from(value).length
+  return length >= 12 && length <= 128 && !!value.trim() && !/[\r\n\0]/.test(value)
+}
+
+function BatchPassword({ value, onChange }: { value?: string; onChange: (value?: string) => void }) {
+  const [visible, setVisible] = useState(false)
+  const shared = value !== undefined
+  const valid = !shared || validSharedPassword(value)
+  return (
+    <div className="space-y-2">
+      <div role="radiogroup" aria-label="密码设置" className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <span>密码设置</span>
+        <label className="flex cursor-pointer items-center gap-1.5 font-normal">
+          <input type="radio" name="batch-password-mode" className="accent-indigo-600" checked={!shared}
+            onChange={() => { setVisible(false); onChange(undefined) }} />
+          独立随机密码
+        </label>
+        <label className="flex cursor-pointer items-center gap-1.5 font-normal">
+          <input type="radio" name="batch-password-mode" className="accent-indigo-600" checked={shared}
+            onChange={() => onChange('')} />
+          统一密码
+        </label>
+      </div>
+      {shared && <>
+        <div className="relative">
+          <input type={visible ? 'text' : 'password'} required value={value} onChange={e => onChange(e.target.value)}
+            className={field + ' pr-11'} aria-label="本批统一密码" aria-describedby="batch-password-hint"
+            aria-invalid={!valid && !!value} placeholder="输入 12–128 个字符" autoComplete="new-password" spellCheck={false} autoCapitalize="none" />
+          <Button size="icon" variant="ghost" className="absolute bottom-0.5 right-1"
+            aria-label={visible ? '隐藏统一密码' : '显示统一密码'} aria-pressed={visible} onClick={() => setVisible(!visible)}>
+            {visible ? <EyeOff size={15} aria-hidden /> : <Eye size={15} aria-hidden />}
+          </Button>
+        </div>
+        <div id="batch-password-hint" className="font-normal">
+          {!valid && !!value && <p className={invalid}>请输入 12–128 个字符，不能全为空白或含换行、空字符。</p>}
+          {valid && unsafeCsvCell(value) && <p className={warning}>此密码可能被表格软件当作公式或含控制字符，只能导出 JSON。</p>}
+          <p className={warning}>仅本批新建邮箱共用该密码。密码泄露会影响整批邮箱。</p>
+        </div>
+      </>}
+    </div>
+  )
 }
 
 interface BatchModalProps {
@@ -158,6 +223,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   const [slice, setSlice] = useState<NameSelection>()
   const count = importing ? String(slice?.names.length ?? 0) : randomCount
   const [prefix, setPrefix] = useState('')
+  const [sharedPassword, setSharedPassword] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [uncertain, setUncertain] = useState(false)
@@ -172,6 +238,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   const validCount = /^\d+$/.test(count) && Number(count) >= 1 && Number(count) <= MAX_MAILBOX_BATCH
   const validPrefix = /^[a-z0-9]{0,16}$/.test(prefix)
   const canSubmit = !domainsLoading && !domainsError && !!domain && validCount && (importing ? !!slice : validPrefix)
+    && (sharedPassword === undefined || validSharedPassword(sharedPassword))
   const hasPasswords = !!result?.results.some(item => !item.error && item.password)
   const more = result?.nextOffset !== undefined
   const done = result?.results.length ?? 0
@@ -241,6 +308,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
     if (!nextBatch || !slice) return
     slice.next()
     attempt.current = null
+    setSharedPassword(prev => prev === undefined ? undefined : '')
     setResult(undefined)
     setError('')
     setUncertain(false)
@@ -258,8 +326,10 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
     setBusy(true)
     setError('')
     try {
-      const batch = { domain, count: Number(count), ...(importing ? { localParts: slice!.names } : prefix ? { prefix } : {}) }
+      const batch: MailboxBatch = { domain, count: Number(count), ...(importing ? { localParts: slice!.names } : prefix ? { prefix } : {}) }
+      if (sharedPassword !== undefined) batch.sharedPassword = sharedPassword
       if (!attempt.current || (!result && !uncertain && JSON.stringify(batch) !== JSON.stringify(attempt.current.batch))) {
+        checkPageSize(batch)
         attempt.current = { batch, keys: [batchKey()], started: Date.now() }
       }
       const job = attempt.current
@@ -289,7 +359,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
         return
       }
       setError(err instanceof ApiError ? err.message : '未收到完整的创建结果。')
-      setUncertain(uncertain || !(err instanceof ApiError && [400, 401, 403, 404, 422, 429].includes(err.status)))
+      setUncertain(uncertain || !(err instanceof ApiError && [400, 401, 403, 404, 413, 422, 429].includes(err.status)))
     } finally {
       pending.current = null
       setBusy(false)
@@ -300,8 +370,8 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
 
   return (
     <Modal open size={result || importing ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
-      description={result ? undefined : importing ? '在浏览器内读取文件。确认后只提交本批邮箱名，每个邮箱使用独立密码。'
-        : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成，每个邮箱使用独立密码。`}
+      description={result ? undefined : importing ? '在浏览器内读取文件。确认后创建选中的邮箱，原文件不会上传。'
+        : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成。`}
       footer={confirming ? <>
         <Button size="sm" variant="outline" onClick={keepOpen}>返回</Button>
         {closing === 'next' ? <Button size="sm" onClick={prepareNext}>确认进入下一批</Button>
@@ -344,7 +414,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
             : domainsError ? <p role="alert" className={invalid}>无法加载域名，请刷新页面后重试。</p>
             : !domains.length ? <p role="alert" className={warning}>当前没有可分配新邮箱的授权域名。请检查域名状态和分配权限。</p>
             : <form id="batch-mailboxes" hidden={!!result} inert={!!result} onSubmit={submit} autoComplete="off" className="space-y-4"
-              onKeyDown={e => { if (importing && e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'file') e.preventDefault() }}>
+              onKeyDown={e => { if ((importing || sharedPassword !== undefined) && e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'file') e.preventDefault() }}>
               <fieldset disabled={busy || uncertain || !!result} className="min-w-0 space-y-4 font-semibold">
                 <label className="block">所属域名
                   <select className={field} value={domain} required onChange={e => setSelection(e.target.value)}>
@@ -372,11 +442,13 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                   <span id="batch-count" className={validCount ? hint : invalid}>1–{MAX_MAILBOX_BATCH} 的整数</span>
                   <span id="batch-prefix" className={validPrefix ? hint : invalid}>最多 16 位，仅限小写英文字母和数字</span>
                 </div>}
+                {!result && <BatchPassword value={sharedPassword} onChange={setSharedPassword} />}
               </fieldset>
               <div className="space-y-1.5 rounded-xl bg-indigo-50 p-3.5 text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
                 {!importing && domain && validPrefix && <p className="break-all">示例 <span className="font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">k7p3x9ma</span>@{domain}</span></p>}
                 <p className="flex items-start gap-1.5 leading-5"><ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden />
-                  密码仅在首次创建成功时返回。请在关闭前导出 CSV 或 JSON。
+                  {sharedPassword === undefined ? '密码仅在首次创建成功时返回。请在关闭前导出 CSV 或 JSON。'
+                    : '导出文件将包含你填写的统一密码，请在关闭前保存并妥善保管。'}
                 </p>
               </div>
               {validCount && Number(count) > MAILBOX_BATCH_PAGE && !busy && <p className={hint}>每组最多 {MAILBOX_BATCH_PAGE} 个，共 {Math.ceil(Number(count) / MAILBOX_BATCH_PAGE)} 组。系统将逐组创建，请保持页面打开，完成后可统一导出。</p>}

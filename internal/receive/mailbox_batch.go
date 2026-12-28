@@ -57,10 +57,11 @@ func mailboxPageKey(root string, offset int) string {
 }
 
 type mailboxBatchInput struct {
-	Domain     string
-	Count      int
-	Prefix     string
-	LocalParts []string
+	Domain         string
+	Count          int
+	Prefix         string
+	LocalParts     []string
+	SharedPassword *string
 }
 
 // Explicit names are sent one page at a time, with a distinct idempotency key
@@ -82,13 +83,16 @@ func (in mailboxBatchInput) validNames() bool {
 	return true
 }
 
-// Reject ambiguous duplicate keys, nulls and any client-supplied credentials.
+// Reject ambiguous duplicate keys and nulls. Omission alone selects random passwords.
 func (in *mailboxBatchInput) UnmarshalJSON(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return domain.ErrMailbox
 	}
-	fields := map[string]any{"domain": &in.Domain, "count": &in.Count, "prefix": &in.Prefix, "localParts": &in.LocalParts}
+	fields := map[string]any{
+		"domain": &in.Domain, "count": &in.Count, "prefix": &in.Prefix,
+		"localParts": &in.LocalParts, "sharedPassword": &in.SharedPassword,
+	}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
@@ -202,7 +206,7 @@ func (b mailboxBatchReceipt) canAdvance() bool {
 	return true
 }
 
-func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt, passwords []string, total, offset int, named bool) {
+func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt, passwords []string, total, offset int, in mailboxBatchInput) {
 	type exportedItem struct {
 		mailboxBatchItem
 		Password string `json:"password,omitempty"`
@@ -210,12 +214,15 @@ func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt,
 	results := make([]exportedItem, len(b.Results))
 	for i, item := range b.Results {
 		results[i].mailboxBatchItem = item
-		if item.Error == "" && i < len(passwords) {
+		if in.SharedPassword == nil && item.Error == "" && i < len(passwords) {
 			results[i].Password = passwords[i]
 		}
 	}
 	body := map[string]any{"results": results, "created": b.Created, "failed": b.Failed}
-	if named {
+	if in.SharedPassword != nil {
+		body["passwordMode"] = "shared"
+	}
+	if in.LocalParts != nil {
 		body["canContinue"] = b.canAdvance()
 	}
 	if total > mailboxBatchPage {
@@ -267,7 +274,7 @@ type batchDirectory interface {
 	CreateMailboxWithOptions(context.Context, string, string, string, domain.CreateMailboxOptions, []domain.AliasInput, func(string) bool, func(context.Context, pgx.Tx, string, []domain.MailboxAlias) error) (domain.MailboxRecord, error)
 }
 
-func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, target domain.Entry, allow func(string) bool, checkpoint func(context.Context, pgx.Tx) error) []string {
+func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, target domain.Entry, shared *string, allow func(string) bool, checkpoint func(context.Context, pgx.Tx) error) []string {
 	passwords := make([]string, len(b.Results))
 	stopped := false
 	for i := range b.Results {
@@ -277,7 +284,12 @@ func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, ta
 			continue
 		}
 		local, _, _ := strings.Cut(item.Address, "@")
-		password := batchPassword()
+		var password string
+		if shared != nil {
+			password = *shared
+		} else {
+			password = batchPassword()
+		}
 		var checkpointErr error
 		beforeCommit := func(save context.Context, tx pgx.Tx, address string, _ []domain.MailboxAlias) error {
 			if address != item.Address {
@@ -295,7 +307,10 @@ func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, ta
 		}, beforeCommit)
 		cancel()
 		if err == nil {
-			passwords[i] = password
+			// Only server-generated credentials belong in the one-time response.
+			if shared == nil {
+				passwords[i] = password
+			}
 			continue
 		}
 		// A callback may have run in a transaction that subsequently rolled back.
@@ -380,6 +395,10 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 		}
 		total = in.Count
 		offset, ok = mailboxBatchOffset(r.URL.RawQuery, total)
+		if p := in.SharedPassword; p != nil && (!domain.ValidMailboxPassword(*p) || strings.TrimSpace(*p) == "") {
+			fail(w, 400, "统一密码须为 12–128 个字符，不能全为空白或含换行、空字符")
+			return
+		}
 		if !ok || !in.validNames() {
 			if in.LocalParts != nil {
 				fail(w, 400, "指定邮箱名每组 1 到 50 个，数量需与 count 一致，不能重复或同时指定 prefix，请检查邮箱名格式")
@@ -425,7 +444,7 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 			} else if receipt.Failed > 0 {
 				status = "partial"
 			}
-			api.answerMailboxBatch(w, receipt, passwords, total, offset, in.LocalParts != nil)
+			api.answerMailboxBatch(w, receipt, passwords, total, offset, in)
 		}
 		claim, ok = claim.reserve(w, r, hash, func(res integration.IdempotencyReservation) {
 			saved, valid := readMailboxBatchReceipt(res, in)
@@ -473,7 +492,7 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 			fail(w, 500, "无法保存批量创建计划")
 			return
 		}
-		passwords := receipt.create(ctx, api.Directory, target, allow, checkpoint)
+		passwords := receipt.create(ctx, api.Directory, target, in.SharedPassword, allow, checkpoint)
 		created := make([]string, 0, receipt.Created)
 		for _, item := range receipt.Results {
 			if item.Error == "" {
