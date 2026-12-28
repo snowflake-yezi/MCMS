@@ -32,8 +32,12 @@ function textRows(bytes: Uint8Array, csv: boolean): ImportRow[] {
   const rows: ImportRow[] = []
   const first = text.split(/\r?\n/, 1)[0]
   const delimiter = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ','
-  if (!csv && !/[,\t;]/.test(text)) {
-    for (const [i, line] of text.split(/\r\n?|\n/).entries()) addRow(rows, i + 1, line.trim().split(/\s+/))
+  if (!csv && !/[,\t;]/.test(first)) {
+    // A space-separated TXT template may be filled by pasting tabular data.
+    for (const [i, line] of text.split(/\r\n?|\n/).entries()) {
+      const cells = /[,\t;]/.test(line) ? line.split(/[,\t;]/) : line.trim().split(/\s+/)
+      addRow(rows, i + 1, cells)
+    }
   } else {
     let line = 0
     Papa.parse<string[]>(text, {

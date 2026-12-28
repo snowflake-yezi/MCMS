@@ -9,7 +9,9 @@ export function detectHeader(rows: ImportRow[]) {
 
 export function generateNames(rows: ImportRow[], mode: ImportMode, skipFirst: boolean, prefix: string, separator: string) {
   const source = skipFirst ? rows.slice(1) : rows
-  if (!source.length) throw new Error('没有可用数据，请检查表头和工作表。')
+  if (!source.length) throw new Error(skipFirst && rows.length === 1
+    ? '文件里只有表头，请从第 2 行填写数据，保存后重新选择文件。'
+    : '没有可用数据，请检查表头和工作表。')
   if (!/^[a-z0-9]{0,16}$/.test(prefix)) throw new Error('前缀最多 16 位，只能包含小写英文字母或数字。')
   const names = new Set<string>()
   const left = new Set<string>()

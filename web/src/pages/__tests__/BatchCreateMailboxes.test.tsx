@@ -80,6 +80,34 @@ it('limits selection to authorized active allocation domains, and validates coun
   expect(posts()).toHaveLength(0)
 })
 
+it('shows examples and download links, then makes room for a valid preview', async () => {
+  const { user, posts } = openPage(() => success)
+  const dialog = await openForm(user)
+  await user.click(button('文件导入'))
+  const help = dialog.getByText('填写示例与模板下载')
+  expect(dialog.getByRole('region', { name: '单列示例' })).toHaveTextContent('alice01')
+  expect(dialog.getByRole('region', { name: '双列示例' })).toHaveTextContent('alice02、bob01')
+  for (const [id, label] of [['single', '单列'], ['double', '双列']]) {
+    for (const ext of ['xlsx', 'csv', 'txt']) {
+      const link = dialog.getByRole('link', { name: '下载' + label + ' ' + ext.toUpperCase() + ' 模板' })
+      expect(link).toHaveAttribute('download', '邮箱导入-' + label + '模板.' + ext)
+      expect(link).toHaveAttribute('href', '/templates/mailbox-' + id + '.' + ext)
+    }
+  }
+  const input = dialog.getByLabelText('邮箱名文件')
+  await user.upload(input, new File(['英文名,数字\n'], 'template.csv'))
+  expect(await dialog.findByRole('alert')).toHaveTextContent('从第 2 行填写')
+  expect(button('确认批量创建')).toBeDisabled()
+  await user.upload(input, new File(['英文名,数字\nalice,01'], 'template.csv'))
+  expect(await dialog.findByText('alice01@example.org')).toBeVisible()
+  expect(dialog.getByText('template.csv')).toBeVisible()
+  expect(help.closest('details')).not.toHaveAttribute('open')
+  await user.click(help)
+  expect(help.closest('details')).toHaveAttribute('open')
+  expect(dialog.getByLabelText('本次数量')).toHaveValue(1)
+  expect(posts()).toHaveLength(0)
+})
+
 it('previews the selected file range and only submits those names, without a random suffix', async () => {
   const { user, posts } = openPage(() => ({
     created: 2, failed: 0, canContinue: false,

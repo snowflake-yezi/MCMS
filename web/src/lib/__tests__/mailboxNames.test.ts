@@ -1,7 +1,24 @@
+import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { strToU8, zipSync } from 'fflate'
 import { MAX_FILE_BYTES, readNameFile } from '../mailboxImportFile'
 import { detectHeader, generateNames } from '../mailboxNames'
+
+it.each(['xlsx', 'csv', 'txt'])('recognizes both blank %s templates without importing any example data', async ext => {
+  for (const id of ['single', 'double']) {
+    const fileName = 'mailbox-' + id + '.' + ext
+    const bytes = readFileSync('public/templates/' + fileName)
+    const [sheet] = await readNameFile(new File([Uint8Array.from(bytes)], fileName))
+    expect(sheet.error).toBeUndefined()
+    expect(sheet.rows).toEqual([{ line: 1, a: id === 'single' ? '邮箱名' : '英文名', b: id === 'single' ? '' : '数字' }])
+    expect(detectHeader(sheet.rows)).toBe(true)
+    expect(() => generateNames(sheet.rows, id === 'single' ? 'single' : 'pairs', true, '', '')).toThrow('只有表头')
+    if (ext === 'txt' && id === 'double') {
+      const [filled] = await readNameFile(new File([Uint8Array.from(bytes), 'alice\t01\nbob,02\nsam 03'], fileName))
+      expect(generateNames(filled.rows, 'pairs', true, '', '').names).toEqual(['alice01', 'bob02', 'sam03'])
+    }
+  }
+})
 
 function sheetFile() {
   const xml = {

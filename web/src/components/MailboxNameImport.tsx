@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, Download, Upload } from 'lucide-react'
 import { MAX_MAILBOX_BATCH } from '../api/mailboxBatch'
 import type { NameSheet } from '../lib/mailboxImportFile'
 import { detectHeader, generateNames, type ImportMode } from '../lib/mailboxNames'
@@ -12,8 +13,68 @@ export type NameSelection = { names: string[]; start: number; total: number; nex
 
 type Props = { domain: string; onChange: (value?: NameSelection) => void }
 
+const examples = [
+  {
+    id: 'single', label: '单列', title: '直接使用邮箱名',
+    headers: ['邮箱名'], rows: [['alice01'], ['bob02']],
+    note: '每行一个邮箱名。想统一加前缀，可以在选择文件后填写「公共前缀」。',
+  },
+  {
+    id: 'double', label: '双列', title: '按行拼接或交叉组合',
+    headers: ['英文名', '数字'], rows: [['alice', '01'], ['bob', '02']],
+    note: '按行拼接得到 alice01、bob02。交叉组合还会生成 alice02、bob01。',
+  },
+]
+
+function ImportExamples({ expanded }: { expanded: boolean }) {
+  return (
+    <details open={expanded} className="group rounded-xl border border-zinc-200 dark:border-white/10">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3.5 py-3 focus-visible:outline-indigo-500 [&::-webkit-details-marker]:hidden">
+        填写示例与模板下载
+        <ChevronDown size={15} className="text-zinc-500 group-open:rotate-180" aria-hidden />
+      </summary>
+      <div className="px-3.5 pb-3.5">
+        <p className={hint}>保留模板表头，从第 2 行开始填写，保存后选择文件。要保留 01 这样的前导零，建议用 XLSX 模板。</p>
+        <div className="mt-2.5 grid gap-3 sm:grid-cols-2">
+          {examples.map(({ id, label, title, headers, rows, note }) => (
+            <section key={id} aria-label={label + '示例'} className="flex min-w-0 flex-col gap-2">
+              <h4>{label} · {title}</h4>
+              <div className="overflow-hidden rounded-lg border border-zinc-200 dark:border-white/10">
+                <table className="w-full table-fixed text-left">
+                  <thead className="bg-zinc-50 text-zinc-600 dark:bg-white/5 dark:text-zinc-300">
+                    <tr>{headers.map(header => <th key={header} scope="col" className="px-3 py-1.5 font-medium">{header}</th>)}</tr>
+                  </thead>
+                  <tbody className="font-mono font-normal">
+                    {rows.map(row => <tr key={row[0]} className="border-t border-zinc-100 dark:border-white/10">
+                      {row.map((value, i) => <td key={i} className="px-3 py-1">{value}</td>)}
+                    </tr>)}
+                  </tbody>
+                </table>
+              </div>
+              <p className={hint}>{note}</p>
+              <div className="mt-auto flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 font-normal text-zinc-500 dark:text-zinc-400">
+                  <Download size={13} aria-hidden />下载模板
+                </span>
+                {['xlsx', 'csv', 'txt'].map(ext => (
+                  <a key={ext} href={'/templates/mailbox-' + id + '.' + ext} download={'邮箱导入-' + label + '模板.' + ext}
+                    aria-label={'下载' + label + ' ' + ext.toUpperCase() + ' 模板'}
+                    className="rounded-md bg-indigo-50 px-2 py-1.5 text-indigo-700 hover:bg-indigo-100 focus-visible:outline-indigo-500 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25">
+                    {ext.toUpperCase()}
+                  </a>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      </div>
+    </details>
+  )
+}
+
 export function MailboxNameImport({ domain, onChange }: Props) {
   const request = useRef(0)
+  const [fileName, setFileName] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [sheets, setSheets] = useState<NameSheet[]>([])
@@ -39,12 +100,12 @@ export function MailboxNameImport({ domain, onChange }: Props) {
     resetRange()
   }
 
-  async function read(file?: File) {
+  async function read(file: File) {
     const id = ++request.current
+    setFileName(file.name)
     setError('')
     setSheets([])
-    setLoading(!!file)
-    if (!file) return
+    setLoading(true)
     try {
       const { readNameFile } = await import('../lib/mailboxImportFile')
       const book = await readNameFile(file)
@@ -89,11 +150,23 @@ export function MailboxNameImport({ domain, onChange }: Props) {
   return (
     <div className="space-y-3">
       <div className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50 px-3.5 py-3 dark:border-white/20 dark:bg-white/5">
-        <input type="file" accept=".xlsx,.csv,.txt" aria-label="邮箱名文件"
-          className="block w-full min-w-0 truncate font-normal file:mr-3 file:cursor-pointer file:rounded-lg file:border file:border-zinc-200 file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-indigo-700 dark:file:border-white/10 dark:file:bg-zinc-800 dark:file:text-indigo-300"
-          onChange={e => void read(e.target.files?.[0])} />
-        <p className={hint + ' mt-2'}>支持 XLSX、CSV、TXT，最大 5 MB。每行填一个邮箱名（不含 @ 和域名），或分两列填英文名和数字。TXT 可用空格、制表符或逗号分列。</p>
+        <div className="flex items-center gap-3">
+          <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 font-medium text-indigo-700 hover:border-indigo-300 focus-within:ring-2 focus-within:ring-indigo-500 dark:border-white/10 dark:bg-zinc-800 dark:text-indigo-300">
+            <Upload size={14} aria-hidden />{fileName ? '重新选择' : '选择文件'}
+            <input className="sr-only" type="file" accept=".xlsx,.csv,.txt" aria-label="邮箱名文件" aria-describedby="mailbox-file-name"
+              onChange={e => {
+                const file = e.target.files?.[0]
+                // Allow selecting the same file again after editing it in place.
+                e.target.value = ''
+                if (file) void read(file)
+              }} />
+          </label>
+          <span id="mailbox-file-name" className="truncate font-normal" title={fileName}>{fileName || '支持 XLSX、CSV、TXT，最大 5 MB'}</span>
+        </div>
+        <p className={hint + ' mt-2'}>只填 @ 前的部分，不填域名和密码。TXT 双列可用空格、制表符或逗号分隔。</p>
       </div>
+      {(error || preview.error) && <p role="alert" className={invalid}>{error || preview.error}</p>}
+      <ImportExamples expanded={!plan} />
       {loading && <p role="status" className={hint}>正在读取文件…</p>}
       {sheet && <>
         <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
@@ -130,7 +203,6 @@ export function MailboxNameImport({ domain, onChange }: Props) {
           </label>
         </div>
       </>}
-      {(error || preview.error) && <p role="alert" className={invalid}>{error || preview.error}</p>}
       {plan && <section aria-label="导入预览" className="space-y-2.5 rounded-xl border border-zinc-200 p-3.5 dark:border-white/10">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1" aria-live="polite">
           <span>{mode === 'cross' && (plan.left + ' × ' + plan.right + ' · ')}去重后 {number.format(total)} 个</span>
