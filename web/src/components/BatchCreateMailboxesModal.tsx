@@ -1,9 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useBlocker } from 'react-router-dom'
 import { Download, Eye, EyeOff, ShieldCheck } from 'lucide-react'
 import { ApiError, getActiveSessionKey } from '../api/client'
-import { batchKey, createMailboxBatch, MAILBOX_BATCH_PAGE, MAX_MAILBOX_BATCH, type BatchResult, type MailboxBatch } from '../api/mailboxBatch'
+import {
+  batchKey, createMailboxBatch, watchMailboxBatchProgress, MAILBOX_BATCH_PAGE, MAX_MAILBOX_BATCH,
+  type BatchProgress, type BatchResult, type MailboxBatch,
+} from '../api/mailboxBatch'
 import type { Domain } from '../api/types'
 import {
   batchCredentials, downloadAccounts, safeForCsv, unsafeCsvCell, validImapHost, validImapPort, type ExportFormat,
@@ -79,7 +82,7 @@ function ExportSettings({ result, accounts }: { result: BatchResult; accounts: R
   )
 }
 
-function BatchResults({ result }: { result: BatchResult }) {
+const BatchResults = memo(function BatchResults({ result, busy }: { result: BatchResult; busy: boolean }) {
   const [visible, setVisible] = useState(false)
   const [start, setStart] = useState(0)
   const total = result.results.length
@@ -89,6 +92,7 @@ function BatchResults({ result }: { result: BatchResult }) {
   return (
     <div className="space-y-3">
       <div role="status" className="flex flex-wrap items-center gap-2">
+        {busy && <span className={hint}>已返回结果</span>}
         <Badge variant="success" dot>成功 {result.created}</Badge>
         <Badge variant={result.failed ? 'danger' : 'neutral'} dot>失败 {result.failed}</Badge>
         {available > 0 && <Button className="ml-auto" size="xs" variant="ghost" aria-pressed={visible} onClick={() => setVisible(!visible)}>
@@ -128,9 +132,44 @@ function BatchResults({ result }: { result: BatchResult }) {
       {available > 0 && <ExportSettings result={result} accounts={accounts} />}
     </div>
   )
+})
+
+type BatchJob = { batch: MailboxBatch; keys: string[]; started: number; elapsedMs: number }
+type ProgressSnapshot = { elapsedMs: number; group?: BatchProgress }
+
+function remainingTime(seconds: number) {
+  if (seconds < 60) return seconds + ' 秒'
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return minutes + ' 分 ' + seconds % 60 + ' 秒'
+  return Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分'
 }
 
-type BatchJob = { batch: MailboxBatch; keys: string[]; started: number }
+function BatchStatus({ total, created, failed, busy, more, snapshot }: {
+  total: number; created: number; failed: number; busy: boolean; more: boolean; snapshot: ProgressSnapshot
+}) {
+  const returned = created + failed
+  const group = snapshot.group
+  const groupSize = Math.min(MAILBOX_BATCH_PAGE, total - returned)
+  const processed = returned + (group?.processed ?? 0)
+  const speed = snapshot.elapsedMs > 0 ? processed * 1000 / snapshot.elapsedMs : 0
+  const status = busy ? '正在创建' : more ? '已暂停' : returned < total ? '已停止' : '已完成'
+  return (
+    <section aria-label="创建进度" className="mb-3 space-y-1.5 tabular-nums">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+        <div role="status" className="font-semibold">{status} · 已处理 {processed} / {total}</div>
+        {busy && <span className={hint}>本组 {group?.processed ?? 0} / {groupSize}</span>}
+      </div>
+      <progress className="block h-2 w-full accent-indigo-600" max={total} value={processed} aria-label="批量创建进度" />
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 leading-5">
+        {busy && <span>后台已确认 · 成功 {created + (group?.created ?? 0)} · 失败 {failed + (group?.failed ?? 0)}</span>}
+        <span>平均速度 {speed ? (speed < 0.1 ? '<0.1' : speed.toFixed(1)) + ' 个/秒' : '计算中'}</span>
+        {busy && <span>预计剩余 {speed ? remainingTime(Math.ceil((total - processed) / speed)) : '计算中'}</span>}
+      </div>
+      {busy && <p className={hint}>{group?.processed === groupSize ? '正在等待本组结果。' : '请保持页面打开。'}仅可导出已返回的账号。</p>}
+      {!busy && !more && returned < total && <p role="alert" className={warning}>剩余 {total - returned} 个未提交，请核对失败原因和邮箱状态。</p>}
+    </section>
+  )
+}
 
 function namedPage(batch: MailboxBatch, offset: number) {
   const localParts = batch.localParts!.slice(offset, offset + MAILBOX_BATCH_PAGE)
@@ -148,17 +187,37 @@ function checkPageSize(batch: MailboxBatch) {
   }
 }
 
-async function createPage(job: BatchJob, signal: AbortSignal, session: string, offset = 0) {
+async function createPage(
+  job: BatchJob, controller: AbortController, session: string, offset: number, update: (snapshot: ProgressSnapshot) => void,
+) {
   const { batch, keys } = job
-  if (!batch.localParts) return createMailboxBatch(batch, keys[0], signal, session, offset)
-
-  // Each group has its own payload. Retries must reuse the original key for that group.
-  const group = namedPage(batch, offset)
-  const key = keys[offset / MAILBOX_BATCH_PAGE] ??= batchKey()
-  const page = await createMailboxBatch(group, key, signal, session)
-  const next = offset + group.count
-  if (page.canContinue && next < batch.count) page.nextOffset = next
-  return page
+  // File groups are independent batches. Retries reuse the key for that exact payload.
+  const group = batch.localParts ? namedPage(batch, offset) : batch
+  const key = keys[batch.localParts ? offset / MAILBOX_BATCH_PAGE : 0] ??= batchKey()
+  const requestOffset = batch.localParts ? 0 : offset
+  const size = Math.min(group.count - requestOffset, MAILBOX_BATCH_PAGE)
+  // Only time active requests. The 24-hour idempotency window still uses wall time.
+  const start = performance.now()
+  const stopPolling = watchMailboxBatchProgress(key, session, requestOffset, size, progress => {
+    update({ group: progress, elapsedMs: job.elapsedMs + (performance.now() - start) })
+  })
+  const timer = window.setTimeout(() => controller.abort(), 120_000)
+  function stop() {
+    window.clearTimeout(timer)
+    stopPolling()
+    controller.signal.removeEventListener('abort', stop)
+  }
+  controller.signal.addEventListener('abort', stop)
+  try {
+    const page = await createMailboxBatch(group, key, controller.signal, session, requestOffset)
+    const next = offset + size
+    if (batch.localParts && page.canContinue && next < batch.count) page.nextOffset = next
+    return page
+  } finally {
+    stop()
+    job.elapsedMs += performance.now() - start
+    update({ elapsedMs: job.elapsedMs })
+  }
 }
 
 function validSharedPassword(value: string) {
@@ -228,6 +287,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   const [error, setError] = useState('')
   const [uncertain, setUncertain] = useState(false)
   const [result, setResult] = useState<BatchResult>()
+  const [progress, setProgress] = useState<ProgressSnapshot>({ elapsedMs: 0 })
   const [closing, setClosing] = useState<'close' | 'next' | false>(false)
   const attempt = useRef<BatchJob | null>(null)
   const pause = useRef(false)
@@ -330,21 +390,16 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
       if (sharedPassword !== undefined) batch.sharedPassword = sharedPassword
       if (!attempt.current || (!result && !uncertain && JSON.stringify(batch) !== JSON.stringify(attempt.current.batch))) {
         checkPageSize(batch)
-        attempt.current = { batch, keys: [batchKey()], started: Date.now() }
+        attempt.current = { batch, keys: [batchKey()], started: Date.now(), elapsedMs: 0 }
       }
       const job = attempt.current
+      setProgress({ elapsedMs: job.elapsedMs })
       let current = result
       do {
         if (Date.now() - job.started >= 24 * 60 * 60 * 1000) {
           throw new ApiError('批次已超过 24 小时，请导出已有结果并核对邮箱，切勿重新提交整批。', 409)
         }
-        const timer = window.setTimeout(() => controller.abort(), 120_000)
-        let page: BatchResult
-        try {
-          page = await createPage(job, controller.signal, sessionKey, current?.nextOffset)
-        } finally {
-          window.clearTimeout(timer)
-        }
+        const page = await createPage(job, controller, sessionKey, current?.nextOffset ?? 0, setProgress)
         current = current ? {
           ...current, nextOffset: page.nextOffset,
           created: current.created + page.created, failed: current.failed + page.failed,
@@ -370,7 +425,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
 
   return (
     <Modal open size={result || importing ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
-      description={result ? undefined : importing ? '在浏览器内读取文件。确认后创建选中的邮箱，原文件不会上传。'
+      description={busy || result ? undefined : importing ? '在浏览器内读取文件。确认后创建选中的邮箱，原文件不会上传。'
         : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成。`}
       footer={confirming ? <>
         <Button size="sm" variant="outline" onClick={keepOpen}>返回</Button>
@@ -397,23 +452,19 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
             : hasPasswords ? '已保存账号和密码吗？关闭后将清除本次密码，无法再次导出。' : '创建结果尚未确认。关闭后将无法重试原批次，请先核对邮箱列表，避免重复创建。'}
         </p>}
         <div hidden={confirming} inert={confirming}>
-          {Number(count) > MAILBOX_BATCH_PAGE && (busy || result) && <div className="mb-3 space-y-1">
-            <div role="status">{busy ? '正在创建' : more ? '已暂停' : done < Number(count) ? '已停止' : '已完成'} · 已处理 {done} / {count}</div>
-            <progress className="w-full accent-indigo-600" max={Number(count)} value={done} aria-label="批量创建进度" />
-            {busy && <p className={hint}>请保持页面打开，暂停后可以导出已返回的账号。</p>}
-            {!busy && !more && done < Number(count) && <p role="alert" className={warning}>剩余 {Number(count) - done} 个未提交，请核对失败原因和邮箱状态。</p>}
-          </div>}
+          {(busy || result) && <BatchStatus total={Number(count)} created={result?.created ?? 0} failed={result?.failed ?? 0}
+            busy={busy} more={more} snapshot={progress} />}
           {result && <>
             {nextBatch && slice &&
               <p className={hint}>本次处理到第 {slice.start + done - 1} 项。准备下一批时从第 {slice.start + done} 项继续。</p>}
             {error && <p role="alert" className={invalid}>{error} 已完成的结果已保留，重试时不会重复提交之前的组。</p>}
-            <BatchResults result={result} />
+            <BatchResults result={result} busy={busy} />
           </>}
           {result && !importing ? null
             : domainsLoading ? <p role="status">正在加载域名…</p>
             : domainsError ? <p role="alert" className={invalid}>无法加载域名，请刷新页面后重试。</p>
             : !domains.length ? <p role="alert" className={warning}>当前没有可分配新邮箱的授权域名。请检查域名状态和分配权限。</p>
-            : <form id="batch-mailboxes" hidden={!!result} inert={!!result} onSubmit={submit} autoComplete="off" className="space-y-4"
+            : <form id="batch-mailboxes" hidden={busy || !!result} inert={busy || !!result} onSubmit={submit} autoComplete="off" className="space-y-4"
               onKeyDown={e => { if ((importing || sharedPassword !== undefined) && e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'file') e.preventDefault() }}>
               <fieldset disabled={busy || uncertain || !!result} className="min-w-0 space-y-4 font-semibold">
                 <label className="block">所属域名
@@ -442,7 +493,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                   <span id="batch-count" className={validCount ? hint : invalid}>1–{MAX_MAILBOX_BATCH} 的整数</span>
                   <span id="batch-prefix" className={validPrefix ? hint : invalid}>最多 16 位，仅限小写英文字母和数字</span>
                 </div>}
-                {!result && <BatchPassword value={sharedPassword} onChange={setSharedPassword} />}
+                {!busy && !result && <BatchPassword value={sharedPassword} onChange={setSharedPassword} />}
               </fieldset>
               <div className="space-y-1.5 rounded-xl bg-indigo-50 p-3.5 text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
                 {!importing && domain && validPrefix && <p className="break-all">示例 <span className="font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">k7p3x9ma</span>@{domain}</span></p>}
@@ -452,7 +503,6 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                 </p>
               </div>
               {validCount && Number(count) > MAILBOX_BATCH_PAGE && !busy && <p className={hint}>每组最多 {MAILBOX_BATCH_PAGE} 个，共 {Math.ceil(Number(count) / MAILBOX_BATCH_PAGE)} 组。系统将逐组创建，请保持页面打开，完成后可统一导出。</p>}
-              {busy && Number(count) <= MAILBOX_BATCH_PAGE && <p role="status" className={hint}>正在创建邮箱，请勿关闭页面。</p>}
               {!result && error && <p role="alert" className={invalid}>{error}{uncertain && ' 部分邮箱可能已创建，请重试原批次，避免重复创建。'}</p>}
             </form>}
         </div>

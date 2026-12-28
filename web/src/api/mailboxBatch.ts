@@ -2,6 +2,7 @@ import { ApiError, getActiveSessionKey } from './client'
 
 export const MAX_MAILBOX_BATCH = 5000
 export const MAILBOX_BATCH_PAGE = 50
+const batchPath = '/api/v1/admin/mailboxes/batch'
 
 export interface MailboxBatch {
   domain: string
@@ -20,6 +21,69 @@ export interface BatchResult {
   nextOffset?: number
   canContinue?: boolean
   passwordMode?: 'shared'
+}
+
+export interface BatchProgress {
+  processed: number
+  created: number
+  failed: number
+}
+
+function batchHeaders(key: string, sessionKey: string) {
+  return { 'X-MCMS-Session-Key': sessionKey, 'Idempotency-Key': key }
+}
+
+// Progress is advisory. A failed read must never trigger the POST's session or retry handling.
+export function watchMailboxBatchProgress(
+  key: string, sessionKey: string, offset: number, size: number,
+  onProgress: (progress: BatchProgress) => void,
+) {
+  let last: BatchProgress = { processed: 0, created: 0, failed: 0 }
+  let pending: AbortController | undefined
+
+  async function poll() {
+    if (sessionKey !== getActiveSessionKey()) return stop()
+    // A slow GET expires at the next tick, independently of the POST.
+    if (pending) {
+      pending.abort()
+      onProgress(last)
+    }
+    pending = new AbortController()
+    const { signal } = pending
+    let data: BatchProgress | undefined
+    try {
+      const response = await fetch(batchPath + '/progress?offset=' + offset, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: batchHeaders(key, sessionKey),
+        signal,
+      })
+      if (!signal.aborted && response.status === 200) data = await response.json()
+    } catch {
+      // Keep the last verified counts, including on malformed JSON or network errors.
+    }
+    if (signal.aborted) return
+    if (sessionKey !== getActiveSessionKey()) return stop()
+    pending = undefined
+    if (data) {
+      const { processed, created, failed } = data
+      if (Number.isInteger(processed) && processed <= size &&
+        Number.isInteger(created) && created >= last.created && Number.isInteger(failed) && failed >= last.failed &&
+        processed === created + failed) {
+        last = { processed, created, failed }
+      }
+    }
+    onProgress(last)
+  }
+
+  const timer = window.setInterval(poll, 1500)
+  function stop() {
+    window.clearInterval(timer)
+    pending?.abort()
+  }
+  return stop
 }
 
 export function batchKey() {
@@ -64,15 +128,14 @@ export async function createMailboxBatch(batch: MailboxBatch, key: string, signa
     !Number.isInteger(offset) || offset < 0 || offset >= batch.count || offset % MAILBOX_BATCH_PAGE !== 0) {
     throw new ApiError('批量数量或进度不正确。', 400)
   }
-  const response = await fetch('/api/v1/admin/mailboxes/batch' + (offset ? '?offset=' + offset : ''), {
+  const response = await fetch(batchPath + (offset ? '?offset=' + offset : ''), {
     method: 'POST',
     credentials: 'same-origin',
     cache: 'no-store',
     redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
-      'X-MCMS-Session-Key': sessionKey,
-      'Idempotency-Key': key,
+      ...batchHeaders(key, sessionKey),
     },
     body: JSON.stringify(batch),
     signal,

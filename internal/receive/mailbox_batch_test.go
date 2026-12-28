@@ -379,7 +379,7 @@ func TestMailboxBatchSharedPassword(t *testing.T) {
 		in := mailboxBatchInput{Domain: target.Name, Count: 3, LocalParts: parts, SharedPassword: &secret}
 		dir := &testBatchDirectory{t: t, failures: map[int]error{2: domaincore.ErrConflict}}
 		receipt := newMailboxBatch(in)
-		got := receipt.create(t.Context(), dir, target, in.SharedPassword, func(string) bool { return true }, func(context.Context, pgx.Tx) error { return nil })
+		got := receipt.create(t.Context(), dir, target, in.SharedPassword, func(string) bool { return true }, func(context.Context, pgx.Tx) error { return nil }, func(int) {})
 		if receipt.Created != 2 || receipt.Failed != 1 || receipt.Results[1].Error != batchConflict || len(dir.passwords) != 3 || strings.Join(got, "") != "" {
 			t.Fatal("invalid shared credential batch")
 		}
@@ -413,7 +413,7 @@ func TestMailboxBatchExportAndReplay(t *testing.T) {
 		}
 		return nil
 	}
-	passwords := receipt.create(t.Context(), dir, target, nil, func(string) bool { return true }, check)
+	passwords := receipt.create(t.Context(), dir, target, nil, func(string) bool { return true }, check, func(int) {})
 	if receipt.Created != 48 || receipt.Failed != 2 || checkpoints != 48 || len(dir.passwords) != 50 {
 		t.Fatal("incorrect partial result")
 	}
@@ -498,7 +498,7 @@ func TestMailboxBatchStopsSafely(t *testing.T) {
 					return integration.ErrLeaseLost
 				}
 				return nil
-			})
+			}, func(int) {})
 			if len(dir.passwords) != 2 || receipt.Created != 1 || receipt.Failed != 3 || receipt.Results[1].Error != tc.want || receipt.Results[3].Error != batchStopped || passwords[0] == "" || strings.Join(passwords[1:], "") != "" {
 				t.Fatal("unexpected failure or rollback behavior")
 			}
@@ -507,7 +507,7 @@ func TestMailboxBatchStopsSafely(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	b := newMailboxBatch(mailboxBatchInput{Domain: "allowed.test", Count: 2})
-	b.create(ctx, nil, domain.Entry{}, nil, nil, nil)
+	b.create(ctx, nil, domain.Entry{}, nil, nil, nil, func(int) {})
 	if b.Created != 0 || b.Failed != 2 || b.Results[0].Error != batchStopped || b.Results[1].Error != batchStopped {
 		t.Fatal("canceled batch did not stop")
 	}

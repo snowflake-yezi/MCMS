@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -40,6 +41,7 @@ type session struct {
 func (s session) publicKey() string { return auth.TokenHash("session:" + s.identity.TokenHash) }
 
 type API struct {
+	batchProgress                                             atomic.Pointer[mailboxBatchProgress]
 	background                                                sync.WaitGroup
 	rules                                                     ruleWorkers
 	ShutdownCtx                                               context.Context

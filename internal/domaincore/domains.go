@@ -236,7 +236,15 @@ func (client *Client) CreateMailbox(ctx context.Context, domainID, local, passwo
 	if domainID == "" || !validLocal(local) || password == "" {
 		return "", errors.New("invalid mailbox details")
 	}
-	return client.create(ctx, "Account", map[string]any{"@type": "User", "domainId": domainID, "name": local, "credentials": map[string]any{"0": map[string]string{"@type": "Password", "secret": password}}})
+	return client.create(ctx, "Account", mailboxCreateValues(domainID, local, password))
+}
+
+func mailboxCreateValues(domainID, local, password string) map[string]any {
+	values := passwordUpdate(password)
+	values["@type"] = "User"
+	values["domainId"] = domainID
+	values["name"] = local
+	return values
 }
 
 func (client *Client) ResetMailboxPassword(ctx context.Context, accountID, password string) error {

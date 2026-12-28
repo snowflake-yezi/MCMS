@@ -14,6 +14,27 @@ import (
 	"mcms/internal/stalwart"
 )
 
+func TestBulkAddSyncsNowWithoutCoolingActiveMailboxes(t *testing.T) {
+	var s syncScheduler
+	s.SetMailboxes(map[string]string{"active": "1", "new": "2", "other": "3", "single": "4"})
+	s.Promote("active")
+	s.syncAdded([]string{"active", "new", "other"})
+	now := time.Now()
+	for _, addr := range []string{"active", "new", "other"} {
+		if s.boxes[addr].nextRun.After(now) {
+			t.Fatalf("%s has no immediate first sync", addr)
+		}
+	}
+	if snap := s.Snapshot(); snap.Hot != 1 || snap.Warm != 2 || snap.Cold != 1 || s.interval(s.boxes["new"], now) != s.warm {
+		t.Fatalf("unexpected initial tiers: %+v", snap)
+	}
+	s.PromoteNow("other")
+	s.syncAdded([]string{"single"})
+	if snap := s.Snapshot(); snap.Hot != 3 || snap.Warm != 1 || s.interval(s.boxes["other"], time.Now()) != s.hot {
+		t.Fatalf("activity failed to promote mailbox: %+v", snap)
+	}
+}
+
 func completedSync(err error) *syncJob {
 	job := &syncJob{done: make(chan struct{}), err: err}
 	close(job.done)

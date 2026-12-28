@@ -198,10 +198,19 @@ func (s *syncScheduler) interval(m *scheduledMailbox, now time.Time) time.Durati
 		return s.cold + time.Duration(h.Sum32())%(s.jitter/time.Millisecond+1)*time.Millisecond
 	}
 }
-func (s *syncScheduler) Promote(addrs ...string)    { s.promote(false, addrs) }
-func (s *syncScheduler) PromoteNow(addrs ...string) { s.promote(true, addrs) }
-func (s *syncScheduler) promote(immediate bool, addrs []string) {
-	s.mu.Lock()
+func (s *syncScheduler) Promote(addrs ...string)    { s.promote(false, false, addrs) }
+func (s *syncScheduler) PromoteNow(addrs ...string) { s.promote(true, false, addrs) }
+
+// Sync newly provisioned addresses immediately. A bulk import alone should
+// not keep thousands of unused inboxes on the hot polling interval.
+func (s *syncScheduler) syncAdded(addrs []string) {
+	if len(addrs) != 0 {
+		s.promote(true, len(addrs) > 1, addrs)
+	}
+}
+
+func (s *syncScheduler) promote(immediate, bulk bool, addrs []string) {
+	s.lockCurrent()
 	defer s.mu.Unlock()
 	now := time.Now()
 	due := now
@@ -210,9 +219,15 @@ func (s *syncScheduler) promote(immediate bool, addrs []string) {
 	}
 	for _, addr := range addrs {
 		if m := s.boxes[addr]; m != nil {
-			s.unlink(m)
-			s.enqueueTier(m, 0)
-			m.activeAt = now
+			if !bulk {
+				s.unlink(m)
+				s.enqueueTier(m, 0)
+				m.activeAt = now
+			} else if m.rank == 2 {
+				s.unlink(m)
+				s.enqueueTier(m, 1)
+				m.activeAt = now.Add(-s.hotFor)
+			}
 			if m.backoff > 0 {
 				s.backoffs--
 			}

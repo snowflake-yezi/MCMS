@@ -126,9 +126,9 @@ func aliasTestDirectory(t *testing.T, pool *pgxpool.Pool) (*domain.Directory, *a
 			result = string(raw)
 		case "x:Account/set":
 			if createMap, ok := args["create"].(map[string]any); ok && len(createMap) > 0 {
-				n := createdAccounts.Add(1)
 				createdObj := map[string]any{}
 				for k, v := range createMap {
+					n := createdAccounts.Add(1)
 					id := fmt.Sprintf("acct_%d", n)
 					createdObj[k] = map[string]any{"id": id}
 					if m, ok := v.(map[string]any); ok {

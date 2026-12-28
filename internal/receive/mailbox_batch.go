@@ -26,8 +26,8 @@ import (
 var batchUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 var batchPrefix = regexp.MustCompile(`^[a-z0-9]{0,16}$`)
 
-// Bound the work per request and the cost of checkpointing every successful
-// account. Larger submissions advance only after a confirmed page.
+// Bound the work and the receipt size per request. Larger submissions
+// advance only after a confirmed page.
 const (
 	maxMailboxBatch  = 5000
 	mailboxBatchPage = 50
@@ -54,6 +54,37 @@ func mailboxPageKey(root string, offset int) string {
 		return root
 	}
 	return root + ":" + strconv.Itoa(offset)
+}
+
+// The admin route admits one writer at a time. Publish immutable counters only
+// while that writer owns the slot. Only the POST receipt can deliver credentials.
+type mailboxBatchProgress struct {
+	sessionKey, key, domain string
+	offset                  int
+	Processed               int `json:"processed"`
+	Created                 int `json:"created"`
+	Failed                  int `json:"failed"`
+}
+
+func (api *API) mailboxBatchProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	active := adminSession(r)
+	if !requireSessionKey(w, r, active) {
+		return
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	offset, ok := mailboxBatchOffset(r.URL.RawQuery, maxMailboxBatch)
+	if !ok || len(keys) != 1 || !batchUUID.MatchString(keys[0]) {
+		fail(w, 400, "批次标识或进度无效")
+		return
+	}
+	p := api.batchProgress.Load()
+	if p == nil || p.sessionKey != active.publicKey() || p.offset != offset ||
+		p.key != strings.ToLower(keys[0]) || !active.allowDomain(p.domain) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	answer(w, http.StatusOK, p)
 }
 
 type mailboxBatchInput struct {
@@ -124,6 +155,7 @@ type mailboxBatchReceipt struct {
 	Results []mailboxBatchItem `json:"results"`
 	Created int                `json:"created"`
 	Failed  int                `json:"failed"`
+	Stopped bool               `json:"stopped,omitempty"`
 }
 
 type mailboxBatchItem struct {
@@ -193,7 +225,7 @@ func batchPassword() string {
 }
 
 func (b mailboxBatchReceipt) canAdvance() bool {
-	if len(b.Results) != mailboxBatchPage {
+	if b.Stopped || len(b.Results) != mailboxBatchPage {
 		return false
 	}
 	for _, item := range b.Results {
@@ -274,7 +306,7 @@ type batchDirectory interface {
 	CreateMailboxWithOptions(context.Context, string, string, string, domain.CreateMailboxOptions, []domain.AliasInput, func(string) bool, func(context.Context, pgx.Tx, string, []domain.MailboxAlias) error) (domain.MailboxRecord, error)
 }
 
-func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, target domain.Entry, shared *string, allow func(string) bool, checkpoint func(context.Context, pgx.Tx) error) []string {
+func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, target domain.Entry, shared *string, allow func(string) bool, checkpoint func(context.Context, pgx.Tx) error, progress func(int)) []string {
 	passwords := make([]string, len(b.Results))
 	stopped := false
 	for i := range b.Results {
@@ -311,6 +343,7 @@ func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, ta
 			if shared == nil {
 				passwords[i] = password
 			}
+			progress(i + 1)
 			continue
 		}
 		// A callback may have run in a transaction that subsequently rolled back.
@@ -332,6 +365,7 @@ func (b *mailboxBatchReceipt) create(ctx context.Context, dir batchDirectory, ta
 			// Never expose upstream error text or retry an uncertain mutation.
 			item.Error, stopped = batchUnconfirmed, true
 		}
+		progress(i + 1)
 	}
 	return passwords
 }
@@ -492,14 +526,24 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 			fail(w, 500, "无法保存批量创建计划")
 			return
 		}
-		passwords := receipt.create(ctx, api.Directory, target, in.SharedPassword, allow, checkpoint)
-		created := make([]string, 0, receipt.Created)
-		for _, item := range receipt.Results {
-			if item.Error == "" {
-				created = append(created, item.Address)
+		progress := func(int) {}
+		if !open {
+			progress = func(processed int) {
+				api.batchProgress.Store(&mailboxBatchProgress{
+					sessionKey: active.publicKey(), key: strings.ToLower(keys[0]), domain: in.Domain, offset: offset,
+					Processed: processed, Created: receipt.Created, Failed: processed - receipt.Created,
+				})
 			}
+			progress(0)
+			defer api.batchProgress.Store(nil)
 		}
-		api.scheduler.PromoteNow(created...)
+		var passwords []string
+		if target.EffectiveDefaultQuotaBytes > 0 {
+			// Account-specific quota writes retain the original compensation path.
+			passwords = receipt.create(ctx, api.Directory, target, in.SharedPassword, allow, checkpoint, progress)
+		} else {
+			passwords = receipt.createGroups(ctx, api.Directory, target, in.SharedPassword, allow, checkpoint, progress)
+		}
 		if !claim.finalize(w, r, http.StatusOK, receipt, false) {
 			if receipt.Created > 0 {
 				status = "partial"

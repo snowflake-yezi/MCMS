@@ -311,7 +311,7 @@ func (api *API) ManagedClients(ctx context.Context, username, password string) f
 			api.Clients[addr] = clientEntry{work: work, client: client, uid: uid, accountID: records[addr].AccountID}
 		}
 		updateScheduler()
-		api.scheduler.PromoteNow(added...)
+		api.scheduler.syncAdded(added)
 	}
 }
 
@@ -395,6 +395,7 @@ func (api *API) registerAdmin(root chi.Router) {
 	scoped.Get("/domains/{id}/mailboxes", api.domainMailboxes)
 	scoped.Post("/domains/{id}/mailboxes", api.domainMailboxes)
 	scoped.Post("/mailboxes/batch", api.createMailboxBatch(false))
+	scoped.Get("/mailboxes/batch/progress", api.mailboxBatchProgress)
 	scoped.Patch("/mailboxes/{address}/password", api.adminResetMailboxPassword)
 	scoped.Put("/mailboxes/{address}/aliases", api.adminUpdateMailboxAliases)
 	scoped.Delete("/mailboxes/{address}", api.adminDeleteMailbox)

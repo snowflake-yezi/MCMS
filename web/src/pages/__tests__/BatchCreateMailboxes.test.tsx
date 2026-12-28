@@ -21,13 +21,16 @@ const managed = ['closed.test', 'paused.test', 'example.org']
 
 afterEach(() => {
   setActiveSessionKey('')
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
 function openPage(respond: () => unknown, allowedDomains: string[] | undefined = managed) {
   setActiveSessionKey('test-session')
+  const progress = vi.fn<() => unknown>(() => new Response(null, { status: 204 }))
   const requests = mockApi((url, method) => {
     if (url.pathname.endsWith('/domains')) return { domains }
+    if (url.pathname === batchPath + '/progress') return progress()
     if (method === 'POST') return respond()
     return { mailboxes: [] }
   })
@@ -35,7 +38,8 @@ function openPage(respond: () => unknown, allowedDomains: string[] | undefined =
   vi.stubGlobal('fetch', fetchSpy)
   const view = renderConsole(<MailboxesPage username="scoped" allowedDomains={allowedDomains} />, '/mailboxes')
   const posts = () => fetchSpy.mock.calls.filter(([, options]) => options?.method === 'POST')
-  return { ...view, user: userEvent.setup(), posts, requests }
+  const polls = () => fetchSpy.mock.calls.filter(([url]) => String(url).startsWith(batchPath + '/progress'))
+  return { ...view, user: userEvent.setup(), posts, requests, progress, polls }
 }
 
 async function openForm(user: ReturnType<typeof userEvent.setup>, count = '1') {
@@ -330,6 +334,183 @@ function page(total: number, offset: number) {
   }
 }
 
+function pendingResponse() {
+  let finish!: (value: unknown) => void
+  const response = new Promise(resolve => { finish = resolve })
+  return { response, finish }
+}
+
+const advance = (ms = 1500) => act(() => vi.advanceTimersByTimeAsync(ms))
+
+function expectPoll([url, options]: Parameters<typeof fetch>, post: RequestInit | undefined, offset: number) {
+  expect(url).toBe(batchPath + '/progress?offset=' + offset)
+  expect(options).toMatchObject({ method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
+  expect(options?.body).toBeUndefined()
+  expect(options?.headers).toEqual({
+    'Idempotency-Key': new Headers(post?.headers).get('Idempotency-Key'),
+    'X-MCMS-Session-Key': 'test-session',
+  })
+}
+
+it('adds live group counts to returned results and excludes paused time from speed and ETA', async () => {
+  const first = pendingResponse(), second = pendingResponse(), late = pendingResponse()
+  const { user, progress, posts, polls } = openPage(vi.fn().mockReturnValueOnce(first.response).mockReturnValueOnce(second.response))
+  progress.mockReturnValueOnce({ processed: 12, created: 11, failed: 1 })
+    .mockReturnValueOnce(late.response)
+    .mockReturnValueOnce({ processed: 4, created: 3, failed: 1 })
+  const dialog = await openForm(user, '60')
+  vi.useFakeTimers()
+  fireEvent.click(button('确认批量创建'))
+  const status = dialog.getByRole('region', { name: '创建进度' })
+  const bar = dialog.getByRole('progressbar', { name: '批量创建进度' })
+  await advance(1499)
+  expect(polls()).toHaveLength(0)
+  expect(bar).toHaveValue(0)
+  expect(status).toHaveTextContent('预计剩余 计算中')
+  fireEvent.click(button('本组完成后暂停'))
+  await advance(1)
+  expectPoll(polls()[0], posts()[0][1], 0)
+  expect(status).toHaveTextContent('本组 12 / 50')
+  expect(status).toHaveTextContent('后台已确认 · 成功 11 · 失败 1')
+  expect(status).toHaveTextContent('平均速度 8.0 个/秒')
+  expect(status).toHaveTextContent('预计剩余 6 秒')
+  expect(bar).toHaveValue(12)
+  await advance()
+  const result = page(60, 0)
+  await act(async () => first.finish({
+    ...result, created: 49, failed: 1, results: [...result.results.slice(0, 49), { address: '', error: '地址冲突' }],
+  }))
+  expect(polls()[1][1]?.signal?.aborted).toBe(true)
+  expect(status).toHaveTextContent('已暂停 · 已处理 50 / 60')
+  await advance(60_000)
+  expect(polls()).toHaveLength(2)
+  expect(posts()).toHaveLength(1)
+  expect(button('导出 JSON')).toBeEnabled()
+  fireEvent.click(button('继续创建'))
+  expect(status).toHaveTextContent('本组 0 / 10')
+  await advance()
+  expectPoll(polls()[2], posts()[1][1], 50)
+  expect(posts()[1][1]?.headers).toEqual(posts()[0][1]?.headers)
+  await act(async () => late.finish({ processed: 50, created: 49, failed: 1 }))
+  expect(bar).toHaveValue(54)
+  expect(status).toHaveTextContent('本组 4 / 10')
+  expect(status).toHaveTextContent('后台已确认 · 成功 52 · 失败 2')
+  expect(status).toHaveTextContent('平均速度 12.0 个/秒')
+  expect(status).toHaveTextContent('预计剩余 1 秒')
+  expect(dialog.getByText(/仅导出本次返回密码的 49 个账号/)).toBeVisible()
+  await act(async () => second.finish(page(60, 50)))
+  expect(status).toHaveTextContent('已完成 · 已处理 60 / 60')
+  expect(dialog.getByText('成功 59')).toBeVisible()
+  await advance(5000)
+  expect(polls()).toHaveLength(3)
+})
+
+it('polls file groups with their own POST keys at offset zero and never sends names or the shared password', async () => {
+  const first = pendingResponse(), second = pendingResponse(), retry = pendingResponse(), late = pendingResponse()
+  const { user, posts, polls, progress } = openPage(vi.fn()
+    .mockReturnValueOnce(first.response).mockReturnValueOnce(second.response).mockReturnValueOnce(retry.response))
+  progress.mockReturnValueOnce({ processed: 1, created: 1, failed: 0 })
+    .mockReturnValueOnce(late.response).mockReturnValueOnce({ processed: 1, created: 0, failed: 1 })
+  const dialog = await openForm(user)
+  const names = Array.from({ length: 51 }, (_, i) => 'private' + i)
+  const secret = crypto.randomUUID()
+  await user.click(button('文件导入'))
+  await user.upload(dialog.getByLabelText('邮箱名文件'), new File([names.join('\n')], 'names.txt'))
+  await dialog.findByText('private0@example.org')
+  await user.click(dialog.getByRole('radio', { name: '统一密码' }))
+  change(dialog.getByLabelText('本批统一密码'), secret)
+  await user.click(button('显示统一密码'))
+  vi.useFakeTimers()
+  fireEvent.click(button('确认批量创建'))
+  await advance()
+  expectPoll(polls()[0], posts()[0][1], 0)
+  expect(dialog.queryByDisplayValue(secret)).toBeNull()
+  expect(dialog.getByText('private0@example.org')).not.toBeVisible()
+  expect(dialog.queryByRole('button', { name: /导出|显示密码/ })).toBeNull()
+  await act(async () => first.finish({
+    results: names.slice(0, 50).map(name => ({ address: name + '@example.org' })),
+    created: 50, failed: 0, passwordMode: 'shared', canContinue: true,
+  }))
+  await advance()
+  expectPoll(polls()[1], posts()[1][1], 0)
+  expect(posts()[1][1]?.headers).not.toEqual(posts()[0][1]?.headers)
+  await act(async () => second.finish(new Response(null, { status: 503 })))
+  expect(polls()[1][1]?.signal?.aborted).toBe(true)
+  fireEvent.click(button('重试当前组'))
+  await act(async () => late.finish({ processed: 1, created: 1, failed: 0 }))
+  expect(dialog.getByText('本组 0 / 1')).toBeVisible()
+  await advance()
+  expectPoll(polls()[2], posts()[2][1], 0)
+  expect(posts()[2][1]?.headers).toEqual(posts()[1][1]?.headers)
+  expect(JSON.stringify(polls())).not.toMatch(/private|sharedPassword|localParts/)
+  expect(JSON.stringify(polls())).not.toContain(secret)
+  expect(dialog.getByText('本组 1 / 1')).toBeVisible()
+  expect(dialog.getByText(/后台已确认 · 成功 50 · 失败 1/)).toBeVisible()
+  expect(dialog.getByText(/仅导出成功的 50 个账号/)).toBeVisible()
+  expect(dialog.queryByText(secret)).toBeNull()
+  await act(async () => retry.finish({
+    results: [{ address: 'private50@example.org', error: '地址冲突' }],
+    created: 0, failed: 1, passwordMode: 'shared', canContinue: false,
+  }))
+  expect(dialog.getByText('失败 1')).toBeVisible()
+})
+
+it('keeps the last trustworthy single-group counts across empty, invalid, regressive and failed polls', async () => {
+  const post = pendingResponse()
+  const { user, progress, posts } = openPage(() => post.response)
+  const dialog = await openForm(user, '10')
+  const events = vi.spyOn(window, 'dispatchEvent')
+  progress.mockReturnValueOnce({ processed: 3, created: 2, failed: 1 })
+  vi.useFakeTimers()
+  fireEvent.click(button('确认批量创建'))
+  await advance()
+  const status = dialog.getByRole('region', { name: '创建进度' })
+  for (const value of [
+    new Response(null, { status: 204 }), new Response('bad JSON'),
+    Response.json({ error: 'private error' }, { status: 401 }),
+    Response.json({ code: 'session_changed' }, { status: 409 }),
+    { processed: 11, created: 10, failed: 1 }, { processed: 5, created: 2, failed: 2 },
+    { processed: 4, created: 2.5, failed: 1.5 }, { processed: 6, created: 7, failed: -1 },
+    { processed: 4, created: 1, failed: 3 }, { processed: 4, created: 4, failed: 0 },
+    { processed: '5', created: 4, failed: 1 },
+  ]) {
+    progress.mockReturnValueOnce(value)
+    await advance()
+    expect(status).toHaveTextContent('本组 3 / 10')
+    expect(status).toHaveTextContent('后台已确认 · 成功 2 · 失败 1')
+  }
+  progress.mockRejectedValueOnce(new TypeError('private error')).mockReturnValueOnce({ processed: 8, created: 7, failed: 1 })
+  await advance()
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(status).toHaveTextContent('本组 3 / 10')
+  await advance()
+  expect(status).toHaveTextContent('本组 8 / 10')
+  expect(events.mock.calls.some(([event]) => event.type.startsWith('mcms-session-'))).toBe(false)
+  expect(posts()).toHaveLength(1)
+  expect(posts()[0][1]?.signal?.aborted).toBe(false)
+  await act(async () => post.finish(page(10, 0)))
+  expect(dialog.getByText('成功 10')).toBeVisible()
+})
+
+it('cancels slow polls independently and stops polling when unmounted', async () => {
+  const post = pendingResponse(), slow = pendingResponse()
+  const { user, progress, polls, posts, unmount } = openPage(() => post.response)
+  progress.mockReturnValue(slow.response)
+  await openForm(user)
+  vi.useFakeTimers()
+  fireEvent.click(button('确认批量创建'))
+  await advance(3000)
+  expect(polls()[0][1]?.signal?.aborted).toBe(true)
+  expect(polls()[1][1]?.signal?.aborted).toBe(false)
+  expect(posts()[0][1]?.signal?.aborted).toBe(false)
+  unmount()
+  expect(polls()[1][1]?.signal?.aborted).toBe(true)
+  expect(posts()[0][1]?.signal?.aborted).toBe(true)
+  await advance(5000)
+  expect(polls()).toHaveLength(2)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
 it('automatically submits 5000 in sequence, paginates the table and exports every credential', async () => {
   const created = vi.fn((_blob: Blob) => 'blob:export')
   vi.stubGlobal('URL', class extends URL {
@@ -545,14 +726,20 @@ it('shows project errors, refuses incomplete results and keeps unsafe passwords 
 })
 
 it('discards an in-flight result after the active account changes', async () => {
-  let resolve!: (value: unknown) => void
-  const pending = new Promise(done => { resolve = done })
-  const { user, posts } = openPage(() => pending)
+  const post = pendingResponse(), read = pendingResponse()
+  const { user, posts, progress, polls } = openPage(() => post.response)
+  progress.mockReturnValueOnce(read.response)
   await openForm(user)
-  await user.click(button('确认批量创建'))
+  vi.useFakeTimers()
+  fireEvent.click(button('确认批量创建'))
+  await advance()
   setActiveSessionKey('another-session')
-  resolve(success)
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await act(async () => read.finish({ processed: 1, created: 1, failed: 0 }))
+  await advance(5000)
+  expect(polls()).toHaveLength(1)
+  expect(screen.getByRole('progressbar', { name: '批量创建进度' })).toHaveValue(0)
+  await act(async () => post.finish(success))
+  expect(screen.queryByRole('dialog')).toBeNull()
   expect(screen.queryByText(account.address)).toBeNull()
   expect(posts()).toHaveLength(1)
 })
