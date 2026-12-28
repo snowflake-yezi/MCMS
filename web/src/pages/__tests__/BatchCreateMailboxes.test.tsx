@@ -55,6 +55,8 @@ it('limits selection to authorized active allocation domains, and validates coun
   expect(dialog.queryByLabelText(/密码/)).toBeNull()
   const count = dialog.getByLabelText('创建数量')
   const prefix = dialog.getByLabelText(/邮箱前缀/)
+  expect(prefix).toHaveValue('')
+  expect(dialog.getByText('k7p3x9ma').parentElement).toHaveTextContent('k7p3x9ma@example.org')
   const submit = button('确认批量创建')
   for (const value of ['', '0', '5001', '1.5', '-1', '1e1']) {
     change(count, value)
@@ -66,6 +68,7 @@ it('limits selection to authorized active allocation domains, and validates coun
     expect(submit).toBeDisabled()
   }
   change(prefix, 'abc1234567890123')
+  expect(dialog.getByText('k7p3x9ma').parentElement).toHaveTextContent('abc1234567890123k7p3x9ma@example.org')
   expect(submit).toBeEnabled()
   submit.focus()
   await user.tab()

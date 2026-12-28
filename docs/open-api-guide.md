@@ -203,7 +203,7 @@ mv "$tmp" message.eml
 {"domain":"example.org","count":3,"prefix":"team"}
 ```
 
-- `count` 为 1 到 5000 的整数。`prefix` 可省略，最多 16 位小写英文字母或数字。系统追加随机后缀并独立生成每个密码。
+- `count` 为 1 到 5000 的整数。默认邮箱名为 8 位随机小写字母与数字的组合，例如 `k7p3x9ma@example.org`。可选的 `prefix` 最多 16 位小写英文字母或数字，填写后加在这 8 位之前。每个邮箱的密码独立随机生成。
 - 一次 HTTP 请求最多执行 50 个。超过 50 时响应包含 `total` 和本组起点 `offset`。首次不传 offset，后续仅当返回 `nextOffset` 时继续。用同一个身份、同一 UUID 和字节完全相同的 JSON 提交 `POST /open/v1/mailboxes/batch?offset=50`（示例中上一组的 nextOffset 为 50）。每次按实际返回值推进，不能跳组。5000 个需要 100 组。
 - HTTP 200 的 `created` 和 `failed` 仅计本组。逐项核对 `results`，成功项含 `address`，首次成功响应还包含 `password`。失败项含 `address` 和 `error`。每组先妥善保存密码，再继续请求。若未返回 nextOffset 且累计处理数小于总数，后续组未提交，请核对目录。重试必须保留当前 offset。
 - 管理页面自动逐组提交，可以在组间暂停并导出。请保持当前标签页及会话有效，关闭页面后不会继续提交，也无法恢复未导出的初始密码。整个批次应在首组创建后的 24 小时内完成。

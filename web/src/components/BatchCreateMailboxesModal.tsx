@@ -268,7 +268,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
 
   return (
     <Modal open size={result ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
-      description={result ? undefined : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱，系统自动生成随机后缀和独立密码。`}
+      description={result ? undefined : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成，每个邮箱使用独立密码。`}
       footer={confirming ? <>
         <Button size="sm" variant="outline" onClick={keepOpen}>返回</Button>
         <Button size="sm" variant="danger" onClick={close}>确认关闭</Button>
@@ -320,14 +320,14 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                   </label>
                   <label>邮箱前缀（可选）
                     <input className={field} value={prefix} onChange={e => setPrefix(e.target.value)} maxLength={16}
-                      spellCheck={false} autoCapitalize="none" placeholder="例如 team" aria-invalid={!validPrefix} aria-describedby="batch-prefix" />
+                      spellCheck={false} autoCapitalize="none" placeholder="留空则不加前缀" aria-invalid={!validPrefix} aria-describedby="batch-prefix" />
                   </label>
                   <span id="batch-count" className={validCount ? hint : invalid}>1–{MAX_MAILBOX_BATCH} 的整数</span>
                   <span id="batch-prefix" className={validPrefix ? hint : invalid}>最多 16 位，仅限小写英文字母和数字</span>
                 </div>
               </fieldset>
               <div className="space-y-1.5 rounded-xl bg-indigo-50 p-3.5 text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
-                {domain && validPrefix && <p className="break-all font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">[随机后缀]</span>@{domain}</p>}
+                {domain && validPrefix && <p className="break-all">示例 <span className="font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">k7p3x9ma</span>@{domain}</span></p>}
                 <p className="flex items-start gap-1.5 leading-5"><ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden />
                   密码仅在首次创建成功时返回。请在关闭前导出 CSV 或 JSON。
                 </p>

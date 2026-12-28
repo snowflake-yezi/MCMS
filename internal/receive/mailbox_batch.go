@@ -115,10 +115,39 @@ const (
 	batchFailed      = "邮箱创建失败"
 )
 
+// 32 symbols allow an unbiased five-bit draw. Omit 0/o and 1/l.
+const batchAlphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+
+func batchSuffix() string {
+	var buf [8]byte
+	for {
+		rand.Read(buf[:])
+		digits := 0
+		for i, v := range buf {
+			buf[i] = batchAlphabet[v&31]
+			if buf[i] <= '9' {
+				digits++
+			}
+		}
+		if digits > 0 && digits < len(buf) {
+			return string(buf[:])
+		}
+	}
+}
+
 func newMailboxBatch(in mailboxBatchInput) mailboxBatchReceipt {
+	return planMailboxBatch(in, batchSuffix)
+}
+
+func planMailboxBatch(in mailboxBatchInput, suffix func() string) mailboxBatchReceipt {
 	b := mailboxBatchReceipt{Results: make([]mailboxBatchItem, in.Count), Failed: in.Count}
+	seen := make(map[string]bool, in.Count)
 	for i := range b.Results {
-		address := in.Prefix + strings.ToLower(rand.Text()) + "@" + in.Domain
+		address := in.Prefix + suffix() + "@" + in.Domain
+		for seen[address] {
+			address = in.Prefix + suffix() + "@" + in.Domain
+		}
+		seen[address] = true
 		b.Results[i] = mailboxBatchItem{Address: address, Error: batchInterrupted}
 	}
 	return b

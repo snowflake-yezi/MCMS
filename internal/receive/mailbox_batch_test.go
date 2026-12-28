@@ -243,6 +243,44 @@ func (dir *testBatchDirectory) CreateMailboxWithOptions(ctx context.Context, id,
 	return domain.MailboxRecord{Address: addr}, nil
 }
 
+func TestMailboxBatchShortNames(t *testing.T) {
+	if len(batchAlphabet) != 32 {
+		t.Fatal("expected 32 symbols for five-bit draws")
+	}
+	for _, prefix := range []string{"", "qw", "1234567890123456"} {
+		b := newMailboxBatch(mailboxBatchInput{Domain: "allowed.test", Count: 5000, Prefix: prefix})
+		seen := make(map[string]bool)
+		for _, item := range b.Results {
+			local, dom, _ := strings.Cut(item.Address, "@")
+			suffix, ok := strings.CutPrefix(local, prefix)
+			if !ok || dom != "allowed.test" || len(suffix) != 8 || strings.Trim(suffix, batchAlphabet) != "" ||
+				!strings.ContainsAny(suffix, "23456789") || !strings.ContainsAny(suffix, "abcdefghijklmnopqrstuvwxyz") || seen[local] {
+				t.Fatal("invalid short mailbox name", local)
+			}
+			seen[local] = true
+		}
+	}
+	draws := []string{"abcd2345", "abcd2345", "abcd6789"}
+	in := mailboxBatchInput{Count: 2, Domain: "allowed.test"}
+	b := planMailboxBatch(in, func() string {
+		value := draws[0]
+		draws = draws[1:]
+		return value
+	})
+	if b.Results[0].Address == b.Results[1].Address || len(draws) != 0 {
+		t.Fatal("collision was not redrawn")
+	}
+	// Existing idempotency receipts must not be replaced by fresh addresses.
+	b.Results[0].Address = strings.Repeat("a", 26) + "@allowed.test"
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved, ok := readMailboxBatchReceipt(integration.IdempotencyReservation{Status: 200, Body: raw}, in); !ok || saved.Results[0] != b.Results[0] {
+		t.Fatal("legacy receipt rejected")
+	}
+}
+
 func TestMailboxBatchExportAndReplay(t *testing.T) {
 	in := mailboxBatchInput{Domain: "allowed.test", Prefix: "t123456789012345", Count: 50}
 	target := domain.Entry{ID: "d", Name: in.Domain}
