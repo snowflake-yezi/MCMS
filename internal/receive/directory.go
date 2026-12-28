@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -642,7 +643,7 @@ func directoryFailure(err error) (int, string) {
 		return 409, "请先在 DNS 服务商发布新选择器的 TXT 记录，等待解析生效后再次执行轮换"
 	case errors.Is(err, domaincore.ErrConflict):
 		return 409, "域名或邮箱已存在，请刷新列表或从内核同步"
-	case errors.Is(err, domain.ErrChanged), errors.Is(err, domain.ErrDomainNotEmpty):
+	case errors.Is(err, domain.ErrChanged), errors.Is(err, domain.ErrDomainNotEmpty), errors.Is(err, domain.ErrMailboxReplaced):
 		return 409, err.Error()
 	case errors.Is(err, domain.ErrName), errors.Is(err, domain.ErrMailbox), errors.Is(err, domain.ErrPassword), errors.Is(err, domain.ErrRegistrable), errors.Is(err, domain.ErrTarget), errors.Is(err, domain.ErrDisabled), errors.Is(err, domain.ErrAllocationDisabled):
 		return 400, err.Error()
@@ -915,7 +916,13 @@ func (api *API) adminUpdateMailboxAliases(w http.ResponseWriter, r *http.Request
 
 func (api *API) adminDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 	address := routeParam(r, "address")
-	if err := api.Directory.DeleteMailboxScoped(r.Context(), address, adminSession(r).domainScope()); err != nil {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	uid := params.Get("mailboxUid")
+	if err != nil || (len(params) > 0 && (len(params) != 1 || len(params["mailboxUid"]) != 1 || strings.TrimSpace(uid) == "" || len(uid) > 128)) {
+		fail(w, 400, "邮箱标识无效，请刷新后重新选择")
+		return
+	}
+	if err := api.Directory.DeleteMailboxIfCurrent(r.Context(), address, uid, adminSession(r).domainScope()); err != nil {
 		directoryError(w, err)
 		return
 	}

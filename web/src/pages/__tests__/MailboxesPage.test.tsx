@@ -67,7 +67,7 @@ it('paginates and sends the current filter and sort while preserving global tota
   await waitFor(() => expect(latest()).toMatchObject({ q: 'billing', domain: 'example.org', sort: 'unread', unreadOnly: 'true' }))
 })
 
-it('opens row actions in a portal, dismisses them, and routes settings and deletion to dialogs', async () => {
+it('opens row actions in a portal, dismisses them, and routes settings to a dialog', async () => {
   openPage()
   const manage = await screen.findByRole('button', { name: '管理' })
   await userEvent.click(manage)
@@ -80,7 +80,7 @@ it('opens row actions in a portal, dismisses them, and routes settings and delet
   const reopened = screen.getByRole('menu')
   expect(reopened.parentElement).toBe(document.body)
   expect(within(reopened).getAllByRole('menuitem').map(item => item.textContent)).toEqual([
-    '存储配额与备注', '管理别名1', '假期自动回复', '重置密码', '客户端配置', '删除邮箱',
+    '存储配额与备注', '管理别名1', '假期自动回复', '重置密码', '客户端配置',
   ])
   await userEvent.keyboard('{Escape}')
   expect(screen.queryByRole('menu')).toBeNull()
@@ -88,12 +88,69 @@ it('opens row actions in a portal, dismisses them, and routes settings and delet
   await userEvent.click(manage)
   fireEvent.mouseDown(document.body)
   expect(screen.queryByRole('menu')).toBeNull()
-  for (const [action, title] of [['存储配额与备注', '邮箱配额与账号备注'], ['删除邮箱', `永久删除邮箱 ${box.address}？`]]) {
-    await userEvent.click(manage)
-    await userEvent.click(screen.getByRole('menuitem', { name: action }))
-    expect(screen.getByRole('dialog', { name: title })).toBeVisible()
-    await userEvent.keyboard('{Escape}')
-  }
+  await userEvent.click(manage)
+  await userEvent.click(screen.getByRole('menuitem', { name: '存储配额与备注' }))
+  expect(screen.getByRole('dialog', { name: '邮箱配额与账号备注' })).toBeVisible()
+  await userEvent.keyboard('{Escape}')
+})
+
+function openDeletePage(failSecond = false) {
+  const rows = ['first', 'second', 'third'].map(id => ({ id, address: id + '@example.org', mailboxUid: 'uid-' + id }))
+  const calls: string[] = []
+  mockApi((url, method) => {
+    if (url.pathname.endsWith('/domains')) return { domains: [] }
+    if (method === 'DELETE') {
+      const name = decodeURIComponent(url.pathname.split('/').at(-1)!)
+      calls.push(name + ':' + url.searchParams.get('mailboxUid'))
+      if (failSecond && calls.length === 2) return Response.json({ error: '邮箱已变更' }, { status: 409 })
+      rows.splice(rows.findIndex(row => row.address === name), 1)
+      return { deleted: true, address: name }
+    }
+    return { mailboxes: [...rows], total: rows.length }
+  })
+  renderConsole(<MailboxesPage username="owner" />, '/mailboxes')
+  return calls
+}
+
+it('exposes single deletion and submits the selected identity only after confirmation', async () => {
+  const calls = openDeletePage()
+  const remove = await screen.findByRole('button', { name: '删除 first@example.org' })
+  await userEvent.click(remove)
+  await userEvent.click(button('取消'))
+  expect(calls).toEqual([])
+  await userEvent.click(remove)
+  await userEvent.click(button('确认永久删除'))
+  await waitFor(() => expect(remove).not.toBeInTheDocument())
+  expect(calls).toEqual(['first@example.org:uid-first'])
+})
+
+it('limits bulk deletion to the checked rows and clears the selection when filters change', async () => {
+  const calls = openDeletePage()
+  const all = await screen.findByLabelText('全选本页邮箱')
+  await userEvent.click(all)
+  await userEvent.click(button('仅看未读'))
+  expect(button('批量删除')).toBeDisabled()
+  await userEvent.click(all)
+  await userEvent.click(screen.getByLabelText('选择 second@example.org'))
+  expect(all).toBePartiallyChecked()
+  await userEvent.click(button('批量删除（2）'))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.queryByText('second@example.org')).toBeNull()
+  expect(calls).toEqual([])
+  await userEvent.click(dialog.getByRole('button', { name: '确认删除 2 个邮箱' }))
+  await waitFor(() => expect(calls).toHaveLength(2))
+  expect(calls).toEqual(['first@example.org:uid-first', 'third@example.org:uid-third'])
+  expect(await screen.findByText('second@example.org')).toBeVisible()
+})
+
+it('stops after a failed deletion and reports the confirmed count without retrying', async () => {
+  const calls = openDeletePage(true)
+  await userEvent.click(await screen.findByLabelText('全选本页邮箱'))
+  await userEvent.click(button('批量删除（3）'))
+  await userEvent.click(button('确认删除 3 个邮箱'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('已确认删除 1 个')
+  expect(screen.getByRole('alert')).toHaveTextContent('邮箱已变更')
+  expect(calls).toEqual(['first@example.org:uid-first', 'second@example.org:uid-second'])
 })
 
 it('saves the super admin default policy', async () => {

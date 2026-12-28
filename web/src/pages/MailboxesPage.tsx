@@ -25,6 +25,7 @@ import { api } from '../api/client'
 import { domainPath, useDomains, useMailboxDefaults, useMailboxes } from '../api/queries'
 import type { Domain, MailboxSortKey, MailboxAlias, MailboxItem, VacationConfig } from '../api/types'
 import { BatchCreateMailboxesModal } from '../components/BatchCreateMailboxesModal'
+import { DeleteMailboxesModal } from '../components/DeleteMailboxesModal'
 import { QuotaPicker, quotaLabel, useQuotaChoice } from '../components/ui/QuotaPicker'
 import { RowActionMenu } from '../components/ui/RowActionMenu'
 import { Badge } from '../components/ui/Badge'
@@ -1064,25 +1065,14 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
   const [vacationTarget, setVacationTarget] = useState<MailboxItem | null>(null)
   const [passwordTarget, setPasswordTarget] = useState<MailboxItem | null>(null)
   const [accessTarget, setAccessTarget] = useState<AccessChange | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<MailboxItem | null>(null)
+  const [deleteTargets, setDeleteTargets] = useState<MailboxItem[]>([])
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    setSelected(new Set())
+  }, [username, domainFilter, search, q, unreadOnly, sort, page])
 
   const createOpen = searchParams.has('create')
   const initialDomain = searchParams.get('domain') || ''
-
-  const deleteMutation = useMutation({
-    mutationFn: (address: string) =>
-      api(`/api/v1/admin/mailboxes/${encodeURIComponent(address)}`, 'DELETE'),
-    onSuccess: async (_, address) => {
-      setDeleteTarget(null)
-      toast.success('邮箱账号已删除', address)
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ['boxes', username] }),
-        client.invalidateQueries({ queryKey: ['domains', username] }),
-        client.invalidateQueries({ queryKey: ['overview', username] }),
-      ])
-    },
-    onError: (err) => toast.error('删除失败', err instanceof Error ? err.message : '请稍后重试'),
-  })
 
   function openCreate(domain?: string) {
     const next = new URLSearchParams(searchParams)
@@ -1101,6 +1091,9 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
 
   const allBoxes = (boxesQuery.data?.mailboxes ?? []).filter(b => !allowedDomains || allowedDomains.includes(b.domain || b.address.split('@').at(-1) || ''))
   const uids = allBoxes.flatMap(box => box.mailboxUid ? [box.mailboxUid] : [])
+  const selectionLocked = boxesQuery.isPlaceholderData || boxesQuery.isError || search.trim() !== q
+  const checkedBoxes = allBoxes.filter(box => box.mailboxUid && selected.has(box.mailboxUid))
+  const allChecked = uids.length > 0 && checkedBoxes.length === uids.length
   const accessQuery = useQuery({
     queryKey: ['mailbox-access', username, uids],
     enabled: superAdmin && uids.length > 0 && !boxesQuery.isPlaceholderData,
@@ -1205,6 +1198,10 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
           <select aria-label="排序方式" className={fieldClass} value={sort} onChange={e => { setSort(e.target.value as MailboxSortKey); setPage(0) }}>
             <option value="address">按地址 A–Z</option><option value="unread">未读最多</option><option value="usage">存储占比最高</option><option value="recent">最近收信</option>
           </select>
+          <Button size="xs" variant="outline" className="text-red-600 dark:text-red-400"
+            disabled={selectionLocked || checkedBoxes.length === 0} onClick={() => setDeleteTargets(checkedBoxes)}>
+            <Trash2 className="h-3.5 w-3.5" />批量删除{checkedBoxes.length > 0 && `（${checkedBoxes.length}）`}
+          </Button>
         </div>
 
         {superAdmin && accessQuery.isError && <p role="alert" className="px-5 py-3 text-xs text-amber-700 dark:text-amber-400">
@@ -1244,7 +1241,13 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
             <table className="w-full min-w-[680px] text-left text-xs">
               <thead className="border-b border-zinc-200/80 bg-zinc-50/40 text-[11px] font-semibold tracking-wide text-zinc-500 uppercase dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
                 <tr className="whitespace-nowrap">
-                  <th className="px-5 py-3">邮箱地址与别名</th>
+                  <th className="w-9 py-3 pl-4">
+                    <input type="checkbox" aria-label="全选本页邮箱" title="全选本页邮箱" checked={allChecked}
+                      ref={el => { if (el) el.indeterminate = !allChecked && checkedBoxes.length > 0 }}
+                      disabled={selectionLocked || !uids.length} className="accent-indigo-600"
+                      onChange={e => setSelected(new Set(e.target.checked ? uids : []))} />
+                  </th>
+                  <th className="px-3 py-3">邮箱地址与别名</th>
                   <th className="px-3.5 py-3">状态</th>
                   <th className="px-3.5 py-3 text-right">邮件 / 未读</th>
                   <th className="px-3.5 py-3">存储配额</th>
@@ -1274,6 +1277,19 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
                       key={box.id}
                       className="group transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.035]"
                     >
+                      <td className="py-3 pl-4">
+                        <input type="checkbox" aria-label={`选择 ${box.address}`} className="accent-indigo-600"
+                          checked={!!mailboxUid && selected.has(mailboxUid)} disabled={selectionLocked || !mailboxUid}
+                          onChange={() => {
+                            if (!mailboxUid) return
+                            setSelected(prev => {
+                              const next = new Set(prev)
+                              if (next.has(mailboxUid)) next.delete(mailboxUid)
+                              else next.add(mailboxUid)
+                              return next
+                            })
+                          }} />
+                      </td>
                       <td className="max-w-48 px-3 py-3">
                         <div className="flex items-center gap-2">
                           <div
@@ -1376,8 +1392,12 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
                             { label: '重置密码', icon: KeyRound, run: () => setPasswordTarget(box) },
                             { label: '客户端配置', icon: Server, run: () => setConfigTarget(box) },
                             ...accessActions,
-                            { label: '删除邮箱', icon: Trash2, danger: true, run: () => setDeleteTarget(box) },
                           ]} />
+                          <Button size="xs" variant="ghost" className="text-red-600 hover:bg-red-50 dark:text-red-400"
+                            disabled={!mailboxUid || selectionLocked} aria-label={`删除 ${box.address}`}
+                            onClick={() => setDeleteTargets([box])}>
+                            <Trash2 className="h-3 w-3" />删除
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -1462,16 +1482,12 @@ export function MailboxesPage({ username, allowedDomains, superAdmin = false }: 
         danger={!accessTarget.enabled}
       />}
 
-      <ConfirmDialog
-        open={!!deleteTarget}
-        onClose={() => setDeleteTarget(null)}
-        onConfirm={() => deleteTarget && deleteMutation.mutate(deleteTarget.address)}
-        loading={deleteMutation.isPending}
-        danger
-        title={`永久删除邮箱 ${deleteTarget?.address}？`}
-        description="此操作将从 Stalwart 邮件内核与本地检索索引中永久删除该邮箱账号及其全部历史邮件和别名，无法恢复。"
-        confirmLabel="确认永久删除"
-      />
+      {deleteTargets.length > 0 && <DeleteMailboxesModal
+        username={username}
+        targets={deleteTargets}
+        onClose={() => setDeleteTargets([])}
+        onChanged={() => setSelected(new Set())}
+      />}
     </div>
   )
 }

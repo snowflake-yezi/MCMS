@@ -58,6 +58,7 @@ var ErrTarget = errors.New("请选择一个已经开通的收件邮箱")
 var ErrDisabled = errors.New("请先启用此域名")
 var ErrAllocationDisabled = errors.New("此域名已关闭新邮箱分配")
 var ErrChanged = errors.New("域名配置已变化，请刷新后重试")
+var ErrMailboxReplaced = errors.New("邮箱已变更，请刷新后重新选择")
 var ErrDomainNotEmpty = errors.New("请先删除该域名下的全部邮箱后再删除域名")
 var localName = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]{0,63}$`)
 
@@ -1208,6 +1209,12 @@ func (directory *Directory) DeleteMailbox(ctx context.Context, address string) e
 	return directory.DeleteMailboxScoped(ctx, address, nil)
 }
 func (directory *Directory) DeleteMailboxScoped(ctx context.Context, address string, allow func(string) bool) error {
+	return directory.DeleteMailboxIfCurrent(ctx, address, "", allow)
+}
+
+// DeleteMailboxIfCurrent checks the selected incarnation under the same write
+// lock as removal. Legacy clients that only know the address pass an empty UID.
+func (directory *Directory) DeleteMailboxIfCurrent(ctx context.Context, address, expectedUID string, allow func(string) bool) error {
 	address = strings.ToLower(strings.TrimSpace(address))
 	directory.write.Lock()
 	defer directory.write.Unlock()
@@ -1220,6 +1227,16 @@ func (directory *Directory) DeleteMailboxScoped(ctx context.Context, address str
 	_, accountID, err := directory.resolveManagedAccount(ctx, address, allow)
 	if err != nil {
 		return err
+	}
+	if expectedUID != "" {
+		var current bool
+		if err := directory.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM mcms_managed_mailbox
+			WHERE address=$1 AND account_id=$2 AND mailbox_uid=$3)`, address, accountID, expectedUID).Scan(&current); err != nil {
+			return fmt.Errorf("verify mailbox before deletion: %w", err)
+		}
+		if !current {
+			return ErrMailboxReplaced
+		}
 	}
 	if err := directory.core.DeleteMailbox(ctx, accountID); err != nil {
 		return err
