@@ -62,6 +62,11 @@ var ErrMailboxReplaced = errors.New("邮箱已变更，请刷新后重新选择"
 var ErrDomainNotEmpty = errors.New("请先删除该域名下的全部邮箱后再删除域名")
 var localName = regexp.MustCompile(`^[a-z0-9][a-z0-9._+-]{0,63}$`)
 
+// ValidLocalPart checks a normalized mailbox name without its domain.
+func ValidLocalPart(local string) bool {
+	return localName.MatchString(local) && !strings.Contains(local, "..") && !strings.HasSuffix(local, ".")
+}
+
 type MailboxAlias struct {
 	Address     string `json:"address"`
 	LocalPart   string `json:"localPart"`
@@ -565,7 +570,7 @@ func (directory *Directory) lockBatchItem(ctx context.Context) error {
 
 func (directory *Directory) CreateMailboxWithOptions(ctx context.Context, id, local, password string, opts CreateMailboxOptions, inputs []AliasInput, allow func(string) bool, beforeCommit func(context.Context, pgx.Tx, string, []MailboxAlias) error) (MailboxRecord, error) {
 	local = strings.ToLower(strings.TrimSpace(local))
-	if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
+	if !ValidLocalPart(local) {
 		return MailboxRecord{}, ErrMailbox
 	}
 	length := utf8.RuneCountInString(password)
@@ -1119,7 +1124,7 @@ func (directory *Directory) validateAliasesWith(ctx context.Context, db interfac
 			local = a
 			names = append(names, d)
 		}
-		if !localName.MatchString(local) || strings.Contains(local, "..") || strings.HasSuffix(local, ".") {
+		if !ValidLocalPart(local) {
 			return nil, ErrMailbox
 		}
 		targetDomain := byID[defaultDomainID]

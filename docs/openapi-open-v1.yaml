@@ -346,9 +346,13 @@ paths:
       summary: Create mailboxes in one authorized domain
       description: >-
         Requires mailboxes:write. The domain must be enabled and accepting allocations.
-        Request 1 to 5000 mailboxes in up to 100 sequential pages of 50.
-        Send at most 4 KiB. Use identical JSON bytes and the same UUID for every page.
-        Only continue when nextOffset is present. Retry the same offset within 24 hours.
+        Send at most 4 KiB. For random names, request 1 to 5000 mailboxes in up to
+        100 sequential pages of 50. Use identical JSON bytes and the same UUID for
+        every page. Only continue when nextOffset is present.
+        For explicit names, send 1 to 50 localParts with count equal to the list length.
+        Omit prefix and offset. Only send the next group after canContinue is true,
+        using a new UUID for each new group. Retry with the original UUID, JSON bytes
+        and offset within 24 hours.
         A receipt may include failures. Passwords are returned only once and never on replay.
       parameters:
       - in: query
@@ -369,10 +373,26 @@ paths:
               type: object
               additionalProperties: false
               required: [domain, count]
+              if:
+                required: [localParts]
+              then:
+                properties:
+                  count: {maximum: 50}
+                  prefix: {maxLength: 0}
               properties:
                 domain: {type: string, pattern: '\S'}
                 count: {type: integer, minimum: 1, maximum: 5000}
                 prefix: {type: string, pattern: '^[a-z0-9]{0,16}$'}
+                localParts:
+                  type: array
+                  description: Exact lowercase mailbox names without the domain. No consecutive or trailing dots.
+                  minItems: 1
+                  maxItems: 50
+                  uniqueItems: true
+                  items:
+                    type: string
+                    pattern: '^[a-z0-9][a-z0-9._+-]{0,63}$'
+                    not: {pattern: '\.\.|\.$'}
       responses:
         '200':
           description: Inspect each result. An interrupted batch can require manual verification.
@@ -385,6 +405,7 @@ paths:
                   total: {type: integer, minimum: 51, maximum: 5000}
                   offset: {type: integer, minimum: 0, maximum: 4950, multipleOf: 50}
                   nextOffset: {type: integer, minimum: 50, maximum: 4950, multipleOf: 50}
+                  canContinue: {type: boolean, description: Explicit names only. True for a full group of 50 with no uncertain results.}
                   created: {type: integer, minimum: 0, maximum: 50}
                   failed: {type: integer, minimum: 0, maximum: 50}
                   imapHost: {type: string, description: Export default. May be internal only.}

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useBlocker } from 'react-router-dom'
 import { Download, Eye, EyeOff, ShieldCheck } from 'lucide-react'
@@ -9,6 +9,7 @@ import {
   batchCredentials, downloadAccounts, safeForCsv, validImapHost, validImapPort, type ExportFormat,
 } from '../lib/mailboxBatchExport'
 import { Badge } from './ui/Badge'
+import { MailboxNameImport, type NameSelection } from './MailboxNameImport'
 import { Button } from './ui/Button'
 import { Modal } from './ui/Modal'
 
@@ -124,6 +125,21 @@ function BatchResults({ result }: { result: BatchResult }) {
   )
 }
 
+type BatchJob = { batch: MailboxBatch; keys: string[]; started: number }
+
+async function createPage(job: BatchJob, signal: AbortSignal, session: string, offset = 0) {
+  const { batch, keys } = job
+  if (!batch.localParts) return createMailboxBatch(batch, keys[0], signal, session, offset)
+
+  // Each group has its own payload. Retries must reuse the original key for that group.
+  const localParts = batch.localParts.slice(offset, offset + MAILBOX_BATCH_PAGE)
+  const key = keys[offset / MAILBOX_BATCH_PAGE] ??= batchKey()
+  const page = await createMailboxBatch({ domain: batch.domain, count: localParts.length, localParts }, key, signal, session)
+  const next = offset + localParts.length
+  if (page.canContinue && next < batch.count) page.nextOffset = next
+  return page
+}
+
 interface BatchModalProps {
   username: string
   domains: Domain[]
@@ -137,14 +153,17 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   const client = useQueryClient()
   const [sessionKey] = useState(getActiveSessionKey)
   const [selection, setSelection] = useState(initialDomain || domains[0]?.name)
-  const [count, setCount] = useState('10')
+  const [randomCount, setCount] = useState('10')
+  const [importing, setImporting] = useState(false)
+  const [slice, setSlice] = useState<NameSelection>()
+  const count = importing ? String(slice?.names.length ?? 0) : randomCount
   const [prefix, setPrefix] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [uncertain, setUncertain] = useState(false)
   const [result, setResult] = useState<BatchResult>()
-  const [closing, setClosing] = useState(false)
-  const attempt = useRef<{ batch: MailboxBatch; key: string; started: number } | null>(null)
+  const [closing, setClosing] = useState<'close' | 'next' | false>(false)
+  const attempt = useRef<BatchJob | null>(null)
   const pause = useRef(false)
   const [pausing, setPausing] = useState(false)
   const pending = useRef<AbortController | null>(null)
@@ -152,13 +171,14 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   const domain = (selection ? domains.find(d => d.name === selection) : domains[0])?.name ?? ''
   const validCount = /^\d+$/.test(count) && Number(count) >= 1 && Number(count) <= MAX_MAILBOX_BATCH
   const validPrefix = /^[a-z0-9]{0,16}$/.test(prefix)
-  const canSubmit = !domainsLoading && !domainsError && !!domain && validCount && validPrefix
+  const canSubmit = !domainsLoading && !domainsError && !!domain && validCount && (importing ? !!slice : validPrefix)
   const hasPasswords = !!result?.results.some(item => !item.error && item.password)
   const more = result?.nextOffset !== undefined
   const done = result?.results.length ?? 0
+  const nextBatch = importing && slice && !busy && !more && done === Number(count) && slice.start + done <= slice.total
   const protect = busy || uncertain || hasPasswords || more
   const blocker = useBlocker(protect)
-  const confirming = closing || (!busy && protect && blocker.state === 'blocked')
+  const confirming = !!closing || (!busy && protect && blocker.state === 'blocked')
 
   useEffect(() => {
     if (busy && blocker.state === 'blocked') blocker.reset()
@@ -211,8 +231,20 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   function requestClose() {
     if (pending.current) return
     if (confirming) keepOpen()
-    else if (protect) setClosing(true)
+    else if (protect) setClosing('close')
     else close()
+  }
+
+  function prepareNext(event: MouseEvent<HTMLButtonElement>) {
+    // This click opens a preview. Never let its default action submit the new form.
+    event.preventDefault()
+    if (!nextBatch || !slice) return
+    slice.next()
+    attempt.current = null
+    setResult(undefined)
+    setError('')
+    setUncertain(false)
+    keepOpen()
   }
 
   async function submit(event?: FormEvent) {
@@ -226,9 +258,9 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
     setBusy(true)
     setError('')
     try {
-      const batch = { domain, count: Number(count), ...(prefix && { prefix }) }
+      const batch = { domain, count: Number(count), ...(importing ? { localParts: slice!.names } : prefix ? { prefix } : {}) }
       if (!attempt.current || (!result && !uncertain && JSON.stringify(batch) !== JSON.stringify(attempt.current.batch))) {
-        attempt.current = { batch, key: batchKey(), started: Date.now() }
+        attempt.current = { batch, keys: [batchKey()], started: Date.now() }
       }
       const job = attempt.current
       let current = result
@@ -239,7 +271,7 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
         const timer = window.setTimeout(() => controller.abort(), 120_000)
         let page: BatchResult
         try {
-          page = await createMailboxBatch(job.batch, job.key, controller.signal, sessionKey, current?.nextOffset)
+          page = await createPage(job, controller.signal, sessionKey, current?.nextOffset)
         } finally {
           window.clearTimeout(timer)
         }
@@ -267,28 +299,32 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
   }
 
   return (
-    <Modal open size={result ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
-      description={result ? undefined : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成，每个邮箱使用独立密码。`}
+    <Modal open size={result || importing ? 'lg' : 'md'} onClose={requestClose} title={result ? '批量创建结果' : '批量创建邮箱'}
+      description={result ? undefined : importing ? '在浏览器内读取文件。确认后只提交本批邮箱名，每个邮箱使用独立密码。'
+        : `每次可创建 1–${MAX_MAILBOX_BATCH} 个邮箱。邮箱名默认由 8 位随机小写字母和数字组成，每个邮箱使用独立密码。`}
       footer={confirming ? <>
         <Button size="sm" variant="outline" onClick={keepOpen}>返回</Button>
-        <Button size="sm" variant="danger" onClick={close}>确认关闭</Button>
+        {closing === 'next' ? <Button size="sm" onClick={prepareNext}>确认进入下一批</Button>
+          : <Button size="sm" variant="danger" onClick={close}>确认关闭</Button>}
       </> : busy && Number(count) > MAILBOX_BATCH_PAGE ? <>
         <Button size="sm" variant="outline" disabled={pausing} onClick={() => { pause.current = true; setPausing(true) }}>
           {pausing ? '正在等待本组完成…' : '本组完成后暂停'}
         </Button>
       </> : result ? <>
-        <Button size="sm" variant={more ? 'outline' : 'primary'} onClick={requestClose}>{more ? '结束批次' : '完成'}</Button>
+        <Button size="sm" variant={more || nextBatch ? 'outline' : 'primary'} onClick={requestClose}>{more ? '结束批次' : '完成'}</Button>
+        {nextBatch && <Button size="sm" onClick={event => hasPasswords ? setClosing('next') : prepareNext(event)}>准备下一批</Button>}
         {more && <Button size="sm" onClick={() => void submit()}>{error ? '重试当前组' : '继续创建'}</Button>}
       </> : <>
         <Button size="sm" variant="outline" disabled={busy} onClick={requestClose}>取消</Button>
-        <Button size="sm" type="submit" form="batch-mailboxes" loading={busy} disabled={!canSubmit}>
+        <Button key="submit" size="sm" type="submit" form="batch-mailboxes" loading={busy} disabled={!canSubmit}>
           {busy ? '正在创建…' : uncertain ? '重试原批次' : '确认批量创建'}
         </Button>
       </>}>
       <div ref={content} tabIndex={-1} className="text-xs outline-none">
         {confirming && <p role="alert" className={warning}>
           {more && '关闭后剩余部分将不再自动创建。'}
-          {hasPasswords ? '已保存账号和密码吗？关闭后将清除本次密码，无法再次导出。' : '创建结果尚未确认。关闭后将无法重试原批次，请先核对邮箱列表，避免重复创建。'}
+          {closing === 'next' ? '请先保存本批账号和密码。进入下一批会清除本次密码，保留文件和生成设置，预览后需再次确认创建。'
+            : hasPasswords ? '已保存账号和密码吗？关闭后将清除本次密码，无法再次导出。' : '创建结果尚未确认。关闭后将无法重试原批次，请先核对邮箱列表，避免重复创建。'}
         </p>}
         <div hidden={confirming} inert={confirming}>
           {Number(count) > MAILBOX_BATCH_PAGE && (busy || result) && <div className="mb-3 space-y-1">
@@ -297,15 +333,19 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
             {busy && <p className={hint}>请保持页面打开，暂停后可以导出已返回的账号。</p>}
             {!busy && !more && done < Number(count) && <p role="alert" className={warning}>剩余 {Number(count) - done} 个未提交，请核对失败原因和邮箱状态。</p>}
           </div>}
-          {result ? <>
+          {result && <>
+            {nextBatch && slice &&
+              <p className={hint}>本次处理到第 {slice.start + done - 1} 项。准备下一批时从第 {slice.start + done} 项继续。</p>}
             {error && <p role="alert" className={invalid}>{error} 已完成的结果已保留，重试时不会重复提交之前的组。</p>}
             <BatchResults result={result} />
-          </>
+          </>}
+          {result && !importing ? null
             : domainsLoading ? <p role="status">正在加载域名…</p>
             : domainsError ? <p role="alert" className={invalid}>无法加载域名，请刷新页面后重试。</p>
             : !domains.length ? <p role="alert" className={warning}>当前没有可分配新邮箱的授权域名。请检查域名状态和分配权限。</p>
-            : <form id="batch-mailboxes" onSubmit={submit} autoComplete="off" className="space-y-4">
-              <fieldset disabled={busy || uncertain} className="min-w-0 space-y-4 font-semibold">
+            : <form id="batch-mailboxes" hidden={!!result} inert={!!result} onSubmit={submit} autoComplete="off" className="space-y-4"
+              onKeyDown={e => { if (importing && e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'file') e.preventDefault() }}>
+              <fieldset disabled={busy || uncertain || !!result} className="min-w-0 space-y-4 font-semibold">
                 <label className="block">所属域名
                   <select className={field} value={domain} required onChange={e => setSelection(e.target.value)}>
                     {!domain && <option value="" disabled>请选择域名</option>}
@@ -313,6 +353,13 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                   </select>
                 </label>
                 {!domain && <p role="alert" className={warning}>指定域名不可用，请手动选择其他域名。</p>}
+                <div role="group" aria-label="邮箱名来源" className="flex gap-2">
+                  <Button size="sm" variant={importing ? 'outline' : 'primary'} aria-pressed={!importing}
+                    onClick={() => { setImporting(false); setSlice(undefined) }}>随机生成</Button>
+                  <Button size="sm" variant={importing ? 'primary' : 'outline'} aria-pressed={importing}
+                    onClick={() => setImporting(true)}>文件导入</Button>
+                </div>
+                {importing ? <MailboxNameImport domain={domain} onChange={setSlice} /> :
                 <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-3">
                   <label>创建数量
                     <input type="number" min={1} max={MAX_MAILBOX_BATCH} step={1} required className={field} value={count}
@@ -324,17 +371,17 @@ export function BatchCreateMailboxesModal({ username, domains, domainsLoading, d
                   </label>
                   <span id="batch-count" className={validCount ? hint : invalid}>1–{MAX_MAILBOX_BATCH} 的整数</span>
                   <span id="batch-prefix" className={validPrefix ? hint : invalid}>最多 16 位，仅限小写英文字母和数字</span>
-                </div>
+                </div>}
               </fieldset>
               <div className="space-y-1.5 rounded-xl bg-indigo-50 p-3.5 text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
-                {domain && validPrefix && <p className="break-all">示例 <span className="font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">k7p3x9ma</span>@{domain}</span></p>}
+                {!importing && domain && validPrefix && <p className="break-all">示例 <span className="font-mono">{prefix}<span className="text-indigo-600 dark:text-indigo-300">k7p3x9ma</span>@{domain}</span></p>}
                 <p className="flex items-start gap-1.5 leading-5"><ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden />
                   密码仅在首次创建成功时返回。请在关闭前导出 CSV 或 JSON。
                 </p>
               </div>
               {validCount && Number(count) > MAILBOX_BATCH_PAGE && !busy && <p className={hint}>每组最多 {MAILBOX_BATCH_PAGE} 个，共 {Math.ceil(Number(count) / MAILBOX_BATCH_PAGE)} 组。系统将逐组创建，请保持页面打开，完成后可统一导出。</p>}
               {busy && Number(count) <= MAILBOX_BATCH_PAGE && <p role="status" className={hint}>正在创建邮箱，请勿关闭页面。</p>}
-              {error && <p role="alert" className={invalid}>{error}{uncertain && ' 部分邮箱可能已创建，请重试原批次，避免重复创建。'}</p>}
+              {!result && error && <p role="alert" className={invalid}>{error}{uncertain && ' 部分邮箱可能已创建，请重试原批次，避免重复创建。'}</p>}
             </form>}
         </div>
       </div>

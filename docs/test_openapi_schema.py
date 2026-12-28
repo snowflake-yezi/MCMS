@@ -62,6 +62,16 @@ class MailboxSchemaTest(unittest.TestCase):
                      dict(base, domain='  '), dict(base, password='invalid')):
             self.assertFalse(batch.is_valid(body))
 
+    def test_named_mailbox_batch(self):
+        batch = self.validator('/mailboxes/batch', 'post')
+        base = dict(domain='example.org', count=1, localParts=['alice.01'])
+        self.assertTrue(batch.is_valid(base))
+        for parts in (None, [], ['a', 'a'], ['a..b'], ['b.'], ['User'], ['u@example.org'],
+                      ['a' * 65], [str(i) for i in range(51)]):
+            self.assertFalse(batch.is_valid(dict(base, localParts=parts)))
+        self.assertFalse(batch.is_valid(dict(base, prefix='team')))
+        self.assertFalse(batch.is_valid(dict(base, count=51)))
+
     def test_reset_requires_password_or_generation(self):
         reset = self.validator('/mailboxes/{address}/password', 'patch')
         self.assertFalse(reset.is_valid({}))

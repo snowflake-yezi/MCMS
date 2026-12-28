@@ -57,9 +57,29 @@ func mailboxPageKey(root string, offset int) string {
 }
 
 type mailboxBatchInput struct {
-	Domain string
-	Count  int
-	Prefix string
+	Domain     string
+	Count      int
+	Prefix     string
+	LocalParts []string
+}
+
+// Explicit names are sent one page at a time, with a distinct idempotency key
+// per page. Never fall back to random names for an empty or invalid list.
+func (in mailboxBatchInput) validNames() bool {
+	if in.LocalParts == nil {
+		return batchPrefix.MatchString(in.Prefix)
+	}
+	if in.Prefix != "" || in.Count != len(in.LocalParts) || in.Count < 1 || in.Count > mailboxBatchPage {
+		return false
+	}
+	seen := make(map[string]bool, in.Count)
+	for _, local := range in.LocalParts {
+		if !domain.ValidLocalPart(local) || seen[local] {
+			return false
+		}
+		seen[local] = true
+	}
+	return true
 }
 
 // Reject ambiguous duplicate keys, nulls and any client-supplied credentials.
@@ -68,7 +88,7 @@ func (in *mailboxBatchInput) UnmarshalJSON(raw []byte) error {
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return domain.ErrMailbox
 	}
-	fields := map[string]any{"domain": &in.Domain, "count": &in.Count, "prefix": &in.Prefix}
+	fields := map[string]any{"domain": &in.Domain, "count": &in.Count, "prefix": &in.Prefix, "localParts": &in.LocalParts}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
@@ -143,6 +163,10 @@ func planMailboxBatch(in mailboxBatchInput, suffix func() string) mailboxBatchRe
 	b := mailboxBatchReceipt{Results: make([]mailboxBatchItem, in.Count), Failed: in.Count}
 	seen := make(map[string]bool, in.Count)
 	for i := range b.Results {
+		if in.LocalParts != nil {
+			b.Results[i] = mailboxBatchItem{Address: in.LocalParts[i] + "@" + in.Domain, Error: batchInterrupted}
+			continue
+		}
 		address := in.Prefix + suffix() + "@" + in.Domain
 		for seen[address] {
 			address = in.Prefix + suffix() + "@" + in.Domain
@@ -178,7 +202,7 @@ func (b mailboxBatchReceipt) canAdvance() bool {
 	return true
 }
 
-func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt, passwords []string, total, offset int) {
+func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt, passwords []string, total, offset int, named bool) {
 	type exportedItem struct {
 		mailboxBatchItem
 		Password string `json:"password,omitempty"`
@@ -191,6 +215,9 @@ func (api *API) answerMailboxBatch(w http.ResponseWriter, b mailboxBatchReceipt,
 		}
 	}
 	body := map[string]any{"results": results, "created": b.Created, "failed": b.Failed}
+	if named {
+		body["canContinue"] = b.canAdvance()
+	}
 	if total > mailboxBatchPage {
 		body["total"], body["offset"] = total, offset
 		if next := offset + len(results); next < total && b.canAdvance() {
@@ -212,10 +239,16 @@ func readMailboxBatchReceipt(res integration.IdempotencyReservation, in mailboxB
 	}
 	created := 0
 	seen := make(map[string]bool, in.Count)
-	for _, item := range b.Results {
+	for i, item := range b.Results {
 		local, name, _ := strings.Cut(item.Address, "@")
-		suffix, ok := strings.CutPrefix(local, in.Prefix)
-		if !ok || name != in.Domain || suffix == "" || len(local) > 64 || strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz0123456789") != "" || seen[local] {
+		if name != in.Domain || seen[local] {
+			return mailboxBatchReceipt{}, false
+		}
+		if in.LocalParts != nil {
+			if i >= len(in.LocalParts) || local != in.LocalParts[i] || !domain.ValidLocalPart(local) {
+				return mailboxBatchReceipt{}, false
+			}
+		} else if suffix, ok := strings.CutPrefix(local, in.Prefix); !ok || suffix == "" || len(local) > 64 || strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
 			return mailboxBatchReceipt{}, false
 		}
 		seen[local] = true
@@ -347,7 +380,11 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 		}
 		total = in.Count
 		offset, ok = mailboxBatchOffset(r.URL.RawQuery, total)
-		if !ok || !batchPrefix.MatchString(in.Prefix) {
+		if !ok || !in.validNames() {
+			if in.LocalParts != nil {
+				fail(w, 400, "指定邮箱名每组 1 到 50 个，数量需与 count 一致，不能重复或同时指定 prefix，请检查邮箱名格式")
+				return
+			}
 			fail(w, 400, "数量须为 1 到 5000 的整数，前缀最多 16 位小写英文字母或数字，续建请使用上次返回的 offset")
 			return
 		}
@@ -388,7 +425,7 @@ func (api *API) createMailboxBatch(open bool) http.HandlerFunc {
 			} else if receipt.Failed > 0 {
 				status = "partial"
 			}
-			api.answerMailboxBatch(w, receipt, passwords, total, offset)
+			api.answerMailboxBatch(w, receipt, passwords, total, offset, in.LocalParts != nil)
 		}
 		claim, ok = claim.reserve(w, r, hash, func(res integration.IdempotencyReservation) {
 			saved, valid := readMailboxBatchReceipt(res, in)

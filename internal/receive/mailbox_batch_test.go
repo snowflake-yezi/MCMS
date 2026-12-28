@@ -82,6 +82,15 @@ func TestMailboxBatchAuthorizationAndInput(t *testing.T) {
 		`{"domain":"allowed.test","count":1.5}`, `{"domain":"allowed.test","count":"1"}`,
 		`{"domain":"allowed.test","count":2,"count":1}`, `{"domain":"allowed.test","count":1,"prefix":null}`,
 		`{"domain":"allowed.test","count":1,"password":"fixed"}`, `{"domain":"allowed.test","count":1,"localPart":"fixed"}`,
+		`{"domain":"allowed.test","count":1,"localParts":[]}`, `{"domain":"allowed.test","count":1,"localParts":null}`,
+		`{"domain":"allowed.test","count":1,"localParts":["a"],"prefix":"x"}`,
+		`{"domain":"allowed.test","count":2,"localParts":["a","a"]}`,
+		`{"domain":"allowed.test","count":2,"localParts":["a"]}`,
+		`{"domain":"allowed.test","count":1,"localParts":["a@other.test"]}`,
+		`{"domain":"allowed.test","count":1,"localParts":["a..b"]}`,
+		`{"domain":"allowed.test","count":1,"localParts":["a."]}`,
+		`{"domain":"allowed.test","count":1,"localParts":["A"]}`,
+		`{"domain":"allowed.test","count":1,"localParts":["a"],"localParts":["b"]}`,
 		`{"domain":"allowed.test","count":1,"prefix":"12345678901234567"}`,
 		`{"domain":"allowed.test","count":1,"prefix":"Ab"}`, `{"domain":"allowed.test","count":1,"prefix":"邮箱"}`,
 		`{"domain":"allowed.test","count":1,"prefix":"-1"}`, `{"domain":"allowed.test","count":1,"prefix":"=1"}`,
@@ -131,6 +140,62 @@ func TestMailboxBatchPageBounds(t *testing.T) {
 		if page.canAdvance() {
 			t.Fatal("uncertain receipt allowed further creation")
 		}
+	}
+}
+
+func TestNamedMailboxBatch(t *testing.T) {
+	pool := openAPITestDB(t)
+	dir, _, created, _ := aliasTestDirectory(t, pool)
+	api := &API{Directory: dir, Integrations: integration.New(pool)}
+	if err := api.Integrations.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := api.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	headers := make(http.Header)
+	headers.Set("Idempotency-Key", testBatchID)
+	key := integration.APIKey{ID: "import-1", AllowedDomains: []string{"allowed.test"}, Scopes: []string{"mailboxes:write"}}
+	handler := api.requireScope("mailboxes:write", api.createMailboxBatch(true))
+	post := func(body string, want int) *httptest.ResponseRecorder {
+		return batchRequest(t, handler, context.WithValue(t.Context(), openKeyCtxKey{}, key), openBatchPath, body, headers, want)
+	}
+	parts := []string{"albert7732", "alicia.0072", "a_b+c-d"}
+	makeBody := func(names []string) string {
+		b, err := json.Marshal(map[string]any{"domain": "allowed.test", "count": len(names), "localParts": names})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for i := 3; i < 51; i++ {
+		parts = append(parts, fmt.Sprintf("name%04d", i))
+	}
+	post(makeBody(parts), 400)
+	body := makeBody(parts[:50])
+	post(strings.Replace(body, "allowed.test", "other.test", 1), 403)
+	first := post(body, 200)
+	var result struct {
+		Results     []struct{ Address, Password string }
+		CanContinue bool
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &result); err != nil || len(result.Results) != 50 || !result.CanContinue {
+		t.Fatalf("invalid explicit batch: %v", err)
+	}
+	for i, row := range result.Results {
+		if row.Address != parts[i]+"@allowed.test" || row.Password == "" {
+			t.Fatalf("unexpected explicit name at row %d", i)
+		}
+	}
+	replay := post(body, 200)
+	if replay.Header().Get("X-Idempotency-Replayed") != "true" || strings.Contains(replay.Body.String(), "password") {
+		t.Fatal("unsafe replay")
+	}
+	post(strings.Replace(body, "albert7732", "albert7733", 1), 409)
+	if created.Load() != 50 {
+		t.Fatal("retries created extra accounts")
 	}
 }
 
@@ -304,7 +369,7 @@ func TestMailboxBatchExportAndReplay(t *testing.T) {
 	}
 	api := &API{ExportIMAPHost: "imap.allowed.test", ExportIMAPPort: 993}
 	w := httptest.NewRecorder()
-	api.answerMailboxBatch(w, receipt, passwords, in.Count, 0)
+	api.answerMailboxBatch(w, receipt, passwords, in.Count, 0, false)
 	var first struct {
 		Results                   []struct{ Address, Password, Error string }
 		Created, Failed, IMAPPort int
@@ -342,7 +407,7 @@ func TestMailboxBatchExportAndReplay(t *testing.T) {
 	for _, host := range []string{"imap.changed.test", ""} {
 		api.ExportIMAPHost = host
 		w = httptest.NewRecorder()
-		api.answerMailboxBatch(w, saved, nil, in.Count, 0)
+		api.answerMailboxBatch(w, saved, nil, in.Count, 0, false)
 		body := w.Body.String()
 		if strings.Contains(body, "password") || !strings.Contains(body, first.Results[0].Address) ||
 			strings.Contains(body, "imapHost") != (host != "") || strings.Contains(body, "imapPort") != (host != "") || !strings.Contains(body, host) {
