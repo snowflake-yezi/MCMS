@@ -740,6 +740,45 @@ func TestIncrementalMailboxStatsAndBackfill(t *testing.T) {
 	parity()
 }
 
+func TestCrossMailboxBodyPlanIsTransactionLocal(t *testing.T) {
+	ctx := t.Context()
+	pool := inboxTestPool(t)
+	if err := domain.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(pool).Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Reuse one connection so a leaked setting would affect the next query.
+	cfg := pool.Config()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	pinned, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	store := New(pinned)
+	for _, term := range []string{"行程", "订单", "通知", "航班", "行程", "行程"} {
+		if _, err := store.Search(ctx, Query{ScopeDomains: []string{"one.test"}, BodyOnly: true, Text: term}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var custom, generic int64
+	var mode string
+	err = pinned.QueryRow(ctx, `SELECT custom_plans, generic_plans, current_setting('plan_cache_mode')
+		FROM pg_prepared_statements WHERE statement LIKE 'SELECT email_id,%'
+		AND statement LIKE '%owner.mailbox_uid%' AND statement LIKE '%right(search_text,%'`).Scan(&custom, &generic, &mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custom != 6 || generic != 0 || mode != "force_generic_plan" {
+		t.Fatalf("custom=%d generic=%d session mode=%s", custom, generic, mode)
+	}
+}
+
 func TestSearchPersistedOwnership(t *testing.T) {
 	ctx := t.Context()
 	pool := inboxTestPool(t)

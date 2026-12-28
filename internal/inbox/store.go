@@ -411,6 +411,13 @@ func (store *Store) Search(ctx context.Context, query Query) (Result, error) {
 		if err := verifyOwners(ctx, tx, bindings); err != nil {
 			return result, err
 		}
+		// A generic plan cannot distinguish a rare reference from a common
+		// body term. Keep replanning local to this cross-mailbox search.
+		if joinScope && query.BodyOnly {
+			if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode = force_custom_plan"); err != nil {
+				return result, fmt.Errorf("plan cross-mailbox body search: %w", err)
+			}
+		}
 		db = tx
 	}
 	rows, err := db.Query(ctx, statement, args...)
