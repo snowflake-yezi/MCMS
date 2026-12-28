@@ -37,25 +37,70 @@ type cursor struct {
 	roleState               string
 }
 
-func loadCursor(ctx context.Context, tx pgx.Tx, mailboxID string, source Source, lock bool) (cursor, error) {
+type cursorReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// Read ownership and the cursor from one snapshot. An idle poll needs no
+// explicit transaction. For a write, recheck ownership after the lock wait.
+func loadCursor(ctx context.Context, db cursorReader, mailboxID string, source Source, lock bool) (cursor, error) {
 	var state cursor
-	query := `SELECT xmin,email_state, scan_epoch, scan_position, scan_total, scan_unstable, scan_verifying, scan_baseline, query_state, role_state, message_id_backfilled, message_id_backfill_cursor FROM mcms_inbox_sync WHERE mailbox_id = $1`
+	const owner = `coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),
+        (SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`
+	query := `SELECT xmin,email_state, scan_epoch, scan_position, scan_total, scan_unstable,
+        scan_verifying, scan_baseline, query_state, role_state, message_id_backfilled,
+        message_id_backfill_cursor, ` + owner + ` FROM mcms_inbox_sync WHERE mailbox_id = $1`
 	if lock {
 		query += " FOR UPDATE"
-	} else if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id,message_id_backfilled) VALUES ($1,true) ON CONFLICT DO NOTHING", mailboxID); err != nil {
-		return state, err
 	}
-	err := tx.QueryRow(ctx, query, mailboxID).Scan(&state.version, &state.emailState, &state.epoch, &state.position, &state.total, &state.unstable, &state.verifying, &state.baseline, &state.queryState, &state.roleState, &state.messageIDBackfilled, &state.messageIDBackfillCursor)
-	if errors.Is(err, pgx.ErrNoRows) {
+	err := db.QueryRow(ctx, query, mailboxID).Scan(&state.version, &state.emailState, &state.epoch, &state.position, &state.total, &state.unstable, &state.verifying, &state.baseline, &state.queryState, &state.roleState, &state.messageIDBackfilled, &state.messageIDBackfillCursor, &state.mailboxUID)
+	if err == nil && lock {
+		err = db.QueryRow(ctx, "SELECT "+owner, mailboxID).Scan(&state.mailboxUID)
+	}
+	if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" && state.mailboxUID != bound.MailboxUID() {
 		return state, ErrMailboxChanged
 	}
-	if err == nil {
-		err = tx.QueryRow(ctx, `SELECT coalesce((SELECT mailbox_uid FROM mcms_managed_mailbox WHERE address=$1),(SELECT mailbox_uid FROM mcms_static_mailbox WHERE address=$1),'static:'||$1)`, mailboxID).Scan(&state.mailboxUID)
-		if bound, ok := source.(interface{ MailboxUID() string }); err == nil && ok && bound.MailboxUID() != "" && state.mailboxUID != bound.MailboxUID() {
-			err = ErrMailboxChanged
-		}
-	}
 	return state, err
+}
+
+func (store *Store) startPage(ctx context.Context, mailboxID string, source Source, refreshID string) (cursor, []string, error) {
+	state, err := loadCursor(ctx, store.pool, mailboxID, source, false)
+	if err == nil && (refreshID != "" || !state.verifying && (state.emailState == "" || state.messageIDBackfilled)) {
+		return state, nil, nil
+	}
+	missing := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !missing {
+		return state, nil, err
+	}
+	var ids []string
+	err = pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		if missing {
+			if _, err := tx.Exec(ctx, "INSERT INTO mcms_inbox_sync (mailbox_id,message_id_backfilled) VALUES ($1,true) ON CONFLICT DO NOTHING", mailboxID); err != nil {
+				return err
+			}
+		}
+		var err error
+		state, err = loadCursor(ctx, tx, mailboxID, source, false)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrMailboxChanged
+		}
+		if err != nil || refreshID != "" {
+			return err
+		}
+		if state.verifying {
+			rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch<>$2 ORDER BY email_id LIMIT $3`, mailboxID, state.epoch, syncPageSize)
+			if err != nil {
+				return err
+			}
+			ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			return err
+		}
+		if state.emailState != "" && !state.messageIDBackfilled {
+			ids, err = state.backfillIDs(ctx, tx, mailboxID)
+		}
+		return err
+	})
+	return state, ids, err
 }
 
 func (state cursor) save(ctx context.Context, tx pgx.Tx, mailboxID string) error {
@@ -80,13 +125,36 @@ type folders struct {
 	signature string
 }
 
-func folderRoles(ctx context.Context, source Source) (folders, error) {
+type folderChangeSource interface {
+	FolderChanges(context.Context, string, int) ([]stalwart.Folder, stalwart.Delta, error)
+}
+
+// Only a normal incremental poll may combine the reads. Discard the delta
+// below if a role change requires a fresh snapshot.
+func pollFolders(ctx context.Context, source Source, since string) (folders, *stalwart.Delta, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	if batch, ok := source.(folderChangeSource); ok && since != "" {
+		list, delta, err := batch.FolderChanges(lookupCtx, since, syncPageSize)
+		if err == nil {
+			roles, err := folderRoles(list)
+			return roles, &delta, err
+		}
+		if !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, stalwart.ErrResync) {
+			return folders{}, nil, err
+		}
+		// Repeat the standard reads on history expiry to preserve the
+		// existing role-rescan and cannotCalculateChanges paths.
+	}
 	list, err := source.Folders(lookupCtx)
 	if err != nil {
-		return folders{}, err
+		return folders{}, nil, err
 	}
+	roles, err := folderRoles(list)
+	return roles, nil, err
+}
+
+func folderRoles(list []stalwart.Folder) (folders, error) {
 	roles := make(map[string]string)
 	for _, folder := range list {
 		if folder.Role != "" {
@@ -304,8 +372,14 @@ func (p *syncPage) verify(ctx context.Context, source Source, mailboxID string, 
 	return nil
 }
 
-func (state *cursor) changes(ctx context.Context, p *syncPage, source Source, mailboxID string, roles map[string]string) (bool, error) {
-	delta, err := source.Changes(ctx, state.emailState, syncPageSize)
+func (state *cursor) changes(ctx context.Context, p *syncPage, source Source, mailboxID string, roles map[string]string, prefetched *stalwart.Delta) (bool, error) {
+	var delta stalwart.Delta
+	var err error
+	if prefetched != nil {
+		delta = *prefetched
+	} else {
+		delta, err = source.Changes(ctx, state.emailState, syncPageSize)
+	}
 	if errors.Is(err, stalwart.ErrResync) {
 		state.rescan("")
 		return true, nil
@@ -426,31 +500,19 @@ func (store *Store) Refresh(ctx context.Context, mailboxID string, source Source
 var errCursorMoved = errors.New("inbox cursor moved")
 
 func (store *Store) syncStep(ctx context.Context, mailboxID string, source Source, fs *folders, refreshID string) (bool, error) {
-	var previous cursor
-	var ids []string
-	err := pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		var err error
-		previous, err = loadCursor(ctx, tx, mailboxID, source, false)
-		if err == nil && refreshID == "" && previous.verifying {
-			rows, err := tx.Query(ctx, `SELECT email_id FROM mcms_inbox_message WHERE mailbox_id=$1 AND scan_epoch<>$2 ORDER BY email_id LIMIT $3`, mailboxID, previous.epoch, syncPageSize)
-			if err != nil {
-				return err
-			}
-			ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
-			return err
-		}
-		if err == nil && refreshID == "" && previous.emailState != "" && !previous.messageIDBackfilled {
-			ids, err = previous.backfillIDs(ctx, tx, mailboxID)
-		}
-		return err
-	})
+	previous, ids, err := store.startPage(ctx, mailboxID, source, refreshID)
 	if err != nil {
 		return false, err
 	}
 
 	// Stage the entire page, including historical search metadata, without a pool connection.
+	var prefetched *stalwart.Delta
 	if fs.signature == "" || previous.roleState != fs.signature {
-		*fs, err = folderRoles(ctx, source)
+		since := previous.emailState
+		if refreshID != "" || previous.verifying {
+			since = ""
+		}
+		*fs, prefetched, err = pollFolders(ctx, source, since)
 		if err != nil {
 			return false, err
 		}
@@ -482,7 +544,7 @@ func (store *Store) syncStep(ctx context.Context, mailboxID string, source Sourc
 			snapshot = true
 			more, err = state.snapshot(ctx, &p, source, mailboxID, fs.roles)
 		} else {
-			more, err = state.changes(ctx, &p, source, mailboxID, fs.roles)
+			more, err = state.changes(ctx, &p, source, mailboxID, fs.roles, prefetched)
 			if err == nil && !more && !state.messageIDBackfilled {
 				if len(p.fetched)+len(p.destroyed) > 0 {
 					more = true
@@ -496,9 +558,13 @@ func (store *Store) syncStep(ctx context.Context, mailboxID string, source Sourc
 		return false, err
 	}
 	changed := len(p.fetched)+len(p.destroyed) > 0
-	var events []NewMessageEvent
-	err = pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
-		live, err := loadCursor(ctx, tx, mailboxID, source, true)
+	// Empty polls can finish with a read-only check. Keep the UID and xmin
+	// comparison even when the remote state did not move.
+	validate := func(db cursorReader, lock bool) error {
+		live, err := loadCursor(ctx, db, mailboxID, source, lock)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrMailboxChanged
+		}
 		if err != nil {
 			return err
 		}
@@ -508,6 +574,23 @@ func (store *Store) syncStep(ctx context.Context, mailboxID string, source Sourc
 		if live != previous {
 			return errCursorMoved
 		}
+		return nil
+	}
+	if !snapshot && !changed && state == previous && p.updates.Len() == 0 {
+		if err := validate(store.pool, false); errors.Is(err, errCursorMoved) {
+			*fs = folders{}
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+		return more, nil
+	}
+	var events []NewMessageEvent
+	err = pgx.BeginFunc(ctx, store.pool, func(tx pgx.Tx) error {
+		if err := validate(tx, true); err != nil {
+			return err
+		}
+		var err error
 		events, err = p.applyMessagesBatch(ctx, tx, mailboxID, state.epoch, fs.roles)
 		if err != nil {
 			return err

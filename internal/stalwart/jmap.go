@@ -65,6 +65,11 @@ type Update struct {
 	FolderID      string
 }
 type discovery struct {
+	Capabilities struct {
+		Core struct {
+			MaxCalls int `json:"maxCallsInRequest"`
+		} `json:"urn:ietf:params:jmap:core"`
+	} `json:"capabilities"`
 	APIURL      string            `json:"apiUrl"`
 	DownloadURL string            `json:"downloadUrl"`
 	Primary     map[string]string `json:"primaryAccounts"`
@@ -181,27 +186,41 @@ func (client *Client) callUsing(ctx context.Context, using []string, method stri
 		return err
 	}
 	args["accountId"] = session.Primary[mailCapability]
-	data, err := json.Marshal(map[string]any{"using": using, "methodCalls": []any{[]any{method, args, "mcms"}}})
+	calls, err := client.methodCalls(ctx, session.APIURL, using, [][3]any{{method, args, "mcms"}})
 	if err != nil {
 		return err
 	}
-	response, err := client.request(ctx, "POST", session.APIURL, data)
+	return decodeMethod(calls[0], method, "mcms", session.Primary[mailCapability], target)
+}
+
+func (client *Client) methodCalls(ctx context.Context, endpoint string, using []string, methods [][3]any) ([][]json.RawMessage, error) {
+	data, err := json.Marshal(map[string]any{"using": using, "methodCalls": methods})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	response, err := client.request(ctx, "POST", endpoint, data)
+	if err != nil {
+		return nil, err
 	}
 	defer response.Body.Close()
 	var envelope struct {
 		Responses [][]json.RawMessage `json:"methodResponses"`
 	}
 	if err := decodeResponse(response, responseBudget, &envelope); err != nil {
-		return err
+		return nil, err
 	}
-	if len(envelope.Responses) != 1 || len(envelope.Responses[0]) != 3 {
+	if len(envelope.Responses) != len(methods) {
+		return nil, errors.New("unexpected JMAP response count")
+	}
+	return envelope.Responses, nil
+}
+
+func decodeMethod(call []json.RawMessage, method, expectedID, accountID string, target any) error {
+	if len(call) != 3 {
 		return errors.New("unexpected JMAP response")
 	}
-	call := envelope.Responses[0]
 	var name, invocation string
-	if json.Unmarshal(call[0], &name) != nil || json.Unmarshal(call[2], &invocation) != nil || invocation != "mcms" {
+	if json.Unmarshal(call[0], &name) != nil || json.Unmarshal(call[2], &invocation) != nil || invocation != expectedID {
 		return errors.New("unexpected JMAP invocation")
 	}
 	if name == "error" {
@@ -213,7 +232,7 @@ func (client *Client) callUsing(ctx context.Context, using []string, method stri
 		return fmt.Errorf("%s: %s", method, problem.Type)
 	}
 	var scope struct{ AccountID string }
-	if name != method || json.Unmarshal(call[1], &scope) != nil || scope.AccountID != session.Primary[mailCapability] {
+	if name != method || json.Unmarshal(call[1], &scope) != nil || scope.AccountID != accountID {
 		return errors.New("unexpected JMAP response scope")
 	}
 	return json.Unmarshal(call[1], target)
@@ -295,17 +314,59 @@ func (client *Client) MissingIDs(ctx context.Context, ids []string) ([]string, e
 	return result.NotFound, nil
 }
 
+type changesResult struct {
+	OldState, NewState          string
+	HasMoreChanges              bool
+	Created, Updated, Destroyed []string
+}
+
+func (r changesResult) delta() Delta {
+	changed := make([]string, 0, len(r.Created)+len(r.Updated))
+	changed = append(changed, r.Created...)
+	changed = append(changed, r.Updated...)
+	return Delta{State: r.NewState, More: r.HasMoreChanges, Created: r.Created, Changed: changed, Destroyed: r.Destroyed}
+}
+
 func (client *Client) Changes(ctx context.Context, since string, limit int) (Delta, error) {
-	var result struct {
-		NewState                    string
-		HasMoreChanges              bool
-		Created, Updated, Destroyed []string
-	}
+	var result changesResult
 	err := client.call(ctx, "Email/changes", map[string]any{"sinceState": since, "maxChanges": limit}, &result)
-	changed := make([]string, 0, len(result.Created)+len(result.Updated))
-	changed = append(changed, result.Created...)
-	changed = append(changed, result.Updated...)
-	return Delta{State: result.NewState, More: result.HasMoreChanges, Created: result.Created, Changed: changed, Destroyed: result.Destroyed}, err
+	return result.delta(), err
+}
+
+// FolderChanges checks the folder roles and the email cursor for the same
+// account in one round trip. A server without multi-call support keeps the
+// original single-call path. Do not retry malformed or cross-account replies.
+func (client *Client) FolderChanges(ctx context.Context, since string, limit int) ([]Folder, Delta, error) {
+	session, err := client.discover(ctx)
+	if err != nil {
+		return nil, Delta{}, err
+	}
+	if session.Capabilities.Core.MaxCalls < 2 {
+		return nil, Delta{}, errors.ErrUnsupported
+	}
+	id := session.Primary[mailCapability]
+	calls, err := client.methodCalls(ctx, session.APIURL, []string{coreCapability, mailCapability}, [][3]any{
+		{"Mailbox/get", map[string]any{"accountId": id, "properties": []string{"id", "role"}}, "folders"},
+		{"Email/changes", map[string]any{"accountId": id, "sinceState": since, "maxChanges": limit}, "changes"},
+	})
+	if err != nil {
+		return nil, Delta{}, err
+	}
+	var folders struct{ List []Folder }
+	if err := decodeMethod(calls[0], "Mailbox/get", "folders", id, &folders); err != nil {
+		return nil, Delta{}, err
+	}
+	if folders.List == nil {
+		return nil, Delta{}, errors.New("missing JMAP folder list")
+	}
+	var result changesResult
+	if err := decodeMethod(calls[1], "Email/changes", "changes", id, &result); err != nil {
+		return folders.List, Delta{}, err
+	}
+	if result.OldState != since || result.NewState == "" {
+		return nil, Delta{}, errors.New("unexpected JMAP change checkpoint")
+	}
+	return folders.List, result.delta(), nil
 }
 
 type part struct {
